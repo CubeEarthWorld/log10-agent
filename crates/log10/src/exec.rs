@@ -9,6 +9,7 @@ use log10_host::prompt::Builder;
 use log10_host::session::{Params, env_text};
 use log10_host::store::FsStore;
 use log10_host::tools::{Toolbox, consent};
+use log10_kernel::catalog::Rule;
 use log10_kernel::entry::Entry;
 use log10_kernel::mandate::{Budget, Mandate, View, Workspace};
 use log10_kernel::policy::Policy;
@@ -45,6 +46,12 @@ pub fn builder(unconfined: bool) -> Builder {
         b.tools
             .retain(|t| t.get("name").and_then(Value::as_str) == Some("read"));
     }
+    b
+}
+
+/// `--tools` rules go after the config's: later rules win.
+pub fn with_tools(mut b: Builder, rules: &[Rule]) -> Builder {
+    b.tooling.user.extend_from_slice(rules);
     b
 }
 
@@ -124,7 +131,10 @@ pub fn dump(o: &Exec, format: Format, base_url: &str, model: &str, workspace: &P
             text: o.prompt.clone(),
         },
     ];
-    let req = project(&entries, &builder(o.no_sandbox).cfg());
+    let req = project(
+        &entries,
+        &with_tools(builder(o.no_sandbox), &o.extra.tools).cfg(),
+    );
     let settings = params(model, 0).settings;
     let provider = Provider::new(format, base_url, "", model);
     String::from_utf8_lossy(&encode(&req, &settings, &provider, &|_| None)).into_owned()
@@ -187,10 +197,13 @@ pub async fn run<M: Model + 'static>(
         store,
         model,
         make_cell,
-        builder: builder(o.no_sandbox),
+        builder: with_tools(builder(o.no_sandbox), &o.extra.tools),
         params,
         net: NET.into(),
         sandbox: sandbox.into(),
+        // exec serves no config commands and has no conductor.
+        home: None,
+        mode: o.extra.resolve(o.no_sandbox, true),
     };
     let mut client = start_tools(cfg, None, tools).connect(256);
     let h = client.handle.clone();
@@ -492,6 +505,8 @@ mod tests {
                 params: p.clone(),
                 net: NET.into(),
                 sandbox: SANDBOX_ASK.into(),
+                home: None,
+                mode: Mode::Auto,
             };
             let host = start_tools(cfg, Some(approver(&home, &p)), tooling(None));
             let mut c = host.connect(256);

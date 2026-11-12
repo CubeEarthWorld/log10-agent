@@ -5,8 +5,8 @@ use super::editor::{Editor, Input, parse};
 use super::term::sanitize;
 use crossterm::event::{Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use log10_proto::{
-    Answer, AttentionItem, Change, Choice, Command, Envelope, Event, RequestId, Scope, SessionId,
-    State, Topic, TurnEnd,
+    Answer, AttentionItem, Change, Choice, Command, Envelope, Event, Mode, RequestId, Scope,
+    SessionId, SessionInfo, State, Topic, TurnEnd,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -64,6 +64,14 @@ pub struct App {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub attention: Vec<AttentionItem>,
+    /// The mode new sessions start in; the status line and `/mode` read it.
+    #[allow(dead_code, reason = "read by the TUI commands unit (U-T)")]
+    pub mode: Mode,
+    #[allow(dead_code, reason = "read by the TUI commands unit (U-T)")]
+    pub session_title: String,
+    /// The last `ListSessions` reply, for `/sessions`.
+    #[allow(dead_code, reason = "read by the TUI commands unit (U-T)")]
+    pub sessions: Vec<SessionInfo>,
     pub scroll: usize,
     pub dirty: Dirty,
     /// The text changed: arm the draft timer.
@@ -135,6 +143,9 @@ impl App {
             tokens_in: 0,
             tokens_out: 0,
             attention: Vec::new(),
+            mode: Mode::ReadOnly,
+            session_title: String::new(),
+            sessions: Vec::new(),
             scroll: 0,
             dirty: Dirty::Full,
             edited: false,
@@ -641,6 +652,7 @@ mod tests {
             summary: "x".into(),
             count: 1,
             scopes: vec![Scope::Once],
+            detail: String::new(),
         });
         typ(&mut a, "ynra");
         assert_eq!(a.editor.text(), "ynra");

@@ -4,7 +4,7 @@ use crate::mandate::Mandate;
 use crate::policy::Rule;
 use crate::sched::Tier;
 use crate::taint::Taint;
-use log10_proto::{Answer, EffectKey, Mode, SessionId, Status};
+use log10_proto::{Answer, EffectKey, Mode, Seq, SessionId, Status};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -150,5 +150,10 @@ pub enum Admin {
     /// callable until the next Summary: a compaction does not carry loading over.
     Loaded {
         tools: Vec<String>,
+    },
+    /// First entry after a fork's seed: this log began as a copy of `parent` before position `at`.
+    Fork {
+        parent: SessionId,
+        at: Seq,
     },
 }

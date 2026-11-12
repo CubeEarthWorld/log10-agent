@@ -278,6 +278,7 @@ mod tests {
             summary: "pypi.org read".into(),
             count: 12,
             scopes: vec![log10_proto::Scope::Once, log10_proto::Scope::Run],
+            detail: String::new(),
         });
         app.items = (0..20).map(|i| Item::Note(format!("n{i}"))).collect();
         let f = render(&app, 40, 8);

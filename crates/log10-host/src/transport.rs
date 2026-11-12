@@ -66,7 +66,11 @@ where
                     handle.send(env);
                 }
                 Err(e) => {
-                    let result = Err(format!("bad envelope: {e}"));
+                    // serde's message can quote a value (a key in `set_key`): category and place only.
+                    let (kind, line, col) = (e.classify(), e.line(), e.column());
+                    let result = Err(format!(
+                        "bad envelope ({kind:?}, line {line}, column {col})"
+                    ));
                     bad_tx.send(Event::Reply { id: 0, result }).ok();
                 }
             }

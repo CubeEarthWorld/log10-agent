@@ -21,13 +21,13 @@ use crate::tools::Toolbox;
 use log10_kernel::entry::{Admin, Entry};
 use log10_kernel::policy::Effect;
 use log10_proto::{
-    Change, Choice, Command, Envelope, Event, Scope, Seq, SessionId, State, Topic, TurnEnd,
+    Change, Choice, Command, Envelope, Event, Mode, Scope, Seq, SessionId, State, Topic, TurnEnd,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell as Count, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +52,10 @@ pub struct HostCfg<S, M, C> {
     /// `<env>` text for the network policy and the sandbox (e.g. `"none"`).
     pub net: String,
     pub sandbox: String,
+    /// Where `config.json` and `keys/` live; without it `SetProvider` and `SetKey` are not available.
+    pub home: Option<PathBuf>,
+    /// The mode sessions start in (chosen by the human at start: `--mode`).
+    pub mode: Mode,
 }
 
 enum Msg {
@@ -250,6 +254,7 @@ pub fn start_tools<S: Store + 'static, M: Model + 'static, C: Cell + 'static>(
     }
 }
 
+/// `what` is never a command's `Debug` text: a command can carry a secret.
 fn no_conductor(what: &str) -> String {
     format!("not available: {what} needs a conductor, and this host has none")
 }
@@ -603,6 +608,15 @@ impl<S: Store + 'static, M: Model + 'static, C: Cell + 'static> Host<S, M, C> {
             Command::SetMode { .. } => {
                 Err("not available: modes are set by the run's mandate".into())
             }
+            cmd @ (Command::ListSessions
+            | Command::GetConfig
+            | Command::SetProvider { .. }
+            | Command::SetKey { .. }) => self.admin(&cmd),
+            Command::Fork { session, at } => self.fork(&session, at),
+            cmd @ (Command::ListTools { .. }
+            | Command::SetToolExposure { .. }
+            | Command::AddMcp { .. }
+            | Command::RemoveMcp { .. }) => crate::tooling::handle(&cmd),
             cmd => return self.conduct(conn, cmd_id, cmd),
         })
     }
@@ -610,7 +624,7 @@ impl<S: Store + 'static, M: Model + 'static, C: Cell + 'static> Host<S, M, C> {
     /// The commands the conductor serves. Those that wait for a store write reply later.
     fn conduct(&mut self, conn: u64, id: u64, cmd: Command) -> Option<Result<Value, String>> {
         let Some(c) = self.cond.clone() else {
-            return Some(Err(no_conductor(&format!("{cmd:?}"))));
+            return Some(Err(no_conductor("this command")));
         };
         let ok = |r: Result<(), String>| r.map(|()| Value::Null);
         match cmd {
@@ -883,6 +897,9 @@ fn approved(log: &[Entry], effect: &Effect) -> bool {
     });
     last.is_some_and(|a| a.choice == Choice::Allow && a.scope != Scope::Once)
 }
+
+mod admin;
+mod fork;
 
 #[cfg(test)]
 mod tests;

@@ -3,9 +3,11 @@
 //! `home/keys/<id>` that `write_key` wrote; it lives only for that call and is never printed.
 
 use crate::error::{Error, ModelError};
+use crate::mcp::ServerConfig;
 use crate::model::{Format, HttpModel, Item, Model, Provider, Resolve, Settings, client_config};
+use log10_kernel::catalog::Rule;
 use log10_kernel::project::Request;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc::Receiver;
@@ -22,15 +24,27 @@ pub struct ProviderConfig {
 /// `home/config.json`. All fields optional: env vars override it, then defaults fill in.
 /// `provider` is the `LOG10_PROVIDER` word (`anthropic`, `openai-chat`, `openai-responses`);
 /// `key` is the id of a file in `home/keys`; `api_key_env` names an environment variable.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Tool exposure rules (`catalog::Settings::user`); later rules win.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Rule>,
+    /// MCP servers; each starts only after a human approved its config hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<ServerConfig>,
 }
 
 /// Reads `home/config.json`; a missing file is the empty config. Errors never quote the file.
@@ -49,6 +63,17 @@ pub fn load(home: &Path) -> Result<FileConfig, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FileConfig::default()),
         Err(e) => Err(format!("{}: {}", path.display(), e.kind())),
     }
+}
+
+/// Writes `home/config.json` through a temp file and a rename, so a crash never leaves half a file.
+/// Errors carry the file name and the OS error kind, never the content.
+pub fn save(home: &Path, cfg: &FileConfig) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("cannot write config.json: {}", e.kind());
+    let json = serde_json::to_vec_pretty(cfg).map_err(|_| "cannot encode config.json")?;
+    std::fs::create_dir_all(home).map_err(fail)?;
+    let tmp = home.join("config.json.tmp");
+    std::fs::write(&tmp, json).map_err(fail)?;
+    std::fs::rename(&tmp, home.join("config.json")).map_err(fail)
 }
 
 fn key_path(home: &Path, id: &str) -> Result<PathBuf, String> {
@@ -274,6 +299,31 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn save_round_trips_tools_and_mcp_and_replaces_atomically() {
+        use log10_proto::Exposure;
+        let home = scratch("save");
+        let server: ServerConfig = serde_json::from_str(r#"{"name":"fs","command":"x"}"#).unwrap();
+        let cfg = FileConfig {
+            provider: Some("anthropic".into()),
+            model: Some("m".into()),
+            tools: vec![Rule {
+                pattern: "mcp__*".into(),
+                exposure: Exposure::Hidden,
+            }],
+            mcp: vec![server],
+            ..FileConfig::default()
+        };
+        save(&home, &cfg).unwrap();
+        assert_eq!(load(&home).unwrap(), cfg);
+        assert!(!home.join("config.json.tmp").exists());
+        // Empty lists and unset fields are not written.
+        save(&home, &FileConfig::default()).unwrap();
+        let text = std::fs::read_to_string(home.join("config.json")).unwrap();
+        assert_eq!(text.trim(), "{}");
         std::fs::remove_dir_all(&home).ok();
     }
 

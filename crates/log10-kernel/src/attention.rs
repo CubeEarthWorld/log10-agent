@@ -97,6 +97,7 @@ impl Attention {
                 summary: it.summary.clone(),
                 count: it.waiters.len() as u32,
                 scopes: scopes(&it.effect),
+                detail: String::new(),
             })
             .collect()
     }

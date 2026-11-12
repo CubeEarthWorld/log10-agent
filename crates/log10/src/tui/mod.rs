@@ -18,7 +18,8 @@ use log10_host::local_cell::LocalCell;
 use log10_host::model::Model;
 use log10_host::session::Params;
 use log10_host::store::FsStore;
-use log10_proto::{Command, Envelope, Event};
+use log10_kernel::catalog::Rule;
+use log10_proto::{Command, Envelope, Event, Mode};
 use std::io::{Write, stdout};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -43,6 +44,10 @@ pub struct Job<M> {
     pub home: PathBuf,
     /// `--no-sandbox`: writes and commands are offered, and each one asks (Alt+Y / Alt+N).
     pub no_sandbox: bool,
+    /// The mode the session starts in (`--mode`; `--no-sandbox` means Auto).
+    pub mode: Mode,
+    /// `--tools` rules.
+    pub tools: Vec<Rule>,
 }
 
 fn draw(app: &App) -> std::io::Result<()> {
@@ -96,8 +101,10 @@ pub async fn run<M: Model + 'static>(job: Job<M>) -> Result<i32, String> {
         workspace,
         home,
         no_sandbox,
+        mode,
+        tools,
     } = job;
-    let approver = no_sandbox.then(|| crate::exec::approver(&home, &params));
+    let approver = Some(crate::exec::approver(&home, &params));
     let sandbox = if no_sandbox {
         crate::exec::SANDBOX_ASK
     } else {
@@ -107,14 +114,17 @@ pub async fn run<M: Model + 'static>(job: Job<M>) -> Result<i32, String> {
         store,
         model,
         make_cell: Box::new(|p: &Path| LocalCell::new(p)),
-        builder: crate::exec::builder(no_sandbox),
+        builder: crate::exec::with_tools(crate::exec::builder(no_sandbox), &tools),
         params,
         net: crate::exec::NET.into(),
         sandbox: sandbox.into(),
+        home: Some(home.clone()),
+        mode,
     };
     let mut client = start_tools(cfg, approver, crate::exec::tooling(None)).connect(256);
     let mut signals = Signals::new().map_err(|e| e.to_string())?;
     let mut app = App::new(workspace.display().to_string(), model_name, Some(home));
+    app.mode = mode;
     app.start();
     flush(&mut app, &client.handle);
 

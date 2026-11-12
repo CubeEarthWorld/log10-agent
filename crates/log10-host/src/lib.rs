@@ -21,6 +21,8 @@ pub mod model;
 pub mod prompt;
 pub mod session;
 pub mod store;
+#[cfg(feature = "native")]
+pub mod tooling;
 pub mod tools;
 #[cfg(feature = "native")]
 pub mod transport;

@@ -432,13 +432,25 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
 /// shortcut: proxy variables, not an OS firewall; a tool that ignores them still gets through, and
 /// `fetched` in the results flags such runs.
 fn offline(c: &mut Command) {
-    for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+    for k in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
         c.env(k, "http://127.0.0.1:9");
     }
     // pi's client honours the proxy variables: let the model host through, nothing else.
     let model_host = std::env::var("LOG10_BASE_URL")
         .ok()
-        .and_then(|u| u.split("://").nth(1).and_then(|r| r.split('/').next()).map(String::from))
+        .and_then(|u| {
+            u.split("://")
+                .nth(1)
+                .and_then(|r| r.split('/').next())
+                .map(String::from)
+        })
         .unwrap_or_default();
     c.env("NO_PROXY", &model_host)
         .env("no_proxy", &model_host)

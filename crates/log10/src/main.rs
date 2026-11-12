@@ -132,10 +132,11 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
     b.enable_all().build().map_err(|e| e.to_string())
 }
 
-/// The one line a human who chose `--no-sandbox` sees at start.
-fn warn(unconfined: bool) {
+/// The lines a human who chose `--no-sandbox` sees at start.
+fn warn(unconfined: bool, exec: bool) {
     if unconfined {
         writeln!(std::io::stderr(), "{}", exec::WARNING).ok();
+        writeln!(std::io::stderr(), "{}", args::deprecation(exec)).ok();
     }
 }
 
@@ -153,7 +154,7 @@ fn exec(o: &Exec, out: &mut impl Write) -> Result<i32, String> {
         return Ok(0);
     }
     let store = FsStore::open(home?).map_err(|e| e.to_string())?;
-    warn(o.no_sandbox);
+    warn(o.no_sandbox, true);
     let rt = runtime()?;
     let (tx, rx) = unbounded_channel();
     let job = exec::Job {
@@ -184,7 +185,7 @@ fn tui(o: &args::Tui) -> Result<i32, String> {
         return Err(format!("not a directory: {}", ws.display()));
     }
     let store = FsStore::open(&home).map_err(|e| e.to_string())?;
-    warn(o.no_sandbox);
+    warn(o.no_sandbox, false);
     let rt = runtime()?;
     let job = tui::Job {
         store: Rc::new(store),
@@ -194,22 +195,24 @@ fn tui(o: &args::Tui) -> Result<i32, String> {
         workspace: ws,
         home,
         no_sandbox: o.no_sandbox,
+        mode: o.extra.resolve(o.no_sandbox, false),
+        tools: o.extra.tools.clone(),
     };
     tokio::task::LocalSet::new().block_on(&rt, tui::run(job))
 }
 
-/// `host --stdio`. With `--no-sandbox` a conductor holds the approval cards, which the client
-/// answers over the protocol (every write and command waits for one).
-fn host(flag: Option<&Path>, unconfined: bool) -> Result<i32, String> {
+/// `host --stdio`. A conductor always holds the approval cards, which the client answers over the
+/// protocol (with `--no-sandbox` every write and command waits for one).
+fn host(flag: Option<&Path>, unconfined: bool, extra: &args::Extra) -> Result<i32, String> {
     let home = home(flag)?;
     let p = provider(None, Some(&home))?;
     let store = FsStore::open(&home).map_err(|e| e.to_string())?;
-    warn(unconfined);
+    warn(unconfined, false);
     let rt = runtime()?;
     let params = p.params();
     let model = Rc::new(p.model()?);
     tokio::task::LocalSet::new().block_on(&rt, async {
-        let approver = unconfined.then(|| exec::approver(&home, &params));
+        let approver = Some(exec::approver(&home, &params));
         let sandbox = if unconfined {
             exec::SANDBOX_ASK
         } else {
@@ -219,10 +222,12 @@ fn host(flag: Option<&Path>, unconfined: bool) -> Result<i32, String> {
             store: Rc::new(store),
             model,
             make_cell: Box::new(|w: &Path| LocalCell::new(w)),
-            builder: exec::builder(unconfined),
+            builder: exec::with_tools(exec::builder(unconfined), &extra.tools),
             params,
             net: exec::NET.into(),
             sandbox: sandbox.into(),
+            home: Some(home.clone()),
+            mode: extra.resolve(unconfined, false),
         };
         serve_stdio(&start_tools(cfg, approver, exec::tooling(None)), 256).await;
     });
@@ -240,7 +245,11 @@ fn main() -> ExitCode {
         Ok(Cmd::Version) => say(&mut out, format!("log10 {}", env!("CARGO_PKG_VERSION"))),
         Ok(Cmd::Tui(o)) => tui(&o),
         Ok(Cmd::Exec(o)) => exec(&o, &mut out),
-        Ok(Cmd::Host { home, no_sandbox }) => host(home.as_deref(), no_sandbox),
+        Ok(Cmd::Host {
+            home,
+            no_sandbox,
+            extra,
+        }) => host(home.as_deref(), no_sandbox, &extra),
         Err(e) => {
             writeln!(std::io::stderr(), "log10: {e}").ok();
             return ExitCode::from(2);

@@ -280,6 +280,8 @@ fn rig_full(
         params: params("work-m"),
         net: "none".into(),
         sandbox: "none".into(),
+        home: None,
+        mode: Mode::ReadOnly,
     };
     let cfg = Config {
         dir: ws.join(".log10"),
@@ -1192,6 +1194,8 @@ async fn fleet_attention_and_settings_are_topics_with_a_snapshot_and_deltas() {
         params: params("work-m"),
         net: "none".into(),
         sandbox: "none".into(),
+        home: None,
+        mode: Mode::ReadOnly,
     };
     let cfg = Config {
         dir: ws.join(".log10"),
@@ -1951,6 +1955,8 @@ async fn the_conductors_sessions_refuse_submit_and_cancel_and_a_run_needs_a_real
         params: params("work-m"),
         net: "none".into(),
         sandbox: "none".into(),
+        home: None,
+        mode: Mode::ReadOnly,
     };
     let cfg = Config {
         dir: ws.join(".log10"),

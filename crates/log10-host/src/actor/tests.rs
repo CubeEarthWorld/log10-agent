@@ -92,6 +92,8 @@ fn rig_in(rounds: Vec<Round>, name: &str, ws_name: &str) -> Rig {
         params: crate::testutil::params(0),
         net: "none".into(),
         sandbox: "none".into(),
+        home: None,
+        mode: Mode::ReadOnly,
     };
     let host = start_tools(cfg, None, tooling);
     let client = host.connect(256);
@@ -636,4 +638,98 @@ fn a_server_is_approved_by_the_latest_human_answer_for_its_hash() {
         &[answer(allow, Scope::Always)],
         &mcp_effect("gh", "def")
     ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn new_commands_reply_not_available_until_their_unit_lands() {
+    use log10_proto::{Exposure, Secret};
+    LocalSet::new()
+        .run_until(async {
+            let mut r = rig(vec![], "stubs");
+            let s = SessionId("s".into());
+            let cmds = vec![
+                Command::ListSessions,
+                Command::GetConfig,
+                Command::SetProvider {
+                    provider: "anthropic".into(),
+                    base_url: None,
+                    model: "m".into(),
+                    effort: None,
+                    key: None,
+                },
+                Command::SetKey {
+                    id: "main".into(),
+                    key: Secret("sk-SECRET".into()),
+                },
+                Command::Fork {
+                    session: s.clone(),
+                    at: None,
+                },
+                Command::ListTools { session: None },
+                Command::SetToolExposure {
+                    pattern: "*".into(),
+                    exposure: Exposure::Hidden,
+                },
+                Command::AddMcp {
+                    config: json!({"name": "m", "env": {"K": "sk-SECRET"}}),
+                },
+                Command::RemoveMcp { name: "m".into() },
+            ];
+            for (i, cmd) in cmds.into_iter().enumerate() {
+                let e = ask(&mut r, i as u64 + 1, cmd).await.unwrap_err();
+                assert!(e.starts_with("not available"), "{e}");
+                assert!(!e.contains("sk-SECRET"), "{e}");
+            }
+            // A conductor-only command on a host without one names no command text.
+            let e = ask(
+                &mut r,
+                99,
+                Command::AddStanding {
+                    text: "sk-SECRET".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                e.starts_with("not available") && !e.contains("sk-SECRET"),
+                "{e}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_malformed_envelope_reply_never_quotes_the_input() {
+    LocalSet::new()
+        .run_until(async {
+            let r = rig(vec![], "badenv");
+            let (mut to_host, host_in) = tokio::io::duplex(1 << 16);
+            let (host_out, from_host) = tokio::io::duplex(1 << 16);
+            let h = r.host.clone();
+            tokio::task::spawn_local(async move { serve_jsonl(&h, host_in, host_out, 64).await });
+            let mut lines = BufReader::new(from_host).lines();
+            // Unknown variant, wrong type and truncated JSON: serde would quote some of these.
+            let bad = [
+                r#"{"id":1,"cmd":{"set_mode":{"session":"s","mode":"sk-SECRET"}}}"#,
+                r#"{"id":1,"cmd":{"sk-SECRET":{}}}"#,
+                r#"{"id":1,"cmd":{"set_key":{"id":"main","key":7,"x":"sk-SECRET"}}"#,
+            ];
+            for l in bad {
+                to_host
+                    .write_all(format!("{l}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let line = lines.next_line().await.unwrap().unwrap();
+                assert!(!line.contains("sk-SECRET"), "{line}");
+                let Event::Reply {
+                    id: 0,
+                    result: Err(m),
+                } = serde_json::from_str(&line).unwrap()
+                else {
+                    panic!("{line}")
+                };
+                assert!(m.starts_with("bad envelope"), "{m}");
+            }
+        })
+        .await;
 }

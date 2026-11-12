@@ -35,6 +35,31 @@ pub enum Mode {
     FullAccess,
 }
 
+/// A secret value (an API key). It serializes as a plain string so a front can send it, but its
+/// `Debug` never shows it, so a logged command or error cannot leak it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+/// How a tool is shown to the model (design 3.4). Presentation, never access control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exposure {
+    /// Declared from the first request.
+    Direct,
+    /// Listed by name; its definition reaches the model through `tool_search` or `tool_call`.
+    #[default]
+    Deferred,
+    /// Registered, never shown, never executed.
+    Hidden,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Choice {
@@ -134,6 +159,45 @@ pub enum Command {
     UseTool {
         session: SessionId,
         tool: String,
+    },
+    /// Reply: `[SessionInfo]`, newest first.
+    ListSessions,
+    /// Reply: `ConfigView` (never the key).
+    GetConfig,
+    /// Saves the provider in `config.json`; reply `{"restart": true}` (no live model swap).
+    SetProvider {
+        provider: String,
+        base_url: Option<String>,
+        model: String,
+        effort: Option<String>,
+        /// Id of a key file written by `SetKey`.
+        key: Option<String>,
+    },
+    SetKey {
+        id: String,
+        key: Secret,
+    },
+    /// A new session that starts as a copy of `session` before the position `at` (the end when
+    /// `None`); the original stays as it was. Reply `{"session": id}`.
+    Fork {
+        session: SessionId,
+        at: Option<Seq>,
+    },
+    /// Reply: `[ToolInfo]`, for the host's tools or, with `session`, as that session sees them.
+    ListTools {
+        session: Option<SessionId>,
+    },
+    /// Saved; effective in sessions opened after this (a session's tool array is fixed).
+    SetToolExposure {
+        pattern: String,
+        exposure: Exposure,
+    },
+    /// `config` is an MCP server config. It is saved and shown as a card; it starts on approval.
+    AddMcp {
+        config: Value,
+    },
+    RemoveMcp {
+        name: String,
     },
 }
 
@@ -239,6 +303,54 @@ pub struct AttentionItem {
     /// Number of coalesced requesters.
     pub count: u32,
     pub scopes: Vec<Scope>,
+    /// The whole thing being approved (full command, path, setting key); empty = `summary` says it all.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// One row of `ListSessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session: SessionId,
+    pub title: String,
+    pub workspace: String,
+    pub model: String,
+    /// Number of entries.
+    pub len: u64,
+    /// The session this one was forked from, and the position it was forked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Seq>,
+    pub mode: Mode,
+}
+
+/// Reply of `GetConfig`. Carries no key: `has_key` says whether one is found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigView {
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub key_id: Option<String>,
+    pub has_key: bool,
+    pub api_key_env: Option<String>,
+    /// The OS sandbox in use (`none` until one is wired in).
+    pub cell: String,
+    pub mode: Mode,
+    /// Names of the configured MCP servers.
+    pub mcp: Vec<String>,
+}
+
+/// One row of `ListTools`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolInfo {
+    pub name: String,
+    pub group: String,
+    pub description: String,
+    pub exposure: Exposure,
+    /// Callable in the session now (direct, or deferred and loaded).
+    pub loaded: bool,
 }
 
 #[cfg(test)]
@@ -263,6 +375,7 @@ mod tests {
             summary: "pypi.org read".into(),
             count: 12,
             scopes: vec![Scope::Once, Scope::Run, Scope::Always],
+            detail: String::new(),
         }
     }
 
@@ -315,7 +428,53 @@ mod tests {
                 text: "u".into(),
             },
             Command::DeleteStanding { id: 1 },
+            Command::UseTool {
+                session: sid(),
+                tool: "t".into(),
+            },
+            Command::ListSessions,
+            Command::GetConfig,
+            Command::SetProvider {
+                provider: "anthropic".into(),
+                base_url: None,
+                model: "m".into(),
+                effort: None,
+                key: None,
+            },
+            Command::SetProvider {
+                provider: "openai-chat".into(),
+                base_url: Some("http://x/v1".into()),
+                model: "m".into(),
+                effort: Some("low".into()),
+                key: Some("main".into()),
+            },
+            Command::SetKey {
+                id: "main".into(),
+                key: Secret("sk-x".into()),
+            },
+            Command::Fork {
+                session: sid(),
+                at: None,
+            },
+            Command::Fork {
+                session: sid(),
+                at: Some(Seq(4)),
+            },
+            Command::ListTools { session: None },
+            Command::ListTools {
+                session: Some(sid()),
+            },
+            Command::AddMcp {
+                config: json!({"name": "m", "command": "x", "args": ["a"]}),
+            },
+            Command::RemoveMcp { name: "m".into() },
         ];
+        for exposure in [Exposure::Direct, Exposure::Deferred, Exposure::Hidden] {
+            cmds.push(Command::SetToolExposure {
+                pattern: "mcp__*".into(),
+                exposure,
+            });
+        }
         for choice in [Choice::Allow, Choice::Deny] {
             for scope in [Scope::Once, Scope::Run, Scope::Always] {
                 cmds.push(Command::Answer(Answer {
@@ -389,6 +548,54 @@ mod tests {
         round(Event::Lagged {
             topic: Topic::Fleet,
         });
+        let detailed = AttentionItem {
+            detail: "rm -rf x".into(),
+            ..item()
+        };
+        round(Event::Delta {
+            topic: Topic::Attention,
+            seq: Seq(0),
+            change: Change::Attention(detailed),
+        });
+        round(SessionInfo {
+            session: sid(),
+            title: "t".into(),
+            workspace: "/w".into(),
+            model: "m".into(),
+            len: 3,
+            parent: Some(SessionId("p".into())),
+            at: Some(Seq(2)),
+            mode: Mode::Auto,
+        });
+        round(SessionInfo {
+            session: sid(),
+            title: String::new(),
+            workspace: String::new(),
+            model: String::new(),
+            len: 0,
+            parent: None,
+            at: None,
+            mode: Mode::ReadOnly,
+        });
+        round(ConfigView {
+            provider: Some("anthropic".into()),
+            base_url: None,
+            model: Some("m".into()),
+            effort: None,
+            key_id: Some("main".into()),
+            has_key: true,
+            api_key_env: None,
+            cell: "none".into(),
+            mode: Mode::ReadOnly,
+            mcp: vec!["fs".into()],
+        });
+        round(ToolInfo {
+            name: "read".into(),
+            group: "core".into(),
+            description: "d".into(),
+            exposure: Exposure::Direct,
+            loaded: true,
+        });
         round(Event::Partial {
             session: sid(),
             text: "par".into(),
@@ -419,5 +626,31 @@ mod tests {
                 change,
             });
         }
+    }
+
+    #[test]
+    fn secret_never_shows_in_debug_and_is_a_plain_string() {
+        let k = Secret("sk-SECRET".into());
+        assert_eq!(format!("{k:?}"), "***");
+        let c = Command::SetKey {
+            id: "main".into(),
+            key: k,
+        };
+        let env = Envelope {
+            id: 1,
+            cmd: c.clone(),
+        };
+        assert!(!format!("{c:?}{env:?}").contains("sk-SECRET"));
+        let j = serde_json::to_value(&c).unwrap();
+        assert_eq!(j, json!({"set_key": {"id": "main", "key": "sk-SECRET"}}));
+    }
+
+    #[test]
+    fn attention_detail_is_optional_on_the_wire() {
+        let old = json!({"request": "r", "effect_key": "k", "summary": "s", "count": 1, "scopes": ["once"]});
+        let it: AttentionItem = serde_json::from_value(old).unwrap();
+        assert_eq!(it.detail, "");
+        let s = serde_json::to_string(&item()).unwrap();
+        assert!(!s.contains("detail"), "{s}");
     }
 }

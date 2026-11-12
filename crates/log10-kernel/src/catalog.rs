@@ -8,17 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Exposure {
-    /// Declared from the first request.
-    Direct,
-    /// Listed by name; its definition reaches the model through `tool_search` or `tool_call`.
-    #[default]
-    Deferred,
-    /// Registered, never shown, never executed.
-    Hidden,
-}
+/// Defined in `log10_proto` (fronts name it in commands); re-exported for the catalog's users.
+pub use log10_proto::Exposure;
 
 /// When every non-hidden definition fits in this many bytes (about 6k tokens), sending them whole
 /// costs less than the search rounds (W18: deferral lost on 30 tools in both solve rate and cost).

@@ -48,6 +48,7 @@ pub(super) fn proposal_item(id: &RequestId, text: &str) -> AttentionItem {
         summary: format!("standing instruction proposed: {text}"),
         count: 1,
         scopes: vec![Scope::Once],
+        detail: String::new(),
     }
 }
 
