@@ -98,7 +98,8 @@ pub fn tooling(gate: Option<log10_host::tools::Gate>) -> Tooling {
 pub fn params(model: &str, window: u64) -> Params {
     let settings = Settings {
         model: model.into(),
-        effort: None,
+        // Unset leaves the provider's default reasoning effort.
+        effort: std::env::var("LOG10_EFFORT").ok().filter(|v| !v.is_empty()),
         max_output: None,
     };
     Params {

@@ -5,6 +5,7 @@ mod agent;
 mod catalogs;
 mod coding;
 mod fixtures;
+mod polyglot;
 mod report;
 mod rss;
 mod run;
@@ -17,7 +18,8 @@ mod world;
 use std::io::Write;
 use std::process::ExitCode;
 
-const HELP: &str = "log10-bench: benchmarks for log10\n\nSUBCOMMANDS\n  run     find and call the right tool among 30/300/1000 (tool search); --scripted for an offline self-test\n  coding  log10 vs pi on five coding fixtures (W8)\n  rss     peak memory of a log10 run vs the 10,000,000 B contract\n\nlog10-bench <subcommand> --help for options\n";
+const HELP: &str = "log10-bench: benchmarks for log10\n\nSUBCOMMANDS\n  run     find and call the right tool among 30/300/1000 (tool search); --scripted for an offline self-test\n  coding  log10 vs pi on five coding fixtures (W8)\n  polyglot  Aider polyglot subset (python, rust, javascript) per harness
+  rss     peak memory of a log10 run vs the 10,000,000 B contract\n\nlog10-bench <subcommand> --help for options\n";
 
 /// `--scripted` alone means `--scripted follow`.
 fn scripted_default(args: &[String]) -> Vec<String> {
@@ -45,9 +47,11 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
         "--help" | "-h" | "help" => say(HELP),
         "run" if help => say(run::HELP),
         "coding" if help => say(coding::HELP),
+        "polyglot" if help => say(polyglot::HELP),
         "rss" if help => say(rss::HELP),
         "run" => run::main(&scripted_default(rest)),
         "coding" => coding::main(rest),
+        "polyglot" => polyglot::main(rest),
         "rss" => rss::main(rest),
         c => Err(format!("unknown subcommand `{c}` (try --help)")),
     }

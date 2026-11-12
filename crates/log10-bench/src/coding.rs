@@ -5,13 +5,13 @@
 //! named by `LOG10_API_KEY_ENV` (log10) / pi's `models.json` (which holds the NAME only).
 
 use crate::fixtures::{self, Fixture};
-use crate::util::{Args, append_line, provider_from_env, run, shell_ok, write_file};
+use crate::util::{Args, Ran, Usage, append_line, provider_from_env, run, shell_ok, write_file};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -157,6 +157,12 @@ pub struct Run {
     pub output: u64,
     pub reasoning: Option<u64>,
     pub wall_secs: f64,
+    /// Solved on the first attempt (equals `solved` unless a retry was allowed).
+    pub pass1: bool,
+    /// CPU seconds, peak working set of the launched process and peak commit of its whole tree.
+    pub cpu_secs: Option<f64>,
+    pub peak_ws: Option<u64>,
+    pub tree_peak: Option<u64>,
     pub cost: f64,
     pub first_request_tokens: u64,
     pub per_request_input: Vec<u64>,
@@ -200,6 +206,10 @@ pub fn metrics(
             Some(s(&|r| r.reasoning.unwrap_or(0)))
         },
         wall_secs: (wall * 10.0).round() / 10.0,
+        pass1: solved,
+        cpu_secs: None,
+        peak_ws: None,
+        tree_peak: None,
         cost: price.cost(i, cr, cw, o),
         first_request_tokens: per.first().copied().unwrap_or(0),
         per_request_input: per,
@@ -208,19 +218,67 @@ pub fn metrics(
     }
 }
 
+/// Median and max per harness of wall time, CPU time, peak working set of the launched process and
+/// peak commit of its whole process tree (Windows only; `n/a` elsewhere).
+pub fn resources(runs: &[Run]) -> String {
+    let mut s = String::new();
+    writeln!(
+        s,
+        "
+{:<6} {:>9} {:>9} {:>9} {:>9} {:>11} {:>11} {:>11} {:>11}",
+        "harn.",
+        "wall_med",
+        "wall_max",
+        "cpu_med",
+        "cpu_max",
+        "ws_med_MiB",
+        "ws_max_MiB",
+        "tree_med",
+        "tree_max"
+    )
+    .ok();
+    let mut hs: BTreeMap<&str, Vec<&Run>> = BTreeMap::new();
+    for r in runs {
+        hs.entry(r.harness.as_str()).or_default().push(r);
+    }
+    let stat = |v: Vec<f64>| -> (String, String) {
+        let mut v = v;
+        v.sort_by(f64::total_cmp);
+        match (v.get(v.len() / 2), v.last()) {
+            (Some(m), Some(x)) => (format!("{m:.1}"), format!("{x:.1}")),
+            _ => ("n/a".into(), "n/a".into()),
+        }
+    };
+    let mib = |x: u64| x as f64 / 1_048_576.0;
+    for (h, v) in &hs {
+        let (wm, wx) = stat(v.iter().map(|r| r.wall_secs).collect());
+        let (cm, cx) = stat(v.iter().filter_map(|r| r.cpu_secs).collect());
+        let (pm, px) = stat(v.iter().filter_map(|r| r.peak_ws).map(mib).collect());
+        let (tm, tx) = stat(v.iter().filter_map(|r| r.tree_peak).map(mib).collect());
+        writeln!(
+            s,
+            "{h:<6} {wm:>9} {wx:>9} {cm:>9} {cx:>9} {pm:>11} {px:>11} {tm:>11} {tx:>11}"
+        )
+        .ok();
+    }
+    s
+}
+
 /// Per harness over all its runs, plus per task x harness lines; `calls` adds the call sequences.
 pub fn summary(runs: &[Run], calls: bool) -> String {
     let mut s = String::new();
     writeln!(
         s,
-        "{:<10} {:<6} {:>6} {:>5} {:>9} {:>8} {:>8} {:>6} {:>6} {:>5} {:>9} {:>8}",
+        "{:<18} {:<6} {:>6} {:>5} {:>5} {:>9} {:>8} {:>8} {:>5} {:>6} {:>6} {:>5} {:>9} {:>8}",
         "task",
         "harn.",
         "solved",
+        "pass1",
         "req",
         "in/req",
         "uncached",
         "cached",
+        "hit%",
         "out",
         "reason",
         "wall",
@@ -251,15 +309,17 @@ pub fn summary(runs: &[Run], calls: bool) -> String {
         let first = v.iter().map(|r| r.first_request_tokens).sum::<u64>() / v.len().max(1) as u64;
         writeln!(
             s,
-            "{:<10} {:<6} {:>3}/{:<2} {:>5} {:>9} {:>8} {:>8} {:>6} {:>6} {:>5.0} {:>9.5} {:>8}",
+            "{:<18} {:<6} {:>3}/{:<2} {:>5} {:>5} {:>9} {:>8} {:>8} {:>5.1} {:>6} {:>6} {:>5.0} {:>9.5} {:>8}",
             name,
             h,
             solved,
             v.len(),
+            v.iter().filter(|r| r.pass1).count(),
             req,
             tin / req.max(1),
             sum(&|r| r.input),
             sum(&|r| r.cache_read),
+            100.0 * sum(&|r| r.cache_read) as f64 / tin.max(1) as f64,
             sum(&|r| r.output),
             reason,
             wall,
@@ -282,6 +342,7 @@ pub fn summary(runs: &[Run], calls: bool) -> String {
     for (h, v) in &harnesses {
         line(&mut s, "TOTAL", h, v);
     }
+    s.push_str(&resources(runs));
     if calls {
         for r in runs {
             writeln!(
@@ -340,7 +401,9 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
     )?;
     let env = provider_from_env(a.get("model"))?;
     Ok(Opts {
-        out: a.get("out").ok_or("--out DIR is required")?.into(),
+        // absolute: pi gets it through an environment variable and runs in another directory
+        out: std::path::absolute(a.get("out").ok_or("--out DIR is required")?)
+            .map_err(|e| e.to_string())?,
         log10: a.or("log10", "log10").into(),
         pi: a
             .or("pi", if cfg!(windows) { "pi.cmd" } else { "pi" })
@@ -362,57 +425,124 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
     })
 }
 
+/// Runs one harness once in `wd` with `prompt`; `aux` holds its home/session files.
+pub fn launch(
+    o: &Opts,
+    h: &str,
+    wd: &Path,
+    aux: &Path,
+    prompt: &str,
+) -> Result<(Ran, Vec<Req>), String> {
+    std::fs::create_dir_all(aux).map_err(|e| e.to_string())?;
+    match h {
+        "log10" => {
+            let home = aux.join("home");
+            std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+            let mut c = Command::new(&o.log10);
+            // The fixtures are throwaway copies: running them unconfined is the bench's consent.
+            c.args(["exec", "--json", "--no-sandbox", "--home"])
+                .arg(&home)
+                .arg("--workspace")
+                .arg(wd)
+                .args(["--model", &o.model, "--", prompt]);
+            let r = run(&mut c, o.timeout, &mut |_| {})?;
+            let reqs = parse_log10(&r.stdout);
+            Ok((r, reqs))
+        }
+        _ => {
+            let sess = aux.join("sess");
+            // A .cmd shim cannot take a multi-line prompt (Rust refuses newlines in batch arguments):
+            // run its node script directly.
+            let cli =
+                o.pi.parent()
+                    .map(|d| d.join("node_modules/@mariozechner/pi-coding-agent/dist/cli.js"))
+                    .filter(|p| o.pi.extension().is_some_and(|e| e == "cmd") && p.exists());
+            let mut c = match cli {
+                Some(js) => {
+                    let mut c = Command::new("node");
+                    c.arg(js);
+                    c
+                }
+                None => Command::new(&o.pi),
+            };
+            c.args(["--provider", "or", "--model", &o.model, "--session-dir"])
+                .arg(&sess)
+                .args(["-p", "--mode", "json", prompt]);
+            c.current_dir(wd)
+                .env("PI_CODING_AGENT_DIR", o.out.join("pi-agent"))
+                .env("PI_OFFLINE", "1")
+                .env("PI_TELEMETRY", "0");
+            let r = run(&mut c, o.timeout, &mut |_| {})?;
+            let files: Vec<String> = std::fs::read_dir(&sess)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                .collect();
+            Ok((r, parse_pi(&files)))
+        }
+    }
+}
+
+pub fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::remove_dir_all(to).ok();
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for e in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        let t = to.join(e.file_name());
+        if e.path().is_dir() {
+            copy_dir(&e.path(), &t)?;
+        } else {
+            std::fs::copy(e.path(), &t).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Folds the attempts of one run into a `Run`: requests and cost add up, wall and CPU add up, peaks
+/// take the maximum.
+pub fn finish(
+    id: (&str, &str, usize),
+    solved: bool,
+    pass1: bool,
+    parts: &[(Ran, Vec<Req>)],
+    price: &Price,
+) -> Run {
+    let reqs: Vec<Req> = parts.iter().flat_map(|(_, r)| r.clone()).collect();
+    let wall = parts.iter().map(|(r, _)| r.secs).sum();
+    let err = parts.iter().find_map(|(r, q)| {
+        if r.timed_out {
+            Some("timeout".to_owned())
+        } else if q.is_empty() {
+            Some(r.stderr.chars().take(300).collect())
+        } else {
+            None
+        }
+    });
+    let mut m = metrics(id, solved, wall, &reqs, price, err);
+    m.pass1 = pass1;
+    let sum = |f: &dyn Fn(&Usage) -> Option<f64>| {
+        let v: Vec<f64> = parts.iter().filter_map(|(r, _)| f(&r.usage)).collect();
+        (!v.is_empty()).then(|| v.iter().sum::<f64>())
+    };
+    let max =
+        |f: &dyn Fn(&Usage) -> Option<u64>| parts.iter().filter_map(|(r, _)| f(&r.usage)).max();
+    m.cpu_secs = sum(&|u| u.cpu_secs).map(|c| (c * 100.0).round() / 100.0);
+    m.peak_ws = max(&|u| u.peak_ws);
+    m.tree_peak = max(&|u| u.tree_peak);
+    m
+}
+
 fn one(o: &Opts, h: &str, f: &Fixture, k: usize) -> Result<Run, String> {
     let tag = format!("{}-{h}-r{k}", f.id);
     let wd = o.out.join("work").join(&tag);
     fixtures::materialize(f, &wd)?;
     let aux = o.out.join("aux").join(&tag);
     std::fs::remove_dir_all(&aux).ok();
-    std::fs::create_dir_all(&aux).map_err(|e| e.to_string())?;
-    let (ran, reqs) = if h == "log10" {
-        let home = aux.join("home");
-        std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
-        let mut c = Command::new(&o.log10);
-        // The fixtures are throwaway copies: running them unconfined is the bench's consent.
-        c.args(["exec", "--json", "--no-sandbox", "--home"])
-            .arg(&home)
-            .arg("--workspace")
-            .arg(&wd)
-            .args(["--model", &o.model, "--", f.prompt]);
-        let r = run(&mut c, o.timeout, &mut |_| {});
-        let reqs = r
-            .as_ref()
-            .map(|r| parse_log10(&r.stdout))
-            .unwrap_or_default();
-        (r, reqs)
-    } else {
-        let sess = aux.join("sess");
-        let mut c = Command::new(&o.pi);
-        c.args(["--provider", "or", "--model", &o.model, "--session-dir"])
-            .arg(&sess)
-            .args(["-p", "--mode", "json", f.prompt]);
-        c.current_dir(&wd)
-            .env("PI_CODING_AGENT_DIR", o.out.join("pi-agent"))
-            .env("PI_OFFLINE", "1")
-            .env("PI_TELEMETRY", "0");
-        let r = run(&mut c, o.timeout, &mut |_| {});
-        let files: Vec<String> = std::fs::read_dir(&sess)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
-            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-            .collect();
-        (r, parse_pi(&files))
-    };
-    let (wall, err) = match &ran {
-        Ok(r) if r.timed_out => (r.secs, Some("timeout".to_owned())),
-        Ok(r) if reqs.is_empty() => (r.secs, Some(r.stderr.chars().take(300).collect())),
-        Ok(r) => (r.secs, None),
-        Err(e) => (0.0, Some(e.clone())),
-    };
+    let part = launch(o, h, &wd, &aux, f.prompt)?;
     let solved = shell_ok(f.check, &wd, Duration::from_secs(120));
-    Ok(metrics((h, f.id, k), solved, wall, &reqs, &o.price, err))
+    Ok(finish((h, f.id, k), solved, solved, &[part], &o.price))
 }
 
 pub fn execute(o: &Opts) -> Result<Vec<Run>, String> {

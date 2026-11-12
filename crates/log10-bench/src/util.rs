@@ -161,6 +161,91 @@ pub struct Ran {
     pub code: Option<i32>,
     pub secs: f64,
     pub timed_out: bool,
+    pub usage: Usage,
+}
+
+/// What the process tree cost. `None` where the platform cannot say (only Windows measures).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Usage {
+    /// `PeakWorkingSetSize` of the process that was launched (what `rss` measures).
+    pub peak_ws: Option<u64>,
+    /// Peak commit summed over the whole tree (Job `PeakJobMemoryUsed`): helpers and shells count.
+    pub tree_peak: Option<u64>,
+    /// User + kernel CPU seconds of the whole tree (Job accounting).
+    pub cpu_secs: Option<f64>,
+}
+
+/// A Job object holding the child and everything it starts; closed on drop.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Job objects have no std equivalent")]
+mod job {
+    use super::Usage;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+
+    pub struct Job(HANDLE);
+    impl Job {
+        pub fn with(child: &std::process::Child) -> Option<Job> {
+            // SAFETY: plain FFI; the child handle is live and owned by `child`.
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if h.is_null() {
+                    return None;
+                }
+                let job = Job(h);
+                (AssignProcessToJobObject(h, child.as_raw_handle()) != 0).then_some(job)
+            }
+        }
+        pub fn usage(&self, child: &std::process::Child) -> Usage {
+            // SAFETY: zeroed structs are plain data; sizes are passed with each query.
+            unsafe {
+                let mut u = Usage::default();
+                let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+                c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+                if GetProcessMemoryInfo(child.as_raw_handle(), &mut c, c.cb) != 0 {
+                    u.peak_ws = Some(c.PeakWorkingSetSize as u64);
+                }
+                let mut e: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                if QueryInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw mut e).cast(),
+                    std::mem::size_of_val(&e) as u32,
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    u.tree_peak = Some(e.PeakJobMemoryUsed as u64);
+                }
+                let mut a: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                if QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut a).cast(),
+                    std::mem::size_of_val(&a) as u32,
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    // 100 ns units
+                    u.cpu_secs = Some((a.TotalUserTime + a.TotalKernelTime) as f64 / 1e7);
+                }
+                u
+            }
+        }
+    }
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is ours and closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
 }
 
 /// Runs `cmd` to the end or until `timeout`. `tick` sees the live child about every 10 ms and once
@@ -184,6 +269,8 @@ pub fn run(
             String::from_utf8_lossy(&b).into_owned()
         })
     }
+    #[cfg(windows)]
+    let job = job::Job::with(&child); // shortcut: a grandchild started before this line is missed, nothing starts that fast
     let out = child.stdout.take().map(drain);
     let err = child.stderr.take().map(drain);
     let mut timed_out = false;
@@ -201,6 +288,10 @@ pub fn run(
         }
     };
     tick(&child);
+    #[cfg(windows)]
+    let usage = job.map(|j| j.usage(&child)).unwrap_or_default();
+    #[cfg(not(windows))]
+    let usage = Usage::default();
     let join = |h: Option<std::thread::JoinHandle<String>>| {
         h.and_then(|h| h.join().ok()).unwrap_or_default()
     };
@@ -210,6 +301,7 @@ pub fn run(
         code: status.and_then(|s| s.code()),
         secs: start.elapsed().as_secs_f64(),
         timed_out,
+        usage,
     })
 }
 

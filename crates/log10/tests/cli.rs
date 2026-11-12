@@ -13,8 +13,18 @@ fn bin() -> Command {
     c.env("LOG10_PROVIDER", "openai-chat")
         .env("LOG10_BASE_URL", "http://127.0.0.1:1")
         .env("LOG10_MODEL", "m")
-        .env_remove("OPENAI_API_KEY");
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("LOG10_EFFORT");
     c
+}
+
+#[test]
+fn effort_reaches_the_request_only_when_set() {
+    let args = ["exec", "--dump-request", "--", "hi"];
+    let body = |c: &mut Command| String::from_utf8(c.args(args).output().unwrap().stdout).unwrap();
+    assert!(!body(&mut bin()).contains("reasoning_effort"));
+    let low = body(bin().env("LOG10_EFFORT", "low"));
+    assert!(low.contains(r#""reasoning_effort":"low""#), "{low}");
 }
 
 #[test]

@@ -17,7 +17,8 @@ SANDBOX: the OS sandbox is not wired in yet, so by default the model may only re
   consent for that run: every write and command runs without a question, and each is recorded\n\
   as an approval answered by --no-sandbox in the host log (session host-config).\n\n\
 ENV: LOG10_PROVIDER (anthropic|openai-chat|openai-responses), LOG10_MODEL, LOG10_BASE_URL,\n  \
-LOG10_API_KEY_ENV (name of the variable holding the key), LOG10_WINDOW (context tokens)\n";
+LOG10_API_KEY_ENV (name of the variable holding the key), LOG10_WINDOW (context tokens),\n  \
+LOG10_EFFORT (reasoning effort sent to the model, e.g. low|medium|high; unset = provider default)\n";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Exec {
