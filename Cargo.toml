@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/log10-proto", "crates/log10-kernel", "crates/log10-host", "crates/log10-cell", "crates/log10", "crates/log10-bench"]
+members = ["crates/log10-proto", "crates/log10-kernel", "crates/log10-host", "crates/log10-cell", "crates/log10", "crates/log10-bench", "crates/log10-gui"]
 default-members = ["crates/log10-proto", "crates/log10-kernel", "crates/log10-host", "crates/log10-cell", "crates/log10"]
 
 [workspace.package]

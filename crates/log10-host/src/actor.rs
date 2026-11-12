@@ -760,6 +760,7 @@ async fn run_turn<S: Store, M: Model, C: Cell>(
 ) -> Result<TurnEnd, Error> {
     if live.is_none() {
         let ports = Ports {
+            sleep: crate::model::tokio_sleep(),
             store: cfg.store.clone(),
             model: cfg.model.clone(),
             cell: Rc::new((cfg.make_cell)(Path::new(&workspace))),

@@ -71,11 +71,15 @@ def askJoin (effect : Effect) (root waiter : Nat) : Attention → Option (Attent
       some ({ it with waiters := it.waiters ++ [waiter] } :: rest, it.request)
     else (askJoin effect root waiter rest).map fun (r, id) => (it :: r, id)
 
--- mirrors crates/log10-kernel/src/attention.rs:Attention::ask
-def ask (att : Attention) (request : Nat) (effect : Effect) (root waiter : Nat) : Attention × Nat :=
+-- mirrors crates/log10-kernel/src/attention.rs:Attention::ask (`none` = DuplicateRequest: a new
+-- card whose id is already on the queue)
+def ask (att : Attention) (request : Nat) (effect : Effect) (root waiter : Nat) :
+    Option (Attention × Nat) :=
   match askJoin effect root waiter att with
-  | some r => r
-  | none => (att ++ [⟨request, effect, root, [waiter]⟩], request)
+  | some r => some r
+  | none =>
+    if att.any (·.request == request) then none
+    else some (att ++ [⟨request, effect, root, [waiter]⟩], request)
 
 -- mirrors crates/log10-kernel/src/attention.rs:scopes
 def scopes (e : Effect) : List Scope :=

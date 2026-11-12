@@ -18,7 +18,10 @@ SANDBOX: the OS sandbox is not wired in yet, so by default the model may only re
   as an approval answered by --no-sandbox in the host log (session host-config).\n\n\
 ENV: LOG10_PROVIDER (anthropic|openai-chat|openai-responses), LOG10_MODEL, LOG10_BASE_URL,\n  \
 LOG10_API_KEY_ENV (name of the variable holding the key), LOG10_WINDOW (context tokens),\n  \
-LOG10_EFFORT (reasoning effort sent to the model, e.g. low|medium|high; unset = provider default)\n";
+LOG10_EFFORT (reasoning effort sent to the model, e.g. low|medium|high; unset = provider default)\n\n\
+HOME: --home DIR, else %LOCALAPPDATA%\\log10-agent (Windows) or $XDG_DATA_HOME/log10-agent. It holds\n  \
+config.json (provider, base_url, model, api_key_env or key, effort; ENV above overrides it) and\n  \
+keys/<id> (an API key file, owner-only; `key` names the id). Keys are never printed or logged.\n";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Exec {

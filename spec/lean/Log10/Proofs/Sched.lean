@@ -1,4 +1,4 @@
-import Log10.Statements.Sched
+import Log10.Proofs.SchedLemmas
 
 /-! Proofs of Log10/Statements/Sched.lean. Replace each `sorry`; never edit the statements. -/
 
@@ -14,10 +14,33 @@ theorem inv_resuming : Stmt.inv_resuming := by
   constructor <;> simp [State.resuming, State.withPaused, Stmt.runningSlots]
 
 theorem inv_step : Stmt.inv_step := by
-  sorry
+  intro b s ev hInv hev
+  have h1 := sched_inv_stepEvent b s ev hInv hev
+  obtain ⟨w, st, hstep⟩ := sched_step_shape s ev
+  rw [hstep]
+  apply sched_inv_flags
+  split
+  · exact sched_inv_startLoop b _ _ h1
+  · exact h1
 
 theorem budget_never_exceeded : Stmt.budget_never_exceeded := by
-  sorry
+  intro b evs hlive
+  have h : ∀ (evs : List Event) (s : State), (∀ ev ∈ evs, Stmt.LiveEvent ev) → Stmt.Inv b s →
+      Stmt.Inv b (evs.foldl (fun s ev => (step s ev).1) s) := by
+    intro evs
+    induction evs with
+    | nil => intro s _ hs; exact hs
+    | cons ev evs ih =>
+      intro s hl hs
+      simp only [List.foldl_cons]
+      apply ih _ (fun e he => hl e (List.mem_cons_of_mem _ he))
+      apply inv_step b s ev hs
+      intro n hn
+      have := hl ev List.mem_cons_self
+      rw [hn] at this
+      exact this
+  have hI := h evs (State.new b) hlive (inv_new b)
+  exact ⟨hI.tokens, hI.concurrency, hI.agents⟩
 
 theorem start_after_deps : Stmt.start_after_deps := by
   have start_pres : ∀ (s : State) (a j : Nat) (v u : Slot),
@@ -143,6 +166,8 @@ theorem start_after_deps : Stmt.start_after_deps := by
       simp only [stepEvent]
       repeat' split
       all_goals simp
+    | charged n =>
+      simp only [stepEvent]; simp
     | rateLimited =>
       simp only [stepEvent]; simp
     | succeeded =>
@@ -260,6 +285,8 @@ theorem start_within_capacity : Stmt.start_within_capacity := by
       simp only [stepEvent]
       repeat' split
       all_goals simp
+    | charged n =>
+      simp only [stepEvent]; simp
     | rateLimited =>
       simp only [stepEvent]; simp
     | succeeded =>
@@ -464,6 +491,10 @@ theorem terminal_is_final : Stmt.terminal_is_final := by
               exact cancel_pres _ _ _ (hgetset _) htne
           · exact hi
         · exact hi
+    | charged n =>
+      intro i t hi ht
+      simp only [stepEvent]
+      exact hi
     | rateLimited =>
       intro i t hi ht
       simp only [stepEvent]
@@ -515,10 +546,27 @@ theorem terminal_is_final : Stmt.terminal_is_final := by
   · exact startLoop_pres _ _ i0 t0 h1 htne
   · exact h1
 
+/-- The live start and the replay start, as `sched_record_replay` needs them. -/
+theorem record_replay_from_new (b : Budget) (evs : List Event)
+    (hlive : ∀ ev ∈ evs, Stmt.LiveEvent ev) :
+    let live := Stmt.record (State.new b) evs
+    let rep := Stmt.replay (State.resuming b) live.2
+    Stmt.sameCore live.1 rep.1 ∧ rep.1.paused = true ∧ (∀ n, Action.start n ∉ rep.2) ∧
+      Stmt.Inv b live.1 ∧ live.1.paused = false ∧
+      (live.1.stopped = true ∨ ∀ i, live.1.ready i = false) :=
+  sched_record_replay b evs (State.new b) (State.resuming b) (inv_new b) rfl rfl rfl
+    (Or.inr fun i => by simp [State.ready, State.new, State.withPaused]) hlive
+
 theorem replay_reproduces_live : Stmt.replay_reproduces_live := by
-  sorry
+  intro b evs hlive
+  obtain ⟨hc, -, hno, -⟩ := record_replay_from_new b evs hlive
+  refine ⟨?_, hno⟩
+  rw [hc]
+  rfl
 
 theorem resume_idempotent : Stmt.resume_idempotent := by
-  sorry
+  intro b evs hlive
+  obtain ⟨hc, -, -, -, -, hsat⟩ := record_replay_from_new b evs hlive
+  exact sched_resume_noop _ _ hc hsat
 
 end Log10.Proof

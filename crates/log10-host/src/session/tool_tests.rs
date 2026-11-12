@@ -187,6 +187,7 @@ async fn many_tools_search_load_call_and_stay_byte_identical() {
                 text("must not be asked", 1),
             ]);
             let ports = Ports {
+                sleep: crate::model::tokio_sleep(),
                 store: store.clone(),
                 model: model.clone(),
                 cell: Rc::new(NoCell),
@@ -311,6 +312,7 @@ async fn many_tools_search_load_call_and_stay_byte_identical() {
                 .unwrap();
             let model2 = Scripted::new(vec![calls(vec![call("d1", "g2_tool17", json!({}))], 1)]);
             let ports = Ports {
+                sleep: crate::model::tokio_sleep(),
                 store: store.clone(),
                 model: model2,
                 cell: Rc::new(NoCell),
@@ -373,6 +375,7 @@ async fn gated(name: &str, swap: bool) -> (Vec<log10_kernel::policy::Effect>, St
         ..Toolbox::default()
     });
     let ports = Ports {
+        sleep: crate::model::tokio_sleep(),
         store: store.clone(),
         model: model.clone(),
         cell: Rc::new(NoCell),

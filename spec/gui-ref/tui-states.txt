@@ -1,0 +1,84 @@
+--- running (production renderer / TestBackend) ---
+▸ ⠋ 実行 cargo test -p cart · 12s
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--- error (production renderer / TestBackend) ---
+▾ ツールを1回使用
+▶ 実行  cargo test -p cart  失敗
+  test failed
+r もう一度
+× コマンドが失敗しました
+r もう一度
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--- approval-unread (production renderer / TestBackend) ---
+確認
+● 非公開データを含みます
+この通信を許可しますか？
+送信先: example.test
+全文 0/4
+[全文を確認 (0/4) · Space]    [拒否 · d]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--- approval-read (production renderer / TestBackend) ---
+確認
+● 非公開データを含みます
+この通信を許可しますか？
+送信先: example.test
+全文 4/4
+NET - confirm - label private/external
+host: example.test
+method: POST
+principal: model
+[全文を確認 (4/4) · Space]    [拒否 · d]
+
+
+
+
+
+
+
+
+
+

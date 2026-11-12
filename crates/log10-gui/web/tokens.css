@@ -1,0 +1,77 @@
+/* log10 design tokens, shadcn/ui style: a neutral grey scale, one blue accent, red and orange for
+   alerts only, 1px --line borders and one radius scale. This is the ONLY file allowed to carry
+   colour literals; components.css and screens/*.css must reference var(--...).
+   The first `:root` block is the single colour table, `light-dark(<light>,<dark>)` per token;
+   src/ui/tokens.rs reads both halves from it and proves them. The theme is `color-scheme`. */
+:root{
+  color-scheme:light dark;
+  --desk:light-dark(#E4E4E4,#0C0C0C);
+  --nav-bg:light-dark(#EDEDED,#212121);
+  --chrome:light-dark(#ECECEC,#1F1F1F);
+  --bg:light-dark(#F6F6F6,#171717);
+  --surface:light-dark(#FFFFFF,#1E1E1E);
+  --surface2:light-dark(#EEEEEE,#262626);
+  --line:light-dark(#D0D0D0,#343434);
+  --text:light-dark(#1E1E1E,#ECECEC);
+  --muted:light-dark(#5E5E5E,#A0A0A0);
+  --accent:light-dark(#2563EB,#2563EB);
+  --on-accent:light-dark(#FFFFFF,#FFFFFF);
+  --focus:light-dark(#2B65C8,#6AA5FF);
+  --ok:light-dark(#4A4A4A,#BDBDBD);
+  --warn:light-dark(#E06A00,#FF8A1F);
+  --done:light-dark(#666666,#BDBDBD);
+  --bad:light-dark(#D3241B,#FF4D42);
+  --add:light-dark(#ECECEC,#222222);
+  --dele:light-dark(#E2E2E2,#2C2C2C);
+  --soft:light-dark(#E9E9E9,#2A2A2A);
+  --sel-bg:light-dark(#EAEAEA,#2A2A2A);
+  --selected:light-dark(#DDE9FC,#1E3557);
+  --selected-line:light-dark(#2B65C8,#6AA5FF);
+  --selected-text:light-dark(#0B3A86,#D7E6FF);
+  --st-running:light-dark(#5E5E5E,#A0A0A0);
+  --ask-text:light-dark(#A84C00,#FF9E45);
+  --s-bg:light-dark(#F5F5F5,#202020);
+  --s-text:light-dark(#222222,#ECECEC);
+  --s-muted:light-dark(#595959,#A0A0A0);
+  --s-line:light-dark(#DCDCDC,#343434);
+  --s-mark:light-dark(#E06A00,#FF8A1F);
+  --s-native:light-dark(#ECECEC,#262626);
+  --s-pill:light-dark(#222222,#ECECEC);
+  --s-pill-text:light-dark(#FFFFFF,#202020);
+  --s-disabled:light-dark(#E2E2E2,#2C2C2C);
+  --s-disabled-text:light-dark(#595959,#A0A0A0);
+  --fact-bg:light-dark(#ECECEC,#232323);
+  --fact-text:light-dark(#222222,#ECECEC);
+  --scrim:light-dark(rgba(0,0,0,.42),rgba(0,0,0,.62));
+}
+/* Theme choice (Settings > Appearance): `system` keeps `light dark`. */
+html:has(.shell[data-theme=light]){color-scheme:light}
+html:has(.shell[data-theme=dark]){color-scheme:dark}
+:root{
+  --zoom:1;
+  --fs:calc(var(--zoom)*clamp(13px,10px + .2vw,16px));font-size:var(--fs);
+  --nav:clamp(15rem,13vw,22rem);
+  --body:"Yu Gothic UI","Meiryo UI","Hiragino Sans","Noto Sans JP","Segoe UI",system-ui,sans-serif;
+  --mono:ui-monospace,"Cascadia Mono","BIZ UDGothic",Consolas,"Courier New",monospace;
+  /* 8px grid: --s2/--s4/--s5 are the steps (8/16/24), --s1/--s3 the half steps (4/12). */
+  --s1:0.25rem;--s2:0.5rem;--s3:0.75rem;--s4:1rem;--s5:1.5rem;
+  /* One radius scale: rows, windows and dialogs derive from --radius. */
+  --radius:0.5rem;--r-sm:calc(var(--radius) - 2px);--r-row:var(--radius);--radius-window:calc(var(--radius) + 4px);--r-pill:999px;
+  --shadow:0 10px 36px -8px rgba(0,0,0,.14);--shadow-modal:0 28px 70px -14px rgba(0,0,0,.35);
+  --g:clamp(24px,1.6vw,56px);
+  --topbar-h:0px;--pane-header-h:36px;--icon-button:2rem;--control-h:2.15rem;--ring-w:2px;
+  /* Motion: every interface transition is <= 220 ms; --settle is the graph's layout move only. */
+  --dur-fast:120ms;--dur:220ms;--settle:350ms;--shimmer:1.6s;
+  --ease:cubic-bezier(.22,.8,.3,1);--ease-out:cubic-bezier(.16,1,.3,1);
+  /* Font sizes are plain rem (never below 12px); the text size preference scales --zoom. */
+  --type-11:max(12px,.87rem);--type-12:max(12px,.87rem);--type-13:max(12px,.93rem);
+  --type-14:max(13px,1rem);--type-16:max(14px,1rem);--type-18:max(16px,1.125rem);
+}
+html:has(.shell[data-text-size="900"]){--zoom:.9}
+html:has(.shell[data-text-size="1150"]){--zoom:1.15}
+html:has(.shell[data-text-size="1300"]){--zoom:1.3}
+.shell{font:var(--type-14)/1.7 var(--body)}
+/* No motion at all: the preference or the system setting turns every animation and transition off. */
+.shell[data-motion=reduce],.shell[data-motion=reduce] *,.shell[data-motion=reduce] *::before,.shell[data-motion=reduce] *::after{animation:none!important;transition:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+@media (forced-colors:active){:focus-visible{outline:2px solid CanvasText}}

@@ -44,16 +44,22 @@ structure AskCall where
   root : Nat
   waiter : Nat
 
-/-- The queue after a sequence of asks from empty. -/
-def askAll (qs : List AskCall) : Attention :=
-  qs.foldl (fun att q => (ask att q.request q.effect q.root q.waiter).1) []
+/-- One ask on (queue, accepted asks): a refused ask (duplicate id) changes neither. -/
+def askStep (acc : Attention × List AskCall) (q : AskCall) : Attention × List AskCall :=
+  match ask acc.1 q.request q.effect q.root q.waiter with
+  | some (att, _) => (att, acc.2 ++ [q])
+  | none => acc
 
-/-- Inv 8: the answered card's waiters are exactly the askers with the same (key, root), in
-order. -/
+/-- The queue after a sequence of asks from empty, and the asks it accepted. -/
+def askAll (qs : List AskCall) : Attention × List AskCall :=
+  qs.foldl askStep ([], [])
+
+/-- Inv 8: the answered card's waiters are exactly the accepted askers with the same
+(key, root), in order. -/
 def answer_reaches_same_key_and_root : Prop :=
   ∀ (qs : List AskCall) (a : Answer) (rest : Attention) (r : Resolved),
-    answer (askAll qs) a = .ok (rest, r) →
-      r.item.waiters = (qs.filter fun q =>
+    answer (askAll qs).1 a = .ok (rest, r) →
+      r.item.waiters = ((askAll qs).2.filter fun q =>
         q.effect.key == r.item.effect.key && q.root == r.item.root).map (·.waiter)
 
 /-- Inv 8: answering removes only the answered card; every other card stays. -/

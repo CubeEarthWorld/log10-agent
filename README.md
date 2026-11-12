@@ -32,7 +32,7 @@ log10 --help
 log10 exec "task text"
 ```
 
-The provider is chosen by `LOG10_PROVIDER`, `LOG10_BASE_URL`, `LOG10_MODEL` and `LOG10_API_KEY_ENV` (the name of the variable that holds the key).
+The provider is chosen by `LOG10_PROVIDER`, `LOG10_BASE_URL`, `LOG10_MODEL` and `LOG10_API_KEY_ENV` (the name of the variable that holds the key). They can also live in `config.json` in the home (`%LOCALAPPDATA%\log10-agent`, or `$XDG_DATA_HOME/log10-agent`), where `"key": "id"` names a key file `keys/id`; the variables override the file.
 
 ## Use as a library
 

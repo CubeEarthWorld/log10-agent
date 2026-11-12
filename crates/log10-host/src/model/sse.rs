@@ -22,7 +22,7 @@ fn retry(m: impl Into<String>) -> ModelError {
 fn api_error(e: &Value) -> ModelError {
     let code = format!("{}{}", str_of(e, "type"), str_of(e, "code"));
     let msg = str_of(e, "message").chars().take(200).collect::<String>();
-    if super::http::is_context_length(&format!("{code} {msg}")) {
+    if super::retry::is_context_length(&format!("{code} {msg}")) {
         ModelError::ContextLength(msg)
     } else if code.contains("rate_limit") {
         ModelError::RateLimited { retry_after: None }

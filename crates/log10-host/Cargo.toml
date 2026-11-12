@@ -11,28 +11,39 @@ rust-version.workspace = true
 [dependencies]
 log10-proto = { path = "../log10-proto" }
 log10-kernel = { path = "../log10-kernel" }
-log10-cell = { path = "../log10-cell" }
+log10-cell = { path = "../log10-cell", optional = true }
 futures-util = { workspace = true }
 # Not in [workspace.dependencies]; log10-bench uses the same pin and features.
-tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time", "io-util", "io-std", "fs", "process", "net"] }
+tokio = { version = "1", default-features = false, features = ["macros", "sync"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 blake3 = { workspace = true }
 # Model wires (W4). No ring/aws-lc/openssl.
-hyper = { version = "1", default-features = false, features = ["http1", "client"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
-http-body-util = "0.1"
-http = "1"
-bytes = "1"
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = "0.0.2-alpha"
-tokio-rustls = { version = "0.26", default-features = false }
-webpki-roots = "1"
+hyper = { version = "1", default-features = false, features = ["http1", "client"], optional = true }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+http = { version = "1", optional = true }
+bytes = { version = "1", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
+rustls-rustcrypto = { version = "0.1.0-pre.0", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, optional = true }
+webpki-roots = { version = "1", optional = true }
 # A2A v1 types only (official a2aproject/a2a-rs); the conductor maps kernel tasks to them (design 3.13).
-a2a-lf = "0.4.2"
+a2a-lf = { version = "0.4.2", optional = true }
 # MCP client, official SDK (design 3.4). stdio only: the HTTP transports pull reqwest; HTTP servers go
 # through the egress proxy (W9b) with a hyper client in phase 2.
-rmcp = { version = "3.9", default-features = false, features = ["client", "transport-async-rw"] }
+rmcp = { version = "3.9", default-features = false, features = ["client", "transport-async-rw"], optional = true }
+
+[features]
+# Everything that needs an OS: TLS model wire, file store, local cell, MCP, A2A, the actor and the
+# conductor. Without it the session loop, tools, encode/decode and the traits build for
+# wasm32-unknown-unknown; the app supplies Store, Model, Cell and Sleep.
+default = ["native"]
+native = [
+    "dep:log10-cell", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:http", "dep:bytes",
+    "dep:rustls", "dep:rustls-rustcrypto", "dep:tokio-rustls", "dep:webpki-roots", "dep:a2a-lf", "dep:rmcp",
+    "tokio/rt", "tokio/time", "tokio/io-util", "tokio/io-std", "tokio/fs", "tokio/process", "tokio/net",
+]
 
 [lints]
 workspace = true

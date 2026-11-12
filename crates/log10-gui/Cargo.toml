@@ -1,0 +1,31 @@
+[package]
+name = "log10-gui"
+version = "0.1.0"
+description = "log10 desktop GUI (Dioxus, tao, wry); talks to the host over log10-proto"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+log10-proto = { path = "../log10-proto", version = "0.1.0" }
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+dioxus = { version = "=0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks", "third-party-renderer"] }
+dioxus-html = { version = "=0.7.10", default-features = false, features = ["serialize"] }
+dioxus-interpreter-js = { version = "=0.7.10", default-features = false, features = ["binary-protocol"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+tao = { version = "0.37", default-features = false, features = ["rwh_06", "x11"] }
+wry = "0.57"
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,16 +1,37 @@
-import Log10.Model.Core
+import Log10.Model.Sched
 
-/-! The leader's per-episode context. There is no Rust `brief` yet: this models the contract of
-spec/design.md §3.9 "常時稼働と文脈の汚染" so the Host implementation has a target. -/
+/-! The leader's per-episode context: crates/log10-kernel/src/brief.rs.
+
+Text is bytes (one `Nat` per byte). Labels are their ASCII bytes; a number is one element, since
+the statements are about which inputs reach the brief and how long it is, not about digits.
+shortcut: `cut` (a prefix of at most `n` bytes ending on a char boundary) is `take n`, exact for
+ASCII and an upper bound otherwise; model the boundary if a statement needs exact lengths. -/
 
 namespace Log10
 
 -- bytes of rendered text (one element per byte)
 abbrev Bytes := List Nat
 
--- mirrors spec/design.md §3.9 (進行中の作戦: the request verbatim, phase, counts by state,
--- budget left, task names of at most 64 bytes)
+-- an ASCII label's bytes
+def lit (s : String) : Bytes := s.toList.map Char.toNat
+
+-- mirrors crates/log10-kernel/src/brief.rs:BOUND and the per-section caps
+def BOUND : Nat := 8192
+def NAME_MAX : Nat := 64
+def SUMMARY_MAX : Nat := 1024
+def TRIGGER_MAX : Nat := 2048
+def EXCHANGE_MAX : Nat := 512
+def STANDING_MAX : Nat := 4096
+
+def sep : Bytes := [10]
+
+-- mirrors crates/log10-kernel/src/brief.rs:cut
+def cut (s : Bytes) (n : Nat) : Bytes := s.take n
+
+-- mirrors crates/log10-kernel/src/brief.rs:RunView (`counts`: pending, running, done, failed,
+-- cancelled)
 structure RunView where
+  id : Bytes
   request : Bytes
   phase : Nat
   counts : List Nat
@@ -18,23 +39,28 @@ structure RunView where
   taskNames : List Bytes
   deriving DecidableEq, Repr
 
--- mirrors spec/design.md §3.9 (起きた理由: a human utterance or a typed report of ≤ 1KB)
-inductive Trigger
-  | human (utterance : Bytes)
-  | report (status : Nat) (passed : Bool) (summary : Bytes)
-  | schedule (id : Nat)
-  | message (id : Nat)
+-- mirrors crates/log10-kernel/src/brief.rs:CardView
+structure CardView where
+  run : Bytes
+  kind : Kind
+  count : Nat
   deriving DecidableEq, Repr
 
--- mirrors spec/design.md §3.9 (the brief's inputs: the present state only)
+-- mirrors crates/log10-kernel/src/brief.rs:Trigger
+inductive Trigger
+  | human (text : Bytes)
+  | report (status : Status) (passed : Bool) (summary : Bytes)
+  | message (text : Bytes)
+  deriving DecidableEq, Repr
+
+-- mirrors crates/log10-kernel/src/brief.rs:Present
 structure Present where
   standing : List Bytes
   runs : List RunView
-  attention : List Bytes
-  upcoming : List Bytes
+  cards : List CardView
+  proposals : Nat
   trigger : Trigger
   lastExchange : Option (Bytes × Bytes)
-  recalled : List Bytes
   deriving DecidableEq, Repr
 
 -- everything the Host holds; only `present` may reach the model
@@ -45,38 +71,88 @@ structure History where
   finishedRuns : List RunView
   deriving Repr
 
--- mirrors spec/design.md §3.9 (ブリーフは 8KB 以下)
-def BOUND : Nat := 8192
+-- mirrors crates/log10-kernel/src/brief.rs:STANDING_LABEL
+def standingLabel : Bytes := lit "standing: "
 
-def sep : Bytes := [10]
+-- mirrors crates/log10-kernel/src/brief.rs:standing_cost
+def standingCost (s : Bytes) : Nat := standingLabel.length + s.length + 1
 
--- mirrors spec/design.md §3.9 (進行中の作戦, full form)
-def renderRun (r : RunView) : Bytes :=
-  r.request ++ [r.phase] ++ r.counts ++ [r.budgetLeft] ++ r.taskNames.flatMap (·.take 64 ++ sep)
+-- mirrors crates/log10-kernel/src/brief.rs:status
+def statusWord : Status → Bytes
+  | .pending => lit "pending"
+  | .running => lit "running"
+  | .done => lit "done"
+  | .failed => lit "failed"
+  | .cancelled => lit "cancelled"
 
--- mirrors spec/design.md §3.9 (作戦ごとの数値だけにまとめる)
-def renderRunNumbers (r : RunView) : Bytes := [r.phase] ++ r.counts ++ [r.budgetLeft]
+-- mirrors crates/log10-kernel/src/policy.rs:Kind::name
+def kindName : Kind → Bytes
+  | .net => lit "net"
+  | .protectedWrite => lit "protected_write"
+  | .escalate => lit "escalate"
+  | .spawn => lit "spawn"
+  | .connector => lit "connector"
+  | .config => lit "config"
 
--- mirrors spec/design.md §3.9 (起きた理由)
+-- mirrors crates/log10-kernel/src/brief.rs:run
+def renderRun (full : Bool) (r : RunView) : Bytes :=
+  (if full then lit "run " ++ r.id ++ lit ": " ++ r.request ++ sep
+   else lit "run " ++ r.id ++ lit ":" ++ sep)
+  ++ lit "  phase " ++ [r.phase] ++ lit "; " ++ r.counts ++ lit "; budget left "
+  ++ [r.budgetLeft] ++ sep
+  ++ (if full && !r.taskNames.isEmpty then
+        lit "  tasks: " ++ (lit ", ").intercalate (r.taskNames.map (cut · NAME_MAX)) ++ sep
+      else [])
+
+-- mirrors crates/log10-kernel/src/brief.rs:render (the trigger)
 def renderTrigger : Trigger → Bytes
-  | .human u => u
-  | .report st ok s => [st, if ok then 1 else 0] ++ s.take 1024
-  | .schedule id => [id]
-  | .message id => [id]
+  | .human t => lit "woken by the human: " ++ cut t TRIGGER_MAX ++ sep
+  | .report st ok s =>
+    lit "woken by a report: " ++ statusWord st ++ lit " verified="
+      ++ (if ok then lit "true" else lit "false") ++ sep ++ cut s SUMMARY_MAX ++ sep
+  | .message t => lit "woken by the host: " ++ cut t TRIGGER_MAX ++ sep
 
--- mirrors spec/design.md §3.9 (the brief's sections, in table order)
-def renderWith (run : RunView → Bytes) (p : Present) : Bytes :=
-  p.standing.flatMap (· ++ sep) ++ p.runs.flatMap run ++ p.attention.flatMap (· ++ sep)
-    ++ p.upcoming.flatMap (· ++ sep) ++ renderTrigger p.trigger
-    ++ (match p.lastExchange with
-      | some (u, a) => u ++ sep ++ a
-      | none => [])
-    ++ p.recalled.flatMap (· ++ sep)
+-- mirrors crates/log10-kernel/src/brief.rs:render (the last exchange)
+def renderExchange : Option (Bytes × Bytes) → Bytes
+  | none => []
+  | some (h, l) =>
+    lit "last exchange:" ++ sep ++ lit "human: " ++ cut h EXCHANGE_MAX ++ sep
+      ++ lit "leader: " ++ cut l EXCHANGE_MAX ++ sep
 
--- mirrors spec/design.md §3.9 `brief(state)` (falls back to per-run numbers, then truncates)
+-- mirrors crates/log10-kernel/src/brief.rs:render (`room`: standing instructions share
+-- STANDING_MAX; a line goes in only while more than its label and newline are left)
+def renderStanding : Nat → List Bytes → Bytes
+  | _, [] => []
+  | room, s :: ss =>
+    if room > standingCost [] then
+      let c := cut s (room - standingCost [])
+      standingLabel ++ c ++ sep ++ renderStanding (room - standingCost c) ss
+    else []
+
+-- mirrors crates/log10-kernel/src/brief.rs:render (one open card)
+def renderCard (c : CardView) : Bytes :=
+  lit "attention: " ++ kindName c.kind ++ lit " x" ++ [c.count] ++ lit " (run "
+    ++ cut c.run NAME_MAX ++ lit ")" ++ sep
+
+-- mirrors crates/log10-kernel/src/brief.rs:render (waiting proposals: a count only)
+def renderProposals (n : Nat) : Bytes :=
+  if n > 0 then
+    lit "proposals waiting for the human: " ++ [n]
+      ++ lit " (they have no effect until approved)" ++ sep
+  else []
+
+-- what the leader cannot do without: why it woke, and the last exchange
+def renderHead (p : Present) : Bytes := renderTrigger p.trigger ++ renderExchange p.lastExchange
+
+-- mirrors crates/log10-kernel/src/brief.rs:render
+def render (p : Present) (full : Bool) : Bytes :=
+  renderHead p ++ renderStanding STANDING_MAX p.standing ++ p.runs.flatMap (renderRun full)
+    ++ p.cards.flatMap renderCard ++ renderProposals p.proposals
+
+-- mirrors crates/log10-kernel/src/brief.rs:brief (falls back to per-run numbers, then cuts)
 def brief (p : Present) : Bytes :=
-  let full := renderWith renderRun p
-  if full.length ≤ BOUND then full else (renderWith renderRunNumbers p).take BOUND
+  let full := render p true
+  if full.length ≤ BOUND then full else cut (render p false) BOUND
 
 -- the Host's episode builder: the brief of the history's present state
 def briefOf (h : History) : Bytes := brief h.present

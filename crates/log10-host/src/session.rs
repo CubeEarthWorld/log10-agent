@@ -5,7 +5,7 @@
 
 use crate::cell::{Cell, Output};
 use crate::error::{Error, ModelError};
-use crate::model::{Event as ModelEvent, Model, Settings, missing, with_retry};
+use crate::model::{Event as ModelEvent, Model, Settings, Sleep, missing, with_retry, within};
 use crate::prompt::Builder;
 use crate::store::Store;
 use crate::tools::{HostTool, Toolbox, connector, text as out_text};
@@ -26,7 +26,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::timeout;
 
 /// Failed stop-checks that send the model back to work; the next failure ends the turn.
 const STOP_CHECK_RETRIES: u32 = 3;
@@ -92,6 +91,8 @@ pub struct Ports<S, M, C> {
     pub store: Rc<S>,
     pub model: Rc<M>,
     pub cell: Rc<C>,
+    /// The timer for retry backoff and the cancel grace (`model::tokio_sleep` on a tokio host).
+    pub sleep: Sleep,
 }
 
 impl<S, M, C> Clone for Ports<S, M, C> {
@@ -100,6 +101,7 @@ impl<S, M, C> Clone for Ports<S, M, C> {
             store: self.store.clone(),
             model: self.model.clone(),
             cell: self.cell.clone(),
+            sleep: self.sleep.clone(),
         }
     }
 }
@@ -165,16 +167,8 @@ enum Ran {
     Done(Result<Output, Error>, bool),
 }
 
-fn kernel_access(a: &log10_cell::Access) -> Access {
-    match a {
-        log10_cell::Access::Read => Access::Read,
-        log10_cell::Access::Write(_) => Access::Write,
-        log10_cell::Access::Exclusive => Access::Exclusive,
-    }
-}
-
 fn call_access(c: &Call) -> Access {
-    kernel_access(&log10_cell::access(&c.name, &c.input))
+    batch::access(&c.name)
 }
 
 fn total_input(u: &Usage) -> u64 {
@@ -569,7 +563,7 @@ impl<S: Store, M: Model, C: Cell> Session<S, M, C> {
                 () = cancel.fired() => {
                     // Let the cell stop the process before the call is dropped.
                     drop(cell.cancel().await);
-                    drop(timeout(grace, &mut run).await);
+                    drop(within(&self.ports.sleep, grace, &mut run).await);
                     return self.cancelled().await;
                 }
             };
@@ -644,9 +638,10 @@ impl<S: Store, M: Model, C: Cell> Session<S, M, C> {
         let blobs = &self.blobs;
         let resolve = |b: &Blob| extra.get(b).or_else(|| blobs.get(b)).cloned();
         let (model, settings, resolve) = (&*self.ports.model, &self.params.settings, &resolve);
+        let sleep = &self.ports.sleep;
         let seed = self.entries.len() as u64;
         let sent = tokio::select! {
-            r = with_retry(seed, move || model.send(req, settings, resolve)) => r,
+            r = with_retry(seed, sleep, move || model.send(req, settings, resolve)) => r,
             () = cancel.fired() => return Ok(None),
         };
         let mut rx = sent?;
@@ -927,7 +922,7 @@ impl<S: Store, M: Model, C: Cell> Session<S, M, C> {
                             drop(cell.cancel().await);
                             (&mut all).await;
                         };
-                        drop(timeout(self.grace, stop).await);
+                        within(&self.ports.sleep, self.grace, stop).await;
                     }
                 }
             }
@@ -1010,12 +1005,19 @@ impl<S: Store, M: Model, C: Cell> Session<S, M, C> {
     }
 }
 
+#[cfg(feature = "native")]
 mod env;
+#[cfg(feature = "native")]
 pub use env::env_text;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+mod app_tests;
+#[cfg(test)]
+#[cfg(feature = "native")]
 mod tests;
 #[cfg(test)]
+#[cfg(feature = "native")]
 #[allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,

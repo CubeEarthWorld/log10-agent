@@ -338,6 +338,7 @@ impl<S: Store + 'static, M: Model + 'static, C: Cell + 'static> Core<S, M, C> {
             note,
         });
         let ports = Ports {
+            sleep: crate::model::tokio_sleep(),
             store: self.host.store.clone(),
             model,
             cell: guard.clone(),

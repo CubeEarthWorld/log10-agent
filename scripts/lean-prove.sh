@@ -9,7 +9,8 @@
 #    (from `#print axioms`, which sees sorries reached through helper lemmas too);
 # 4. for each, gives a prover the statement, the definitions, the goal and the errors, and asks
 #    it to replace that one `sorry`; 5. keeps the edit only if the build passes, the theorem is
-#    now sorry-free, the frozen hashes hold and nothing outside that proof body changed;
+#    now sorry-free (or its body is and it uses lemmas still open: Statements/SchedLemmas.lean),
+#    the frozen hashes hold and nothing outside that proof body changed;
 # 6. repeats ROUNDS times (default 3; 0 = inventory only); 7. prints the inventory.
 # --strict exits 1 while any sorry, missing proof or non-standard axiom remains.
 set -euo pipefail
@@ -127,6 +128,15 @@ others_hash() {
     grep -vxF "./$1" | xargs sha256sum
 }
 
+# Whether NAME's own proof body still says `sorry` (not only through the lemmas it uses).
+own_sorry() {
+  local file range
+  file=$(proof_file "$1")
+  [[ -n $file ]] || return 0
+  range=$(block_range "$1" "$file")
+  sed -n "${range%%$'\t'*},${range##*$'\t'}p" "$file" | grep -qw sorry
+}
+
 goal_text() {
   local name=$1 file=$2 range s e
   range=$(block_range "$name" "$file")
@@ -155,7 +165,8 @@ write_prompt() {
     echo "Edit only the file \`spec/lean/$file\`. In \`theorem $name\`, replace that theorem's"
     echo "\`sorry\` with a proof. Change nothing else: no other line, no other theorem, no other"
     echo "file, no imports, no options, no new axioms, no \`sorry\`, \`admit\` or \`native_decide\`."
-    echo "Helper facts go inside the proof as \`have\`. Check with:"
+    echo "Helper facts go inside the proof as \`have\`; theorems above this one in the same file"
+    echo "(\`Log10.Proof.NAME\`) may be used, even while they are still \`sorry\`. Check with:"
     echo "\`cd spec/lean && ~/.elan/bin/lake build\`. The statement and model files are frozen by hash;"
     echo "an edit to them is reverted automatically."
     echo
@@ -187,6 +198,14 @@ write_prompt() {
     done | awk '!seen[$0]++' | while read -r m; do
       echo
       echo "### ${m//.//}.lean"
+      echo '```lean'
+      cat "${m//.//}.lean"
+      echo '```'
+    done
+    # Lemma files build on other statement files (e.g. `Stmt.Inv`).
+    sed -n 's/^import \(Log10\.Statements\.[A-Za-z]*\)$/\1/p' "$stmt_file" | while read -r m; do
+      echo
+      echo "### ${m//.//}.lean (frozen statements this file uses)"
       echo '```lean'
       cat "${m//.//}.lean"
       echo '```'
@@ -233,6 +252,8 @@ attempt() {
   status=$(awk -F'\t' -v n="$name" '$1 == n { print $2 }' "$work/inventory.tsv")
   if [[ $status == proved ]]; then
     echo "  $name: proved"
+  elif [[ $status == sorry ]] && ! own_sorry "$name"; then
+    echo "  $name: proved from lemmas that are still open"
   else
     echo "  $name: still $status, reverted"; restore
   fi
@@ -245,7 +266,8 @@ echo "lean-prove: build OK"
 inventory
 
 for ((round = 1; round <= rounds; round++)); do
-  mapfile -t open < <(awk -F'\t' '$2 == "sorry" { print $1 }' "$work/inventory.tsv")
+  mapfile -t open < <(awk -F'\t' '$2 == "sorry" { print $1 }' "$work/inventory.tsv" |
+    while read -r n; do if own_sorry "$n"; then echo "$n"; fi; done)
   ((${#open[@]})) || break
   echo "lean-prove: round $round/$rounds, ${#open[@]} open"
   for n in "${open[@]}"; do attempt "$n"; done

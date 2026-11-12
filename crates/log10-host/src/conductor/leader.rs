@@ -639,6 +639,7 @@ impl<S: Store + 'static, M: Model + 'static, C: Cell + 'static> Core<S, M, C> {
         });
         let (net, sandbox) = (self.host.net.clone(), self.host.sandbox.clone());
         let ports = Ports {
+            sleep: crate::model::tokio_sleep(),
             store: self.host.store.clone(),
             model: self.host.model.clone(),
             cell: Rc::new(LeaderCell {

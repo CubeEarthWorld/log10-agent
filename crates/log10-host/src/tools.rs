@@ -267,6 +267,7 @@ impl<M: Model> Model for Measured<M> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "native")]
 mod tests {
     use super::*;
     use log10_kernel::catalog::{Exposure, index};

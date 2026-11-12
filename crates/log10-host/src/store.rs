@@ -1,6 +1,8 @@
 //! Persistence port (design §3.3 Log). W3 implements it; nothing else lives in this file's contract.
 
+#[cfg(feature = "native")]
 mod fs;
+#[cfg(feature = "native")]
 pub use fs::FsStore;
 
 use crate::error::Error;

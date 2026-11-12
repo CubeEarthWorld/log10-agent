@@ -82,6 +82,7 @@ pub async fn drive<M: Model>(
     };
     let measured = Rc::new(Measured::new(shared, rig.provider.clone()));
     let ports = Ports {
+        sleep: log10_host::model::tokio_sleep(),
         store: rig.store.clone(),
         model: measured.clone(),
         cell: Rc::new(NoCell),

@@ -4,6 +4,12 @@ import Log10.Model.Core
 
 namespace Log10
 
+-- mirrors crates/log10-kernel/src/batch.rs:access (unknown tools are the safe barrier)
+def access : String → Access
+  | "read" | "grep" | "glob" => .read
+  | "edit" | "write" => .write
+  | _ => .exclusive
+
 -- mirrors crates/log10-kernel/src/batch.rs:plan (`matches!(a, Write | Exclusive)`)
 def Access.barrier : Access → Bool
   | .write => true

@@ -95,8 +95,6 @@ theorem answer_reaches_same_key_and_root : Stmt.answer_reaches_same_key_and_root
     (∀ it ∈ att, it.waiters = (ps.filter (pred it)).map (·.waiter)) ∧
     (att.map pair).Nodup ∧
     (∀ q ∈ ps, pairQ q ∈ att.map pair)
-  let step : Attention -> Stmt.AskCall -> Attention := fun att q =>
-    (ask att q.request q.effect q.root q.waiter).1
   have askJoin_none : ∀ (att : Attention) (effect : Effect) (root waiter : Nat),
       askJoin effect root waiter att = none →
       ∀ a ∈ att, ¬(a.root = root ∧ a.effect.key = effect.key) := by
@@ -207,13 +205,17 @@ theorem answer_reaches_same_key_and_root : Stmt.answer_reaches_same_key_and_root
     simp only [pair, Prod.mk.injEq] at h
     simp only [pred, h.1, h.2]
 
-  have ask_step (att : Attention) (ps : List Stmt.AskCall) (q : Stmt.AskCall)
-      (hInv : Inv att ps) : Inv (step att q) (ps ++ [q]) := by
+  have ask_step (acc : Attention × List Stmt.AskCall) (q : Stmt.AskCall)
+      (hInv : Inv acc.1 acc.2) : Inv (Stmt.askStep acc q).1 (Stmt.askStep acc q).2 := by
+    obtain ⟨att, ps⟩ := acc
     obtain ⟨hw, hnd, hcov⟩ := hInv
-    unfold step
+    unfold Stmt.askStep
     cases hres : askJoin q.effect q.root q.waiter att with
     | none =>
-      simp only [ask, hres]
+      by_cases hdup : att.any (·.request == q.request) = true
+      · simp only [ask, hres, hdup, if_true]
+        exact ⟨hw, hnd, hcov⟩
+      simp only [ask, hres, hdup, Bool.false_eq_true, if_false]
       have hno := askJoin_none att q.effect q.root q.waiter hres
       refine ⟨?_, ?_, ?_⟩
       · intro b hb
@@ -272,6 +274,7 @@ theorem answer_reaches_same_key_and_root : Stmt.answer_reaches_same_key_and_root
     | some res =>
       obtain ⟨att', id⟩ := res
       simp only [ask, hres]
+      show Inv att' (ps ++ [q])
       obtain ⟨hpair, hex, hw1, hw2⟩ := askJoin_spec att q.effect q.root q.waiter att' id hres hnd
       refine ⟨?_, ?_, ?_⟩
       · intro b hb
@@ -316,31 +319,28 @@ theorem answer_reaches_same_key_and_root : Stmt.answer_reaches_same_key_and_root
           rw [hpair]
           exact List.mem_map.mpr ⟨a, ha, by simpa [pairQ] using hap⟩
 
-  have fold_inv : ∀ (ps qs : List Stmt.AskCall) (att : Attention),
-      Inv att ps → Inv (qs.foldl step att) (ps ++ qs) := by
-    intro ps qs
-    induction qs generalizing ps with
+  have fold_inv : ∀ (qs : List Stmt.AskCall) (acc : Attention × List Stmt.AskCall),
+      Inv acc.1 acc.2 → Inv (qs.foldl Stmt.askStep acc).1 (qs.foldl Stmt.askStep acc).2 := by
+    intro qs
+    induction qs with
     | nil =>
-      intro att h
+      intro acc h
       simpa using h
     | cons q qs ih =>
-      intro att h
+      intro acc h
       simp only [List.foldl_cons]
-      have h1 : Inv (step att q) (ps ++ [q]) := ask_step att ps q h
-      simpa only [List.append_assoc, List.singleton_append] using ih (ps ++ [q]) (step att q) h1
+      exact ih _ (ask_step acc q h)
 
-  have askAll_inv (qs : List Stmt.AskCall) : Inv (Stmt.askAll qs) qs := by
-    have h := fold_inv [] qs [] (by simp [Inv])
-    change Inv (List.foldl step [] qs) qs
-    simpa using h
+  have askAll_inv (qs : List Stmt.AskCall) : Inv (Stmt.askAll qs).1 (Stmt.askAll qs).2 :=
+    fold_inv qs ([], []) (by simp [Inv])
 
   obtain ⟨hw, -, -⟩ := askAll_inv qs
-  cases hfind : (Stmt.askAll qs).findIdx? (fun it => it.request == a.request) with
+  cases hfind : (Stmt.askAll qs).1.findIdx? (fun it => it.request == a.request) with
   | none =>
     simp only [answer, hfind] at h
     cases h
   | some i =>
-    cases hit : (Stmt.askAll qs)[i]? with
+    cases hit : (Stmt.askAll qs).1[i]? with
     | none =>
       simp only [answer, hfind, hit] at h
       cases h
@@ -348,7 +348,7 @@ theorem answer_reaches_same_key_and_root : Stmt.answer_reaches_same_key_and_root
       by_cases hscope : a.scope ∈ scopes it.effect
       · simp only [answer, hfind, hit, if_pos hscope, Except.ok.injEq, Prod.mk.injEq] at h
         obtain ⟨-, hr⟩ := h
-        have hmem : it ∈ Stmt.askAll qs := List.mem_of_getElem? hit
+        have hmem : it ∈ (Stmt.askAll qs).1 := List.mem_of_getElem? hit
         have hw' := hw it hmem
         rw [← hr]
         exact hw'

@@ -181,8 +181,9 @@ inductive Outcome
   | ok | error | denied | cancelled
   deriving DecidableEq, Repr
 
--- mirrors crates/log10-kernel/src/entry.rs:Admin (Answer, Mode, Mandate, Rule and Spawn are
--- folded into `other`: no modelled pure function reads them)
+-- mirrors crates/log10-kernel/src/entry.rs:Admin (Answer, Mode, Mandate, Rule, Spawn, End,
+-- Control, Charge, Session and Loaded are folded into `other`: no modelled pure function reads
+-- them; only catalog.rs reads Loaded, and the catalog is not modelled)
 inductive Admin
   | taint (t : Taint)
   | other

@@ -43,6 +43,28 @@ jobs:
             "CARGO_TERM_COLOR=$CARGO_TERM_COLOR" \
             "$(command -v cargo)" test --workspace --all-features --locked
 
+  # log10-host without `native` is what apps embed (wasm, Android); `native` must still build on Android.
+  embed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown, aarch64-linux-android
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p log10-host --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo test -p log10-host --no-default-features --lib --locked
+      - run: cargo check -p log10-host --no-default-features --target wasm32-unknown-unknown --locked
+      - run: cargo check -p log10-host --no-default-features --target aarch64-linux-android --locked
+      - run: cargo check -p log10-host --target aarch64-linux-android --locked
+      - name: No ring in the wasm build
+        shell: bash
+        run: |
+          if cargo tree -p log10-host --no-default-features --target wasm32-unknown-unknown -e normal --prefix none | grep -q '^ring '; then
+            echo "ring reached the wasm build"; exit 1
+          fi
+
   deny:
     runs-on: ubuntu-latest
     steps:

@@ -26,7 +26,12 @@ async fn open<C: Cell>(
         gate: Some(gate),
         ..Toolbox::default()
     });
-    let ports = Ports { store, model, cell };
+    let ports = Ports {
+        store,
+        model,
+        cell,
+        sleep: crate::model::tokio_sleep(),
+    };
     let env = || "<env>cwd=/w</env>".to_owned();
     Session::open_with(
         SessionId("s".into()),
@@ -672,6 +677,7 @@ async fn an_unconfined_cell_writes_and_runs_nothing_without_a_grant() {
             let cell = Rc::new(LocalCell::new(&ws));
             let model = Scripted::new(vec![unconfined_round()]);
             let ports = Ports {
+                sleep: crate::model::tokio_sleep(),
                 store: st.clone(),
                 model,
                 cell,
@@ -707,6 +713,7 @@ async fn consent_runs_each_exec_after_logging_its_answer() {
                 ..Toolbox::default()
             });
             let ports = Ports {
+                sleep: crate::model::tokio_sleep(),
                 store: st.clone(),
                 model: Scripted::new(vec![unconfined_round()]),
                 cell: Rc::new(LocalCell::new(&ws)),
@@ -748,6 +755,7 @@ async fn an_append_that_failed_after_writing_does_not_split_memory_from_the_log(
         .run_until(async {
             let st = Rc::new(MemStore::default());
             let ports = Ports {
+                sleep: crate::model::tokio_sleep(),
                 store: st.clone(),
                 model: Scripted::new(vec![]),
                 cell: Rc::new(Probe::default()),

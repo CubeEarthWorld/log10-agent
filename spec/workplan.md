@@ -204,12 +204,26 @@ W4 からの引き継ぎ（W6 で直す）:
 ### W13 GUI（Opus）
 
 - 設計：3.10、3.9 の「表示」。
-- 成果物：殻（窓、アセット、CSP、Host とのパイプ、閉じたコマンドの集合）。素の `.mjs` の view。フリートの点の格子（仮想化）、注意の列、活動と予定、会話。Biome の設定と `scripts/lint.sh`。
+- 改訂（2026-11-12、所有者：「見た目は以前のまま、CLI と GUI を復活させて新しいほうに統合」）：Dioxus を残し、旧版の見た目を引き継ぐ。バブル図を復活させる（兄弟が数百を超えたら縮小）。計画は下の小単位に分ける。
+- 成果物：`crates/log10-gui`（bin `log10-gui`）。旧版の視覚層（CSS、`ui/`、`.mjs`、`layout/`、`*_text.rs`、`theme.rs`、gui-state）の移植。Host とは `log10-proto` の JSONL だけ。
 - 受け入れ：
   - Host を強制終了しても窓が残り、「再接続中」を示し、草稿が残る。
   - 1,000 体のフリートを描いても操作できる。
   - 殻のコードに `exit`・`unreachable!`・`expect` がない（lint が保証する）。
-  - 埋め込みブラウザが別のプロファイルで、ループバックに届かない。
+  - 旧版の home（`%LOCALAPPDATA%\log10`）に一切書かない。
+
+小単位：
+
+| 単位 | 内容 | 担当 | 状態 |
+| --- | --- | --- | --- |
+| G0 | 旧 GUI・旧 TUI の参照画像（`spec/gui-ref`）、`log10-gui` の骨格（Dioxus `=0.7.10`・tao 0.37・wry 0.57、cargo deny の禁止、clippy、MSRV 1.91） | Sonnet | 済（clippy -D warnings、MSRV 1.91 check、参照画像 `spec/gui-ref`。cargo deny は bans・licenses・sources が通り、advisories の 8 件は log10-host 側の rustls、tokio、rustix で未対応） |
+| H1 | 既定 home を `%LOCALAPPDATA%\log10-agent` に、`config.json` と鍵ファイル（書き込み専用、表示もログもしない）。旧フォルダに書かない試験 | Sonnet | 未着手 |
+| H2 | `ListSessions`、`SetProvider`、`SetKey`、`SetMode`、`AttentionItem.detail`、指揮を常に作る。proto の往復試験 | Sonnet（Opus がレビュー） | 未着手 |
+| G1 | 殻の移植：視覚層、stdio の子プロセス、再接続、gui-state v3。Host を kill しても窓と草稿が残る | Opus | 未着手 |
+| G2 | proto から作るデータ層：会話、承認、設定、パレット、プロジェクト。参照画像と画面ごとに突き合わせる | Opus | 未着手 |
+| G3 | Fleet から作る指揮のバブル図。1,000 体でも操作できる | Opus | 未着手 |
+| T1 | TUI の見た目の復元（2 行のクローム、灰・赤・橙だけ、ツール1行、パレット）。ratatui なし、RSS 10,000,000 B 以下 | Opus | 未着手 |
+| P1 | `scripts/install.ps1`（`%LOCALAPPDATA%\Programs\log10-agent\`、スタートメニュー、旧版と並存、更新は再実行） | Sonnet | 未着手 |
 
 ### W14 Lean（Opus が命題、DeepSeek が証明、Haiku が棚卸し）
 

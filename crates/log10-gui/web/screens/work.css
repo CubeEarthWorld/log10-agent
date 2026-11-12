@@ -1,0 +1,36 @@
+/* Work panes (todo, Log forest, layer) and the command palette. Colours come from tokens only. */
+.window[data-kind="gui.todo"] .window-body,.window[data-kind="gui.tree"] .window-body,.window[data-kind="gui.layer"] .window-body{padding:var(--s2) var(--s4) var(--s4)}
+.todo,.tree,.layer{display:flex;flex-direction:column;gap:var(--s2);min-width:0}
+.todo-tabs{display:flex;flex-wrap:wrap;gap:var(--s1)}
+.todo-list-actions{display:flex;justify-content:flex-end}
+.todo-items{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+.todo-item{display:flex;align-items:center;gap:var(--s1);min-width:0;padding:2px var(--s1);border-radius:var(--r-row)}
+.todo-item[data-editing]{background:var(--sel-bg)}
+.todo-state{width:30px;height:30px;min-height:30px;padding:0;border-radius:var(--r-pill);flex:none;color:var(--muted)}
+.todo-state[data-state=in_progress]{color:var(--focus)}
+.todo-state[data-state=done]{color:var(--text)}
+.todo-text{flex:1;min-width:0;overflow-wrap:anywhere}
+.todo-text[data-state=done]{color:var(--muted);text-decoration:line-through}
+.todo-item .icon-btn{width:28px;height:28px;color:var(--muted)}
+.todo-input{display:flex;flex-direction:column;gap:var(--s2);margin-top:var(--s2)}
+.tree-bar{display:flex;flex-wrap:wrap;gap:var(--s2)}
+.tree-rows{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:1px}
+.tree-item{min-width:0}
+.tree-row{display:flex;align-items:center;gap:var(--s2);width:100%;min-height:var(--control-h);padding:2px var(--s2);border-radius:var(--r-row);color:var(--text);text-align:left;justify-content:flex-start;font-size:var(--type-12)}
+.tree-row[data-state=head] .tree-name{font-weight:600}
+.tree-item[data-leaf] .rail{background:var(--focus)}
+.rail{flex:none;width:7px;height:7px;border-radius:50%;background:var(--line)}
+.tree-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.layer-diff{margin:0;max-height:20em;overflow:auto;padding:var(--s2) var(--s3);border-radius:var(--r-row);background:var(--surface);font:var(--type-12)/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.layer-pending{margin:0;padding:0 0 0 var(--s4);font:var(--type-12) var(--mono)}
+.modal[data-kind=palette]{width:min(560px,100%)}
+.palette{display:flex;flex-direction:column;gap:var(--s2)}
+.palette .path-row .search-input{flex:1}
+.palette-list{display:flex;flex-direction:column;max-height:14em;overflow:auto}
+.palette-item{display:flex;gap:var(--s3);align-items:baseline}
+.palette-item .cmd{font:var(--type-13) var(--mono);flex:none}
+.palette-item .meta{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.palette-out pre{margin:0;max-height:14em;overflow:auto;padding:var(--s2) var(--s3);border-radius:var(--r-row);background:var(--surface2);font:var(--type-12)/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.tree-who{flex:0 0 4.57rem;color:var(--muted)}
+.tree-bar{padding:var(--s2) 0 var(--s3)}
+.tree-row[aria-current=true] .tree-name{font-weight:600}

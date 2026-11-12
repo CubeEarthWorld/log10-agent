@@ -21,14 +21,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
 
-/// What a call touches, for batching (§3.6). Local enum: the kernel's `Access::Write` carries no path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Access {
-    Read,
-    Write(String),
-    Exclusive,
-}
-
 /// `model` goes to the model, `display` only to the screen.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
@@ -111,15 +103,6 @@ pub fn definitions_with(extra: &[&str]) -> Value {
             .filter(|d| d["name"].as_str().is_some_and(keep))
             .collect(),
     )
-}
-
-/// Unknown tools are `Exclusive` (the safe barrier).
-pub fn access(name: &str, args: &Value) -> Access {
-    match name {
-        "read" | "grep" | "glob" => Access::Read,
-        "edit" | "write" => Access::Write(opt_s(args, "path").unwrap_or_default().to_owned()),
-        _ => Access::Exclusive,
-    }
 }
 
 pub(crate) fn s<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
@@ -411,16 +394,6 @@ mod tests {
         let e = t.resolve("../x").unwrap_err();
         assert!(e.contains(&t.root.display().to_string()), "{e}");
         assert!(e.contains("use a path relative to the workspace"), "{e}");
-    }
-
-    #[test]
-    fn access_maps_tools() {
-        assert_eq!(access("grep", &json!({})), Access::Read);
-        assert_eq!(
-            access("edit", &json!({"path": "a.rs"})),
-            Access::Write("a.rs".into())
-        );
-        assert_eq!(access("bash", &json!({})), Access::Exclusive);
     }
 
     #[tokio::test]

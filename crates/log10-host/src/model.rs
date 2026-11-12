@@ -5,20 +5,26 @@
 //! byte stream into `Event`s; `HttpModel` ties them to one HTTP/1.1 connection per request.
 
 mod encode;
+#[cfg(feature = "native")]
 mod http;
+mod retry;
 mod sse;
 #[cfg(test)]
+#[cfg(feature = "native")]
 mod tests;
 
 use crate::error::{Error, ModelError};
 use log10_kernel::entry::{Blob, Call, Usage};
 use log10_kernel::project::Request;
 use std::fmt;
-use std::sync::Arc;
 use tokio::sync::mpsc::Receiver;
 
 pub use encode::{encode, missing};
-pub use http::{backoff, classify, client_config, parse_retry_after, with_retry};
+#[cfg(feature = "native")]
+pub use http::client_config;
+#[cfg(feature = "native")]
+pub use retry::tokio_sleep;
+pub use retry::{Sleep, backoff, classify, parse_retry_after, with_retry, within};
 pub use sse::Decoder;
 
 /// Per-request knobs. Not part of the cached prefix.
@@ -182,22 +188,25 @@ pub type Resolve<'a> = &'a dyn Fn(&Blob) -> Option<Vec<u8>>;
 
 /// The real `Model`: encodes with `encode`, posts over HTTP/1.1 (TLS via rustls + RustCrypto) and
 /// decodes the SSE answer. It holds no blob bodies.
+#[cfg(feature = "native")]
 pub struct HttpModel {
     provider: Provider,
-    tls: Arc<rustls::ClientConfig>,
+    tls: std::sync::Arc<rustls::ClientConfig>,
 }
 
+#[cfg(feature = "native")]
 impl HttpModel {
     pub fn new(provider: Provider) -> Result<Self, Error> {
         Ok(Self::with_tls(provider, client_config()?))
     }
 
     /// Shares a TLS config built once (see `client_config`).
-    pub fn with_tls(provider: Provider, tls: Arc<rustls::ClientConfig>) -> Self {
+    pub fn with_tls(provider: Provider, tls: std::sync::Arc<rustls::ClientConfig>) -> Self {
         Self { provider, tls }
     }
 }
 
+#[cfg(feature = "native")]
 impl Model for HttpModel {
     async fn send(
         &self,

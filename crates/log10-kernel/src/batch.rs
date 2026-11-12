@@ -10,6 +10,15 @@ pub enum Access {
     Spawn,
 }
 
+/// The access of a call to the built-in cell tools. Unknown tools are `Exclusive` (the safe barrier).
+pub fn access(name: &str) -> Access {
+    match name {
+        "read" | "grep" | "glob" => Access::Read,
+        "edit" | "write" => Access::Write,
+        _ => Access::Exclusive,
+    }
+}
+
 /// Consecutive Read/Spawn calls form one batch; each Write/Exclusive is its own barrier.
 pub fn plan(calls: &[Access]) -> Vec<Range<usize>> {
     let mut out = Vec::new();
@@ -41,6 +50,13 @@ mod tests {
             Just(Access::Exclusive),
             Just(Access::Spawn)
         ]
+    }
+
+    #[test]
+    fn access_maps_tools() {
+        assert_eq!(access("grep"), Access::Read);
+        assert_eq!(access("edit"), Access::Write);
+        assert_eq!(access("bash"), Access::Exclusive);
     }
 
     proptest! {

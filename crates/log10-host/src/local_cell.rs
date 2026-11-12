@@ -4,7 +4,8 @@
 
 use crate::cell::{Cell, Output};
 use crate::error::Error;
-use log10_cell::{Access, Shell, Tools};
+use log10_cell::{Shell, Tools};
+use log10_kernel::batch::{Access, access};
 use log10_kernel::policy::Effect;
 use serde_json::Value;
 use std::path::Path;
@@ -52,7 +53,7 @@ impl Cell for LocalCell {
 
     /// Reads stay in the workspace; anything else runs as the user, outside any boundary.
     fn effect(&self, name: &str, args: &Value) -> Option<Effect> {
-        if matches!(log10_cell::access(name, args), Access::Read) {
+        if matches!(access(name), Access::Read) {
             return None;
         }
         let command = match args.get("command").and_then(Value::as_str) {

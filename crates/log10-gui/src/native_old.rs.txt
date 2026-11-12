@@ -1,0 +1,1081 @@
+//! Native presentation owns no authorization key. All execution uses the CLI Host.
+mod browser;
+use log10_cli::host::{
+    self,
+    options::{Mode, Options},
+};
+#[cfg(test)]
+use log10_core::{log::InputSource, runtime::HostOp};
+#[cfg(test)]
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tao::{
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder},
+    window::WindowBuilder,
+};
+use wry::{WebContext, WebViewBuilder, http::Response};
+
+use crate::app::action::HostError;
+use crate::bridge::{fifo::Inbox, protocol};
+#[cfg(test)]
+use crate::link::actor::{drive, finish_run};
+use crate::link::{
+    actor::{Kind, QUEUE, Reply, private_files, serve},
+    driver::{Packet, packet},
+    error_code::ErrorCode,
+};
+use crate::shell::Shell;
+
+fn app_page(url: &str) -> bool {
+    matches!(
+        url,
+        "log10://localhost/index.html"
+            | "http://log10.localhost/index.html"
+            | "https://log10.localhost/index.html"
+    )
+}
+
+#[derive(Debug)]
+enum DisplayEvent {
+    Host(Packet),
+    Display,
+    BrowserLayout(Vec<protocol::BrowserBounds>),
+}
+
+/// Only join a retired worker; the OS event loop keeps pumping throughout cleanup.
+fn finished_worker(
+    worker: &mut Option<std::thread::JoinHandle<Result<(), String>>>,
+) -> Option<bool> {
+    if !worker
+        .as_ref()
+        .is_none_or(std::thread::JoinHandle::is_finished)
+    {
+        return None;
+    }
+    Some(
+        worker
+            .take()
+            .is_none_or(|worker| matches!(worker.join(), Ok(Ok(())))),
+    )
+}
+
+/// All idle work shares the event loop's next wakeup; no periodic timer or second clock state.
+fn wait_until(deadlines: [Option<std::time::Instant>; 4]) -> ControlFlow {
+    deadlines
+        .into_iter()
+        .flatten()
+        .min()
+        .map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+}
+
+/// The protected harness home and its WebView profile. The project folder is checked separately,
+/// because the window may open before any project is chosen.
+fn profile(home: &std::path::Path) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    use log10_std::keystore::PrivateFiles;
+    let files = private_files();
+    std::fs::create_dir_all(home).map_err(|e| format!("GUI home could not be created: {e}"))?;
+    let metadata = std::fs::symlink_metadata(home).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("GUI home must be a real directory".into());
+    }
+    files
+        .protect_directory(home)
+        .map_err(|e| format!("GUI home could not be protected: {e}"))?;
+    let canonical_home = std::fs::canonicalize(home).map_err(|e| e.to_string())?;
+    let path = canonical_home.join("gui-webview");
+    match std::fs::create_dir(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("GUI profile must be a real directory".into());
+    }
+    files
+        .protect_directory(&path)
+        .map_err(|e| format!("GUI profile could not be protected: {e}"))?;
+    Ok((canonical_home, path))
+}
+
+pub fn run(args: Vec<String>) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let trace = std::env::var_os("LOG10_GUI_STARTUP_TRACE").is_some_and(|value| value == "1");
+    let mark = move |stage: &str| {
+        if trace {
+            eprintln!(
+                "GUI startup {:.3} ms: {stage}",
+                started.elapsed().as_secs_f64() * 1000.
+            );
+        }
+    };
+    mark("native entry");
+    let smoke = args.iter().any(|arg| arg == "--smoke");
+    let explicit = args.iter().any(|arg| arg == "--workspace" || arg == "-C");
+    let mut options = Options::parse(args.into_iter().filter(|arg| arg != "--smoke"))
+        .map_err(|error| format!("GUI arguments: {error}"))?;
+    if options.command.is_some()
+        || options.prompt.is_some()
+        || options.patch.is_some()
+        || options.resume.is_some()
+    {
+        return Err(
+            "GUI accepts --workspace and --home; use CLI for commands and batch runs".into(),
+        );
+    }
+    options.mode = Mode::Rpc;
+    mark("profile begin");
+    let (home, webview) = profile(&options.home.clone().map_or_else(host::default_home, Ok)?)
+        .map_err(|error| format!("GUI profile: {error}"))?;
+    mark("profile ready");
+    options.home = Some(home.clone());
+    // Without --workspace the last project reopens; otherwise Project asks for a folder.
+    let (state, saved) = crate::persist::Store::open(crate::persist::path(&home), &private_files());
+    let reset = state.reset;
+    let saved = saved.unwrap_or_else(|error| {
+        eprintln!("log10 GUI: saved state could not be opened: {error}");
+        Default::default()
+    });
+    if !explicit && let Some(workspace) = saved.workspace.as_ref() {
+        options.workspace = workspace.clone();
+    }
+    let open = (explicit || saved.workspace.is_some())
+        && crate::link::actor::check_workspace(&home, &options.workspace)
+            .inspect_err(|error| eprintln!("log10 GUI: {error}"))
+            .is_ok();
+    if explicit && !open {
+        return Err("GUI workspace could not be opened".into());
+    }
+    mark("saved state ready");
+    let mut context = WebContext::new(Some(webview));
+    let event_loop = EventLoopBuilder::<DisplayEvent>::with_user_event().build();
+    let window = WindowBuilder::new()
+        .with_title("log10")
+        .with_visible(!smoke)
+        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0))
+        .build(&event_loop)
+        .map_err(|error| error.to_string())?;
+    if let Some(rect) = saved.window {
+        if rect.w >= 320 && rect.h >= 240 {
+            window.set_inner_size(tao::dpi::PhysicalSize::new(rect.w, rect.h));
+            // A position on a monitor that is gone would open the window off-screen.
+            let on_screen = window.available_monitors().any(|m| {
+                let (p, s) = (m.position(), m.size());
+                (p.x..p.x.saturating_add(s.width as i32)).contains(&rect.x)
+                    && (p.y..p.y.saturating_add(s.height as i32)).contains(&rect.y)
+            });
+            if on_screen {
+                window.set_outer_position(tao::dpi::PhysicalPosition::new(rect.x, rect.y));
+            }
+        }
+        window.set_maximized(rect.maximized);
+    }
+    // A saved project that could not be opened (an unmounted drive) is written back as it was,
+    // so the next launch still finds it with its drafts and tabs.
+    let held = if open {
+        None
+    } else {
+        saved.workspace.clone().map(|w| (w, saved.tabs.clone()))
+    };
+    fn snapshot(
+        driver: &Shell,
+        window: &tao::window::Window,
+        held: Option<&(std::path::PathBuf, Vec<u64>)>,
+    ) -> crate::persist::Snapshot {
+        let mut saved = driver.snapshot();
+        if saved.workspace.is_none()
+            && let Some((workspace, tabs)) = held
+        {
+            saved.workspace = Some(workspace.clone());
+            saved.tabs = tabs.clone();
+        }
+        let size = window.inner_size();
+        let pos = window.outer_position().unwrap_or_default();
+        saved.window = Some(crate::persist::Window {
+            x: pos.x,
+            y: pos.y,
+            w: size.width,
+            h: size.height,
+            maximized: window.is_maximized(),
+        });
+        saved
+    }
+    let (sender, receiver) = tokio::sync::mpsc::channel(QUEUE);
+    let input_budget = Arc::new(tokio::sync::Semaphore::new(
+        log10_core::limits::RPC_QUEUE_BYTES,
+    ));
+    let (stop, stopping) = tokio::sync::oneshot::channel();
+    let mut stop = Some(stop);
+    let proxy = event_loop.create_proxy();
+    let display_proxy = proxy.clone();
+    let inbox = Rc::new(RefCell::new(Inbox::default()));
+    let admitted_display = inbox.clone();
+    // `Store::open` already set aside a file whose layout does not decode, so a stored layout here
+    // is a valid one; no layout means the product default.
+    let layout = saved
+        .layout
+        .as_ref()
+        .and_then(|stored| crate::persist::desktop(stored).ok())
+        .unwrap_or_else(|| crate::layout::product_default(crate::persist::LAYOUT_SIZE));
+    let prefs = saved.prefs.to_state(
+        saved
+            .recent
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+    );
+    let mut driver = Shell::new(sender, input_budget, true, layout, prefs);
+    mark("shell ready");
+    // A draft comes back only for the same project; it is composer text, never a send.
+    driver.restore_drafts(
+        saved
+            .drafts
+            .iter()
+            .map(|d| crate::persist::DraftText {
+                workspace: d.workspace.clone(),
+                session: d.session.clone(),
+                head: d.head,
+                text: Rc::new(d.text.clone()),
+            })
+            .collect(),
+    );
+    if reset {
+        driver.saved_state_reset();
+    }
+    // Saved tabs are log heads of one project each: they wait parked under their project and the
+    // Host's first report of its workspace brings back that project's own (D-TABWS31).
+    let mut parked: Vec<(String, Vec<u64>)> = saved
+        .parked_tabs
+        .iter()
+        .map(|p| (p.workspace.clone(), p.tabs.clone()))
+        .collect();
+    if open && let Some(workspace) = saved.workspace.as_ref() {
+        parked.retain(|(w, _)| w.as_str() != workspace.to_string_lossy());
+        parked.push((workspace.to_string_lossy().into_owned(), saved.tabs.clone()));
+    }
+    driver.restore_tabs(parked);
+    let mut saver = crate::persist::Saver::new(state);
+    let mut save_due = None;
+    let output_budget = Arc::new(tokio::sync::Semaphore::new(
+        log10_core::limits::RPC_QUEUE_BYTES,
+    ));
+    // The Host opens on its own thread while WebView2 initializes.
+    let worker = std::thread::Builder::new()
+        .name("log10-host".into())
+        .spawn(move || {
+            mark("Host open/bootstrap begin");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(2)
+                .build();
+            match runtime {
+                Ok(runtime) => runtime.block_on(tokio::task::LocalSet::new().run_until(serve(
+                    receiver,
+                    stopping,
+                    (options, open),
+                    cfg!(windows) && !smoke,
+                    "gui",
+                    |_| mark("Host open/bootstrap ready"),
+                    |reply| {
+                        if let Ok(value) = &reply.result {
+                            if value["ready"] == true {
+                                mark("Host Ready reply");
+                            }
+                            if value.get("entries").is_some() || value.get("sessions").is_some() {
+                                mark("history page ready");
+                            }
+                        }
+                        if let Some(packet) = packet(reply, &output_budget) {
+                            let _ = proxy.send_event(DisplayEvent::Host(packet));
+                        }
+                    },
+                ))),
+                Err(error) => {
+                    if let Some(packet) = packet(
+                        Reply {
+                            epoch: 0,
+                            id: None,
+                            kind: Kind::Notice,
+                            result: Err(HostError::new(ErrorCode::Io, error.to_string())),
+                        },
+                        &output_budget,
+                    ) {
+                        let _ = proxy.send_event(DisplayEvent::Host(packet));
+                    }
+                    Err(error.to_string())
+                }
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    let loaded = AtomicBool::new(false);
+    let builder = WebViewBuilder::new_with_web_context(&mut context)
+        .with_url("log10://localhost/index.html")
+        .with_navigation_handler(move |url| app_page(&url) && !loaded.swap(true, Ordering::SeqCst))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_download_started_handler(|_, _| false)
+        .with_custom_protocol("log10".into(), move |_, request| {
+            let path = request.uri().path().strip_prefix('/').unwrap_or("");
+            let asset = (request.method() == "GET" && request.uri().query().is_none())
+                .then(|| crate::assets::builtin(path, false))
+                .flatten()
+                .map(|asset| (asset.mime, asset.bytes));
+            if trace && asset.is_some() {
+                mark(path);
+            }
+            if smoke {
+                eprintln!(
+                    "GUI asset: {path} ({})",
+                    if asset.is_some() { "ok" } else { "rejected" }
+                );
+            }
+            let mut response = Response::builder()
+                .status(if asset.is_some() { 200 } else { 404 })
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Cache-Control", "no-store");
+            if let Some((mime, _)) = asset {
+                response = response.header("Content-Type", mime);
+            }
+            response
+                .body(Cow::Borrowed(
+                    asset.map_or(&b"Not found"[..], |(_, bytes)| bytes),
+                ))
+                .unwrap()
+        })
+        .with_ipc_handler(move |request| {
+            if smoke {
+                eprintln!("GUI IPC from {}", request.uri());
+            }
+            if !app_page(&request.uri().to_string()) {
+                eprintln!("GUI IPC refused: foreign frame origin");
+                return;
+            }
+            let message = protocol::decode(request.body()).unwrap_or_else(|_| {
+                eprintln!("GUI IPC refused: invalid display message");
+                protocol::Message::Fault {}
+            });
+            if let protocol::Message::BrowserLayout { views } = message {
+                let _ = display_proxy.send_event(DisplayEvent::BrowserLayout(views));
+                return;
+            }
+            if admitted_display.borrow_mut().push(message) {
+                let _ = display_proxy.send_event(DisplayEvent::Display);
+            }
+        });
+    #[cfg(windows)]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        browser::low_memory_args(builder)
+            .with_browser_accelerator_keys(false)
+            .with_default_context_menus(false)
+    };
+    mark("WebView2 init begin");
+    let webview = match builder.build(&window) {
+        Ok(webview) => webview,
+        Err(error) => {
+            if let Some(stop) = stop.take() {
+                let _ = stop.send(());
+            }
+            let _ = worker.join();
+            return Err(error.to_string());
+        }
+    };
+    mark("WebView2 init ready");
+    let mut worker = Some(worker);
+    let mut browsers = browser::Browsers::default();
+    let mut closing: Option<i32> = None;
+    let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    // Measurement hook: a smoke run may keep its hidden window open after Ready, then exits
+    // with the Ready result. Nothing else reads it.
+    let hold = smoke
+        .then(|| {
+            std::env::var("LOG10_GUI_SMOKE_HOLD_MS")
+                .ok()?
+                .parse::<u64>()
+                .ok()
+        })
+        .flatten()
+        .map(|ms| std::time::Duration::from_millis(ms.min(600_000)));
+    let mut exit_code: Option<i32> = None;
+    let mut minimized = false;
+    event_loop.run(move |event, _, flow| {
+        let _keep_context_alive = &context;
+        let now = std::time::Instant::now();
+        if let Some(code) = closing {
+            *flow = match finished_worker(&mut worker) {
+                Some(clean) => ControlFlow::ExitWithCode(if clean { code } else { 1 }),
+                None => ControlFlow::WaitUntil(now + std::time::Duration::from_millis(20)),
+            };
+            return;
+        }
+        let startup_deadline = smoke || !driver.mounted();
+        let mut display_error = driver
+            .check_deadline(now)
+            .and_then(|()| driver.tick(now))
+            .err();
+        if startup_deadline && std::time::Instant::now() >= deadline {
+            if exit_code.is_none() {
+                eprintln!(
+                    "GUI startup timed out waiting for {}",
+                    if driver.mounted() {
+                        "Host readiness"
+                    } else {
+                        "renderer readiness"
+                    }
+                );
+            }
+            driver.close();
+            if let Some(stop) = stop.take() {
+                let _ = stop.send(());
+            }
+            window.set_visible(false);
+            closing = Some(exit_code.unwrap_or(1));
+            *flow = ControlFlow::WaitUntil(now + std::time::Duration::from_millis(20));
+            return;
+        }
+        match event {
+            Event::UserEvent(DisplayEvent::BrowserLayout(views)) => browsers.layout(views),
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } if window.is_minimized() != minimized => {
+                minimized = !minimized;
+                #[cfg(windows)]
+                {
+                    use wry::WebViewExtWindows;
+                    let level = if minimized {
+                        wry::MemoryUsageLevel::Low
+                    } else {
+                        wry::MemoryUsageLevel::Normal
+                    };
+                    let _ = webview.set_memory_usage_level(level);
+                }
+            }
+            Event::UserEvent(DisplayEvent::Display) => {
+                let messages = inbox.borrow_mut().drain().collect::<Vec<_>>();
+                let mounted = driver.mounted();
+                if let Err(error) = driver.display(messages, now) {
+                    display_error = Some(error);
+                }
+                if !mounted && driver.mounted() {
+                    mark("first frame acknowledged (not a paint timestamp)");
+                }
+            }
+            Event::UserEvent(DisplayEvent::Host(packet)) => {
+                // Smoke success is the Ready reply; any error (including an oversized reply) fails.
+                let ready = match (&packet.reply.result, packet.reply.id) {
+                    (Ok(value), _) if value["ready"] == true => Some(true),
+                    (Err(_), Some(_)) => Some(false),
+                    _ => None,
+                };
+                let encoded =
+                    (smoke && ready.is_some()).then(|| serde_json::to_string(&packet.reply));
+                if let Err(error) = driver.host(packet.reply, now) {
+                    display_error = Some(error);
+                }
+                if let Some(encoded) = encoded
+                    && exit_code.is_none()
+                {
+                    match encoded {
+                        Ok(json) => println!("{json}"),
+                        Err(_) => {
+                            display_error = Some("GUI smoke reply encoding failed".into());
+                        }
+                    }
+                    if let Some(hold) = hold {
+                        exit_code = Some(if display_error.is_none() && ready == Some(true) {
+                            0
+                        } else {
+                            1
+                        });
+                        deadline = now + hold;
+                        *flow = ControlFlow::WaitUntil(deadline);
+                        return;
+                    }
+                    driver.close();
+                    if let Some(stop) = stop.take() {
+                        let _ = stop.send(());
+                    }
+                    window.set_visible(false);
+                    closing = Some(if display_error.is_none() && ready == Some(true) {
+                        0
+                    } else {
+                        1
+                    });
+                    *flow = ControlFlow::WaitUntil(now + std::time::Duration::from_millis(20));
+                    return;
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if !smoke
+                    && let Err(error) =
+                        saver.update(&snapshot(&driver, &window, held.as_ref()), now, true)
+                {
+                    eprintln!("log10 GUI: {error}");
+                }
+                driver.close();
+                if let Some(stop) = stop.take() {
+                    let _ = stop.send(());
+                }
+                window.set_visible(false);
+                closing = Some(0);
+                *flow = ControlFlow::WaitUntil(now + std::time::Duration::from_millis(20));
+                return;
+            }
+            _ => {}
+        }
+        if display_error.is_none() {
+            match driver.frame(now) {
+                Ok(Some(frame)) => {
+                    if let Err(error) =
+                        webview.evaluate_script(&format!("window.__log10Edits({frame});"))
+                    {
+                        display_error = Some(error.to_string());
+                    }
+                }
+                Err(error) => display_error = Some(error),
+                Ok(None) => {}
+            }
+        }
+        if !smoke && (driver.take_persist() || save_due.is_some_and(|due| now >= due)) {
+            match saver.update(&snapshot(&driver, &window, held.as_ref()), now, false) {
+                Ok(due) => save_due = due,
+                Err(error) => {
+                    save_due = None;
+                    eprintln!("log10 GUI: {error}");
+                }
+            }
+        }
+        if let Some(error) = display_error {
+            let _ = browsers.sync(&window, &mut context, &Default::default());
+            eprintln!("GUI display failed: {error}");
+            // Flush the deferred save: the latest draft may be younger than its 250 ms delay.
+            if !smoke
+                && let Err(error) =
+                    saver.update(&snapshot(&driver, &window, held.as_ref()), now, true)
+            {
+                eprintln!("log10 GUI: {error}");
+            }
+            driver.close();
+            if let Some(stop) = stop.take() {
+                let _ = stop.send(());
+            }
+            window.set_visible(false);
+            closing = Some(1);
+            *flow = ControlFlow::WaitUntil(now + std::time::Duration::from_millis(20));
+        }
+        if closing.is_none() {
+            if let Err(error) = browsers.sync(&window, &mut context, &driver.browser_pages()) {
+                eprintln!("GUI browser: {error}");
+            }
+            *flow = wait_until([
+                driver.deadline(),
+                save_due,
+                browsers.deadline(),
+                (smoke || !driver.mounted()).then_some(deadline),
+            ]);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn idle_wakeup_includes_hidden_browsers_and_keeps_earlier_deadlines() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let expiry = now + Duration::from_secs(60);
+        assert!(
+            matches!(wait_until([None, None, Some(expiry), None]), ControlFlow::WaitUntil(at) if at == expiry)
+        );
+        for slot in [0, 1, 3] {
+            let early = now + Duration::from_secs(1);
+            let mut deadlines = [None, None, Some(expiry), None];
+            deadlines[slot] = Some(early);
+            assert!(matches!(wait_until(deadlines), ControlFlow::WaitUntil(at) if at == early));
+        }
+        assert!(matches!(wait_until([None; 4]), ControlFlow::Wait));
+    }
+    #[test]
+    fn window_close_never_joins_an_unfinished_worker() {
+        let (release, held) = std::sync::mpsc::channel();
+        let mut worker = Some(std::thread::spawn(move || {
+            held.recv().unwrap();
+            Ok(())
+        }));
+        assert_eq!(finished_worker(&mut worker), None);
+        assert!(
+            worker.is_some(),
+            "cleanup ownership remains with the event loop"
+        );
+        release.send(()).unwrap();
+        while !worker.as_ref().unwrap().is_finished() {
+            std::thread::yield_now();
+        }
+        assert_eq!(finished_worker(&mut worker), Some(true));
+        assert!(worker.is_none());
+    }
+    struct Model(std::cell::Cell<usize>);
+    impl log10_core::port::Model for Model {
+        fn spec(&self) -> log10_core::port::ModelSpec {
+            log10_core::port::ModelSpec {
+                context_tokens: 8192,
+                output_cap: 128,
+                cache: log10_core::port::CacheKind::None,
+                thinking: Default::default(),
+                prices: Default::default(),
+            }
+        }
+        fn complete(
+            &self,
+            _: log10_core::label::Labeled<Value>,
+        ) -> log10_core::port::PortFuture<'_, Value> {
+            Box::pin(async move {
+                self.0.set(self.0.get() + 1);
+                Ok(json!({"text":"done","usage":{"input":1,"cached":0,"output":1}}))
+            })
+        }
+    }
+    #[test]
+    fn completed_run_drains_late_input_but_cancelled_and_stopped_runs_hold_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+            let base = std::env::temp_dir().join("gui-actor-tests").join(format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let workspace = base.join("workspace");
+            let home = base.join("home");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(&home).unwrap();
+            let options = Options {
+                mode: Mode::Rpc,
+                workspace,
+                home: Some(home),
+                prompt: None,
+                resume: None,
+                patch: None,
+                command: None,
+            };
+            let model = std::rc::Rc::new(Model(std::cell::Cell::new(0)));
+            let mut app = crate::link::actor::test_app().unwrap();
+            let host = host::open_scenario(&app, &options, model.clone())
+                .await
+                .unwrap();
+            assert!(
+                host.register_native_input("gui")
+                    .await
+                    .unwrap_err()
+                    .contains("Approver")
+            );
+            assert!(
+                !host
+                    .runtime
+                    .effective_config()
+                    .input_sources
+                    .0
+                    .contains("gui")
+            );
+            let mut running = None;
+            host.host_op(
+                HostOp::Queue {
+                    text: "first".into(),
+                },
+                InputSource::Connection("gui".into()),
+            )
+            .await
+            .unwrap();
+            drive(&host, &mut running);
+            let outcome = running.as_mut().unwrap().await;
+            assert!(
+                matches!(
+                    &outcome,
+                    Ok(log10_core::loop_react::RunOutcome::Final { .. })
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(model.0.get(), 1);
+            // The old JoinHandle is finished but has not been consumed by the actor.
+            host.host_op(
+                HostOp::Queue {
+                    text: "late input".into(),
+                },
+                InputSource::Connection("gui".into()),
+            )
+            .await
+            .unwrap();
+            drive(&host, &mut running);
+            assert_eq!(model.0.get(), 1);
+            finish_run(&host, &mut running, outcome).unwrap();
+            let outcome = running.as_mut().expect("late input must restart").await;
+            finish_run(&host, &mut running, outcome).unwrap();
+            assert_eq!(model.0.get(), 2);
+            assert!(running.is_none());
+            let head = host.session().head().unwrap();
+            let page = host.history(Some(head), 2).unwrap();
+            assert_eq!(page["entries"][0]["id"], head);
+            assert_eq!(page["entries"][0]["parent"], page["entries"][1]["id"]);
+            assert_eq!(page["next"], page["entries"][1]["parent"]);
+            assert!(host.history(Some(head), 129).is_err());
+            assert!(
+                host.read_body(head, u64::MAX, 1)
+                    .unwrap_err()
+                    .contains("overflow")
+            );
+            assert!(host.read_body(head, 0, 8193).is_err());
+            assert!(host.read(1, 129).is_err());
+            assert!(host.read_body(head, 0, 8192).is_ok());
+            assert!(!host.has_pending_input());
+            host.host_op(
+                HostOp::Queue {
+                    text: "retain after interruption".into(),
+                },
+                InputSource::Connection("gui".into()),
+            )
+            .await
+            .unwrap();
+            for outcome in [
+                log10_core::loop_react::RunOutcome::Cancelled,
+                log10_core::loop_react::RunOutcome::Stopped(
+                    log10_core::loop_react::StopWhy::Model("stop".into()),
+                ),
+            ] {
+                finish_run(&host, &mut running, Ok(outcome)).unwrap();
+                assert!(running.is_none());
+                assert!(host.has_pending_input());
+                assert_eq!(model.0.get(), 2);
+            }
+            host.host_op(
+                HostOp::Queue {
+                    text: "explicit restart".into(),
+                },
+                InputSource::Connection("gui".into()),
+            )
+            .await
+            .unwrap();
+            drive(&host, &mut running);
+            let outcome = running.as_mut().unwrap().await;
+            finish_run(&host, &mut running, outcome).unwrap();
+            assert!(model.0.get() > 2);
+            assert!(!host.has_pending_input());
+            assert!(running.is_none());
+            let saved = host.session().head().unwrap();
+            host.host_op(
+                HostOp::New { builder: None },
+                InputSource::Connection("gui".into()),
+            )
+            .await
+            .unwrap();
+            assert_ne!(host.session().head(), Some(saved));
+            host.host_op(
+                HostOp::Resume { head: saved },
+                InputSource::Connection("gui".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(host.session().head(), Some(saved));
+            assert_eq!(host.history(None, 1).unwrap()["entries"][0]["id"], saved);
+            let listed = host.sessions(false, None, 128).unwrap();
+            assert!(
+                listed["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["head"] == saved && row["current"] == true),
+                "the resumed conversation is a current row of the list: {listed}"
+            );
+            drop(host);
+            app.shutdown().await.unwrap();
+        }));
+    }
+    #[test]
+    fn running_host_exposes_log_pages_before_model_completion_without_diff() {
+        struct Paused {
+            started: tokio::sync::Notify,
+            finish: tokio::sync::Notify,
+        }
+        impl log10_core::port::Model for Paused {
+            fn spec(&self) -> log10_core::port::ModelSpec {
+                Model(std::cell::Cell::new(0)).spec()
+            }
+            fn complete(
+                &self,
+                _: log10_core::label::Labeled<Value>,
+            ) -> log10_core::port::PortFuture<'_, Value> {
+                Box::pin(async move {
+                    self.started.notify_one();
+                    self.finish.notified().await;
+                    Ok(json!({"text":"done","usage":{"input":1,"cached":0,"output":1}}))
+                })
+            }
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(tokio::task::LocalSet::new().run_until(async {
+                let base = std::env::temp_dir().join(format!("gui-follow-{}", std::process::id()));
+                let workspace = base.join("workspace");
+                std::fs::create_dir_all(&workspace).unwrap();
+                let options = Options {
+                    mode: Mode::Rpc,
+                    workspace,
+                    home: Some(base.join("home")),
+                    prompt: None,
+                    resume: None,
+                    patch: None,
+                    command: None,
+                };
+                let model = std::rc::Rc::new(Paused {
+                    started: Default::default(),
+                    finish: Default::default(),
+                });
+                let mut app = crate::link::actor::test_app().unwrap();
+                let host = host::open_scenario(&app, &options, model.clone())
+                    .await
+                    .unwrap();
+                host.host_op(
+                    HostOp::Queue {
+                        text: "visible before final".into(),
+                    },
+                    InputSource::Connection("gui".into()),
+                )
+                .await
+                .unwrap();
+                let mut running = None;
+                drive(&host, &mut running);
+                tokio::time::timeout(std::time::Duration::from_secs(5), model.started.notified())
+                    .await
+                    .unwrap();
+                assert_eq!(host.status().unwrap()["running"], true);
+                assert!(!running.as_ref().unwrap().is_finished());
+                let page = host.history(None, 16).unwrap();
+                assert!(!page["entries"].as_array().unwrap().is_empty());
+                let body = page["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|h| !h["body"].is_null())
+                    .unwrap();
+                assert!(
+                    !host
+                        .read_body(body["id"].as_u64().unwrap(), 0, 4096)
+                        .unwrap()["bytes"]
+                        .as_str()
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(
+                    host.host_op(HostOp::Diff, InputSource::Connection("gui".into()))
+                        .await
+                        .unwrap_err()
+                        .contains("busy")
+                );
+                model.finish.notify_one();
+                let outcome = running.as_mut().unwrap().await;
+                finish_run(&host, &mut running, outcome).unwrap();
+                assert_eq!(host.status().unwrap()["running"], false);
+                drop(host);
+                app.shutdown().await.unwrap();
+            }));
+    }
+    #[test]
+    fn extension_settings_list_builtin_and_toggle_uses_the_config_approver_path() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(tokio::task::LocalSet::new().run_until(async {
+                let base = std::env::temp_dir().join(format!("gui-ext-{}", std::process::id()));
+                let workspace = base.join("workspace");
+                std::fs::create_dir_all(&workspace).unwrap();
+                let options = Options {
+                    mode: Mode::Rpc,
+                    workspace,
+                    home: Some(base.join("home")),
+                    prompt: None,
+                    resume: None,
+                    patch: None,
+                    command: None,
+                };
+                let mut app = crate::link::actor::test_app().unwrap();
+                let host = host::open_scenario(
+                    &app,
+                    &options,
+                    std::rc::Rc::new(Model(std::cell::Cell::new(0))),
+                )
+                .await
+                .unwrap();
+                let page = host
+                    .registration_settings(
+                        log10_cli::host::native_settings::SettingsKind::Extension,
+                        0,
+                        16,
+                    )
+                    .unwrap();
+                assert_eq!(page["page"]["entries"][0]["id"], "auto_review");
+                assert_eq!(page["page"]["entries"][0]["hash"], Value::Null);
+                let before = host.runtime.user_config().extensions.0.clone();
+                assert!(host.set_extension("../bad", true).await.is_err());
+                assert!(
+                    host.set_extension("missing", true)
+                        .await
+                        .unwrap_err()
+                        .contains("not installed")
+                );
+                // Authority comes only from the Approver grant; without one the request fails closed.
+                assert!(
+                    host.set_extension("auto_review", !before.contains("auto_review"))
+                        .await
+                        .unwrap_err()
+                        .contains("NoApprover")
+                );
+                assert_eq!(
+                    host.runtime.user_config().extensions.0,
+                    before,
+                    "refused toggle changed config"
+                );
+                let count = page["page"]["entries"].as_array().unwrap().len();
+                assert!(
+                    host.registration_settings(
+                        log10_cli::host::native_settings::SettingsKind::Extension,
+                        count + 1,
+                        16
+                    )
+                    .is_err()
+                );
+                drop(host);
+                app.shutdown().await.unwrap();
+            }));
+    }
+    /// The GUI shows the Host's own catalog and enabled list, projected into bounded display rows:
+    /// the real bundled catalog decodes, orders (custom last) and carries no connection detail.
+    #[test]
+    fn the_real_hosts_catalog_and_enabled_list_project_into_bounded_display_pages() {
+        use crate::app::{
+            action::HostReply,
+            state::{CatalogKind, RequestTag},
+        };
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(tokio::task::LocalSet::new().run_until(async{
+            let base=std::env::temp_dir().join(format!("gui-catalog-{}",std::process::id()));let workspace=base.join("workspace");std::fs::create_dir_all(&workspace).unwrap();
+            let options=Options{mode:Mode::Rpc,workspace,home:Some(base.join("home")),prompt:None,resume:None,patch:None,command:None};
+            let mut app=crate::link::actor::test_app().unwrap();let host=host::open_scenario(&app,&options,std::rc::Rc::new(Model(std::cell::Cell::new(0)))).await.unwrap();
+            let rows=crate::link::ops::catalog_rows(&host).unwrap();
+            let HostReply::Catalog(rows)=crate::link::wire::reply(&RequestTag::Catalog,rows).unwrap()else{panic!("not a catalog")};
+            assert_eq!(rows.len(),log10_std::provider_catalog::bundled().len(),"nothing is added yet, so every entry is offered");
+            assert_eq!(rows.first().map(|row|row.id.as_str()),Some("anthropic"),"popular first");assert_eq!(rows.last().map(|row|row.id.as_str()),Some("custom"),"the custom entry last");
+            assert!(rows.iter().any(|row|matches!(row.kind,CatalogKind::Local))&&rows.iter().any(|row|matches!(&row.kind,CatalogKind::Unavailable(reason) if !reason.is_empty())));
+            let enabled=crate::link::wire::reply(&RequestTag::Enabled,crate::link::ops::enabled(&host,0).unwrap()).unwrap();
+            assert!(matches!(enabled,HostReply::Enabled(page) if page.rows.is_empty()),"a new home has no enabled model");
+            drop(host);app.shutdown().await.unwrap();
+        }));
+    }
+    #[test]
+    #[cfg(windows)]
+    fn two_dependency_hosts_open_while_unavailable_vm_proxy_port_is_occupied() {
+        let _occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 3128))
+            .expect("test requires ownership of proxy port 3128");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(tokio::task::LocalSet::new().run_until(async {
+                let mut app = crate::link::actor::test_app().unwrap();
+                let base =
+                    std::env::temp_dir().join(format!("gui-two-hosts-{}", std::process::id()));
+                let options = |name: &str| {
+                    let workspace = base.join(name).join("workspace");
+                    std::fs::create_dir_all(&workspace).unwrap();
+                    Options {
+                        mode: Mode::Rpc,
+                        workspace,
+                        home: Some(base.join(name).join("home")),
+                        prompt: None,
+                        resume: None,
+                        patch: None,
+                        command: None,
+                    }
+                };
+                let (a, b) = (options("a"), options("b"));
+                let model = std::rc::Rc::new(Model(std::cell::Cell::new(0)));
+                let (a, b) = tokio::join!(
+                    host::open_scenario(&app, &a, model.clone()),
+                    host::open_scenario(&app, &b, model)
+                );
+                let (a, b) = (a.unwrap(), b.unwrap());
+                assert_ne!(a.root, b.root);
+                assert!(a.status().is_ok());
+                assert!(b.status().is_ok());
+                drop((a, b));
+                app.shutdown().await.unwrap();
+            }));
+    }
+    #[test]
+    fn webview_profile_is_inside_harness_and_rejects_workspace_overlap_and_files() {
+        let base = std::env::temp_dir().join(format!("gui-profile-{}", std::process::id()));
+        let workspace = base.join("workspace");
+        let home = base.join("home");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (canonical, path) = profile(&home).unwrap();
+        assert_eq!(
+            path,
+            std::fs::canonicalize(&home).unwrap().join("gui-webview")
+        );
+        assert_eq!(canonical, std::fs::canonicalize(&home).unwrap());
+        assert!(crate::link::actor::check_workspace(&home, &workspace).is_ok());
+        assert!(
+            crate::link::actor::check_workspace(&workspace, &workspace)
+                .unwrap_err()
+                .contains("overlap")
+        );
+        assert!(
+            crate::link::actor::check_workspace(&home, &base)
+                .unwrap_err()
+                .contains("overlap")
+        );
+        assert!(crate::link::actor::check_workspace(&home, &base.join("missing")).is_err());
+        let bad = base.join("bad-home");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("gui-webview"), b"not a directory").unwrap();
+        assert!(profile(&bad).is_err());
+    }
+    #[test]
+    fn page_identity_is_exact_and_never_accepts_external_navigation() {
+        for url in [
+            "log10://localhost/index.html",
+            "http://log10.localhost/index.html",
+            "https://log10.localhost/index.html",
+        ] {
+            assert!(app_page(url));
+        }
+        for url in [
+            "https://example.com",
+            "mailto:someone@example.com",
+            "file:///secret",
+            "http://log10.localhost.attacker/index.html",
+            "http://log10.localhost/index.html?open=secret",
+            "log10://localhost/../index.html",
+        ] {
+            assert!(!app_page(url));
+        }
+    }
+}

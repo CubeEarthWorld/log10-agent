@@ -55,6 +55,7 @@ inductive Event
   | planAdded (ts : List Task)
   | started (name : Nat)
   | finished (name : Nat) (ok : Bool) (tokens : Nat)
+  | charged (tokens : Nat)
   | rateLimited
   | succeeded
   | paused
@@ -234,6 +235,7 @@ def stepEvent (s : State) : Event → State × List Action
           (s2, a1 ++ a2)
         else (s, [.refuse (.notRunning n)])
       | none => (s, [.refuse (.notRunning n)])
+  | .charged n => ({ s with spent := s.spent + min n (s.budget.tokens - s.spent - s.reserved) }, [])
   | .rateLimited => ({ s with limit := min (max (s.limit / 2) 1) s.budget.concurrency, streak := 0 }, [])
   | .succeeded =>
     let st := s.streak + 1

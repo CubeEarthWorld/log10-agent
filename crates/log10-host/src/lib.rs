@@ -1,28 +1,38 @@
 //! log10 host. See spec/design.md §3.1 and spec/workplan.md.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "native")]
 pub mod a2a;
+#[cfg(feature = "native")]
 pub mod actor;
 pub mod cell;
+#[cfg(feature = "native")]
 pub mod conductor;
+#[cfg(feature = "native")]
 pub mod config;
+#[cfg(feature = "native")]
 pub mod egress;
 pub mod error;
+#[cfg(feature = "native")]
 pub mod local_cell;
+#[cfg(feature = "native")]
 pub mod mcp;
 pub mod model;
 pub mod prompt;
 pub mod session;
 pub mod store;
 pub mod tools;
+#[cfg(feature = "native")]
 pub mod transport;
 
 #[cfg(test)]
+#[cfg(feature = "native")]
 mod testutil;
 
 pub use error::{Error, ModelError};
 
 #[cfg(test)]
+#[cfg(feature = "native")]
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,

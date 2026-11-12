@@ -426,6 +426,27 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
 }
 
 /// Runs one harness once in `wd` with `prompt`; `aux` holds its home/session files.
+/// The agent's own tools must not reach the network: models otherwise download the hidden tests
+/// or reference solutions. Both harnesses' model clients ignore these variables (log10's hyper
+/// client and Node's fetch), so only child tools (curl, wget, python, npm, cargo, git) are cut off.
+/// shortcut: proxy variables, not an OS firewall; a tool that ignores them still gets through, and
+/// `fetched` in the results flags such runs.
+fn offline(c: &mut Command) {
+    for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+        c.env(k, "http://127.0.0.1:9");
+    }
+    // pi's client honours the proxy variables: let the model host through, nothing else.
+    let model_host = std::env::var("LOG10_BASE_URL")
+        .ok()
+        .and_then(|u| u.split("://").nth(1).and_then(|r| r.split('/').next()).map(String::from))
+        .unwrap_or_default();
+    c.env("NO_PROXY", &model_host)
+        .env("no_proxy", &model_host)
+        .env("npm_config_offline", "true")
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("PIP_NO_INDEX", "1");
+}
+
 pub fn launch(
     o: &Opts,
     h: &str,
@@ -445,6 +466,7 @@ pub fn launch(
                 .arg("--workspace")
                 .arg(wd)
                 .args(["--model", &o.model, "--", prompt]);
+            offline(&mut c);
             let r = run(&mut c, o.timeout, &mut |_| {})?;
             let reqs = parse_log10(&r.stdout);
             Ok((r, reqs))
@@ -472,6 +494,7 @@ pub fn launch(
                 .env("PI_CODING_AGENT_DIR", o.out.join("pi-agent"))
                 .env("PI_OFFLINE", "1")
                 .env("PI_TELEMETRY", "0");
+            offline(&mut c);
             let r = run(&mut c, o.timeout, &mut |_| {})?;
             let files: Vec<String> = std::fs::read_dir(&sess)
                 .into_iter()

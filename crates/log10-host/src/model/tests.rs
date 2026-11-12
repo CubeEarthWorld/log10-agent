@@ -684,7 +684,7 @@ async fn with_retry_tries_three_times_and_not_for_fatal() {
     let zero = ModelError::RateLimited {
         retry_after: Some(Duration::ZERO),
     };
-    let r: Result<(), Error> = with_retry(1, || {
+    let r: Result<(), Error> = with_retry(1, &tokio_sleep(), || {
         n.set(n.get() + 1);
         let e = zero.clone();
         async move { Err(e.into()) }
@@ -696,7 +696,7 @@ async fn with_retry_tries_three_times_and_not_for_fatal() {
     ));
     assert_eq!(n.get(), 3);
     n.set(0);
-    let r: Result<(), Error> = with_retry(1, || {
+    let r: Result<(), Error> = with_retry(1, &tokio_sleep(), || {
         n.set(n.get() + 1);
         async { Err(ModelError::Fatal("no".into()).into()) }
     })
@@ -704,7 +704,7 @@ async fn with_retry_tries_three_times_and_not_for_fatal() {
     assert!(r.is_err());
     assert_eq!(n.get(), 1);
     n.set(0);
-    let r = with_retry(1, || {
+    let r = with_retry(1, &tokio_sleep(), || {
         n.set(n.get() + 1);
         let ok = n.get() == 2;
         let e = zero.clone();
@@ -851,7 +851,9 @@ async fn live_anthropic_round_trip() {
         max_output: None,
     };
     let req = tiny();
-    let mut rx = with_retry(1, || m.send(&req, &s, &|_| None)).await.unwrap();
+    let mut rx = with_retry(1, &tokio_sleep(), || m.send(&req, &s, &|_| None))
+        .await
+        .unwrap();
     let mut last = None;
     while let Some(i) = rx.recv().await {
         last = Some(i.unwrap());
