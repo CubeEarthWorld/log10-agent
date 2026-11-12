@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e4207a19087aff4bca1a29815bba64ad7f3beae04d0b757768d6aa5259c96b31 # shrinks to a = Spawn { mandate: "", within: false }, b = Spawn { mandate: ":", within: false }

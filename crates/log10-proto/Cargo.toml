@@ -1,0 +1,16 @@
+[package]
+name = "log10-proto"
+version = "0.1.0"
+description = "log10 protocol: commands and events between Front and Host"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

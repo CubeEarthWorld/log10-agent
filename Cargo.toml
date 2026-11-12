@@ -1,0 +1,62 @@
+[workspace]
+resolver = "3"
+members = ["crates/log10-proto", "crates/log10-kernel", "crates/log10-host", "crates/log10-cell", "crates/log10", "crates/log10-bench"]
+default-members = ["crates/log10-proto", "crates/log10-kernel", "crates/log10-host", "crates/log10-cell", "crates/log10"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/CubeEarthWorld/log10-agent"
+authors = ["log10 contributors"]
+rust-version = "1.91"
+
+[workspace.dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+blake3 = { version = "1.8", default-features = false, features = ["pure", "std"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
+unicode-normalization = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+proptest = "1"
+
+# Every crate opts in with `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+exit = "deny"
+mem_forget = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+let_underscore_must_use = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+incremental = false
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false

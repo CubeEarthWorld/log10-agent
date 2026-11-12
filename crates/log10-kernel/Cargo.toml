@@ -1,0 +1,21 @@
+[package]
+name = "log10-kernel"
+version = "0.1.0"
+description = "log10 kernel: log, projection, policy, grants, mandates, scheduler. Pure, no I/O"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+log10-proto = { path = "../log10-proto" }
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

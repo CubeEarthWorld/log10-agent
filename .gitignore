@@ -1,0 +1,17 @@
+/target
+**/target/
+**/__pycache__/
+*.py[cod]
+**/.lake/
+*.swp
+.DS_Store
+/bench/results/raw/
+/bench/work/
+.env*
+
+# Benchmarks and local tooling (not part of the product)
+/bench/
+/agent/
+/.claude/
+/out/
+/.codex/

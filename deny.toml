@@ -1,0 +1,42 @@
+# Pure Rust and permissive licenses only.
+[graph]
+all-features = true
+
+[licenses]
+version = 2
+allow = [
+  "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT", "MIT-0", "BSD-2-Clause", "BSD-3-Clause",
+  "ISC", "Zlib", "Unicode-3.0", "Unicode-DFS-2016", "CC0-1.0", "Unlicense", "BSL-1.0", "0BSD",
+  "CDLA-Permissive-2.0", # webpki-roots certificate data; https://cdla.dev/permissive-2-0/
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+# Reject native builds, including transitive build helpers. OS API bindings
+# are allowed; blake3's build script uses cc but pure builds no C.
+deny = [
+  { name = "cc", wrappers = ["blake3"] }, { name = "cmake" },
+  { name = "bindgen" },
+  { name = "ring" }, { name = "aws-lc-rs" }, { name = "aws-lc-sys" }, { name = "openssl" },
+  { name = "openssl-sys" }, { name = "zstd" }, { name = "zstd-sys" }, { name = "libgit2-sys" },
+  { name = "git2" }, { name = "libsqlite3-sys" }, { name = "libz-sys" }, { name = "bzip2-sys" },
+  { name = "lzma-sys" }, { name = "libseccomp" }, { name = "libseccomp-sys" }, { name = "native-tls" },
+  { name = "libdbus-sys" }, { name = "libssh2-sys" },
+]
+
+[advisories]
+version = 2
+# Reviewed exceptions; each reason states the revisit condition.
+ignore = [
+  { id = "RUSTSEC-2024-0436", reason = "paste is an unmaintained compile-time macro; maintenance exception, not a runtime vulnerability claim" },
+  { id = "RUSTSEC-2023-0071", reason = "rsa arrives through rustls-rustcrypto for public verification only; TLS client auth is disabled. Revisit before RSA private-key use" },
+  { id = "RUSTSEC-2026-0049", reason = "provider webpki 0.102.8 supplies only alg_id constants; actual certificate verifier is patched webpki 0.103.15" },
+  { id = "RUSTSEC-2026-0098", reason = "provider webpki 0.102.8 supplies only alg_id constants; actual certificate verifier is patched webpki 0.103.15" },
+  { id = "RUSTSEC-2026-0099", reason = "provider webpki 0.102.8 supplies only alg_id constants; actual certificate verifier is patched webpki 0.103.15" },
+  { id = "RUSTSEC-2026-0104", reason = "old provider webpki CRL parsing is unused; log10 has no CRL input and actual certificate verifier is patched webpki 0.103.15" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,0 +1,30 @@
+[package]
+name = "log10-bench"
+version = "0.1.0"
+description = "Benchmarks for log10: finding and calling the right tool among many (tool search)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "log10-bench"
+path = "src/main.rs"
+
+[dependencies]
+log10-proto = { path = "../log10-proto" }
+log10-kernel = { path = "../log10-kernel" }
+log10-host = { path = "../log10-host" }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Same pin and features as log10-host, so Cargo.lock keeps one copy.
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_System_ProcessStatus"] }
+
+[lints]
+workspace = true

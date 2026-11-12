@@ -1,0 +1,20 @@
+log10 Agent
+Copyright log10 contributors
+
+Licensed under the Apache License, Version 2.0.
+The Apache-2.0 license is supplied in LICENSE.
+
+This NOTICE contains attribution and license texts for third-party components.
+It is for informational purposes and does not modify any license terms.
+
+{{#each licenses}}
+==============================================================================
+{{name}} ({{id}})
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}} — {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}
