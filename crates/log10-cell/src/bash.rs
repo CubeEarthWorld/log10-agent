@@ -1,7 +1,8 @@
 //! `bash`: run a command, capture stdout and stderr separately, spool long output.
 
+use crate::CUT;
 use crate::files::write_atomic;
-use crate::{Output, Res, Tools, opt_u, s};
+use crate::{Output, Res, Tools, opt_s, opt_u};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -14,13 +15,17 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
-const INLINE_MAX: usize = 16 * 1024;
-const HEAD: usize = 8 * 1024;
-const TAIL: usize = 4 * 1024;
+/// What the model sees of a long output (a round trip costs about 20 KB, so cut late).
+const HEAD: usize = 36 * 1024;
+const TAIL: usize = 12 * 1024;
+/// Longest output returned whole.
+const INLINE_MAX: usize = HEAD + TAIL;
 /// Bytes of a stream kept in memory (its head; the last `TAIL` are kept too). Past this the
 /// whole stream goes to a file in the spool dir as it arrives, so a call holds at most
 /// 2 x (KEEP + TAIL) bytes of output whatever the command prints (the 10 MB RSS contract).
 const KEEP: usize = 64 * 1024;
+/// Cap of one spooled stream (a runaway command must not fill the disk).
+pub(crate) const SPOOL_CAP: u64 = 64 << 20;
 const DEFAULT_TIMEOUT_S: u64 = 120;
 /// Upper bound for `timeout_s`; a larger request is clamped.
 const MAX_TIMEOUT_S: u64 = 1800;
@@ -53,6 +58,12 @@ pub const ENV_ALLOW: &[&str] = &[
     "APPDATA",
 ];
 
+/// Variables a cell needs beyond [`ENV_ALLOW`] to build code: Rust and MSVC toolchain locations.
+/// Proxy variables are deliberately absent (their values may carry credentials); the launcher
+/// sets them to the egress relay explicitly. A launcher reads these and hands the values to
+/// [`Tools::with_env`]; they are not inherited implicitly.
+pub const ENV_TOOLCHAIN: &[&str] = &["CARGO_HOME", "RUSTUP_HOME", "LIB", "LIBPATH", "INCLUDE"];
+
 /// The program and leading arguments that run a command string.
 #[derive(Debug, Clone)]
 pub struct Shell {
@@ -74,15 +85,7 @@ impl Shell {
                 .chain(std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Programs")))
                 .map(|d| d.join("Git").join("bin").join("bash.exe"))
                 .find(|p| p.is_file());
-            return git.map_or_else(
-                || Self {
-                    program: "powershell.exe".into(),
-                    args: ["-NoProfile", "-NonInteractive", "-Command"]
-                        .map(String::from)
-                        .to_vec(),
-                },
-                sh,
-            );
+            return git.map_or_else(Self::powershell, sh);
         }
         let bash = PathBuf::from("/bin/bash");
         sh(if bash.is_file() {
@@ -92,13 +95,96 @@ impl Shell {
         })
     }
 
-    /// "bash", "powershell" or "sh", from the program's file stem.
+    /// The bash (or POSIX sh) at `path`, run as `path -c COMMAND`. Choose it explicitly where
+    /// [`Shell::detect`]'s pick cannot run (Git Bash does not start inside an AppContainer).
+    pub fn bash(path: impl Into<PathBuf>) -> Self {
+        Self {
+            program: path.into(),
+            args: vec!["-c".into()],
+        }
+    }
+
+    /// Windows PowerShell (`powershell.exe` on the PATH), without profile or prompts.
+    pub fn powershell() -> Self {
+        Self {
+            program: "powershell.exe".into(),
+            args: ["-NoProfile", "-NonInteractive", "-Command"]
+                .map(String::from)
+                .to_vec(),
+        }
+    }
+
+    /// Windows `cmd.exe /C`. Inside an AppContainer whose workspace is under `C:\Users`,
+    /// PowerShell 5.1 cannot initialize its FileSystem drives (it validates every drive
+    /// root, and `C:\` admits no container ACE without admin), so every location-dependent
+    /// command fails; cmd has no such init. The long-term in-cell shell is brush (C5).
+    pub fn cmd() -> Self {
+        Self {
+            program: "cmd.exe".into(),
+            args: vec!["/C".into()],
+        }
+    }
+
+    /// The shell a cell runs (design §3.4): the shipped brush when it sits in [`shipped_tools`],
+    /// else `cmd` inside a Windows AppContainer (`confined == true`, since Git Bash and PowerShell
+    /// 5.1 cannot run in an AppContainer), and [`Shell::detect`] when unconfined or off Windows.
+    pub fn for_cell(confined: bool) -> Self {
+        match shipped_tools() {
+            Some(d) => Self::bash(d.join(format!("brush{}", std::env::consts::EXE_SUFFIX))),
+            None if confined && cfg!(windows) => Self::cmd(),
+            None => Self::detect(),
+        }
+    }
+
+    /// The shell the running executor uses: [`Shell::for_cell`] from the current process token.
+    pub fn for_executor() -> Self {
+        Self::for_cell(in_appcontainer())
+    }
+
+    /// "bash", "cmd", "powershell" or "sh", from the program's file stem (brush is bash).
     pub fn name(&self) -> &'static str {
         match self.program.file_stem().and_then(|s| s.to_str()) {
-            Some("bash") => "bash",
+            Some("bash" | "brush") => "bash",
             Some("sh") => "sh",
+            Some("cmd") => "cmd",
             _ => "powershell",
         }
+    }
+
+    /// What the model must know about this shell beyond its name, for `<env>`.
+    pub fn note(&self) -> Option<&'static str> {
+        let brush = self.program.file_stem().is_some_and(|s| s == "brush");
+        match (brush, cfg!(windows)) {
+            (true, true) => {
+                Some("bash-compatible, Windows paths, no /tmp; temp files go in scratch")
+            }
+            (false, true) if self.name() == "cmd" => Some("cmd.exe syntax"),
+            _ => None,
+        }
+    }
+}
+
+/// The folder next to the running executable that ships the cell's shell: brush and uutils
+/// (coreutils, grep, sed, findutils), coreutils also under each command's own name because
+/// brush does not dispatch on argv[0]. `None` when brush is not there.
+pub fn shipped_tools() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.join(TOOLS_DIR);
+    dir.join(format!("brush{}", std::env::consts::EXE_SUFFIX))
+        .is_file()
+        .then_some(dir)
+}
+
+/// Name of the folder next to `log10` that holds the shipped shell and commands.
+pub const TOOLS_DIR: &str = "tools";
+
+fn in_appcontainer() -> bool {
+    #[cfg(windows)]
+    {
+        crate::windows::in_appcontainer()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -112,6 +198,8 @@ struct Cap {
     file: Option<PathBuf>,
     /// Why the stream could not be spooled whole.
     lost: Option<String>,
+    /// The spool file stopped at the cap; the rest was drained and dropped.
+    capped: bool,
 }
 
 /// Creates `dir/name` for writing; refuses a linked spool dir, like `write_atomic`.
@@ -141,12 +229,14 @@ fn capture(
     r: Option<impl AsyncRead + Unpin + Send + 'static>,
     dir: Result<PathBuf, String>,
     name: String,
+    limit: u64,
 ) -> (Arc<Mutex<Cap>>, tokio::task::JoinHandle<()>) {
     let cap = Arc::new(Mutex::new(Cap::default()));
     let c = cap.clone();
     let h = tokio::spawn(async move {
         let Some(mut r) = r else { return };
         let mut file: Option<tokio::fs::File> = None;
+        let mut written = 0u64;
         let mut chunk = vec![0u8; 8192];
         while let Ok(n) = r.read(&mut chunk).await {
             let Some(bytes) = chunk.get(..n).filter(|b| !b.is_empty()) else {
@@ -173,7 +263,16 @@ fn capture(
                     (None, false) => None,
                 }
             };
-            let Some(pending) = pending else { continue };
+            let Some(mut pending) = pending else { continue };
+            let room = usize::try_from(limit.saturating_sub(written)).unwrap_or(usize::MAX);
+            if pending.len() > room {
+                pending.truncate(room);
+                c.lock().unwrap_or_else(PoisonError::into_inner).capped = true;
+            }
+            if pending.is_empty() {
+                continue;
+            }
+            written += pending.len() as u64;
             let opened = match file.take() {
                 Some(f) => Ok(f),
                 None => match &dir {
@@ -240,7 +339,7 @@ async fn kill_tree(pid: Option<u32>) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]
-    k.creation_flags(CREATE_NO_WINDOW);
+    k.creation_flags(no_window_flag());
     k.status().await.ok();
 }
 
@@ -248,6 +347,17 @@ async fn kill_tree(pid: Option<u32>) {
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Inside a Windows AppContainer there is no window station, so `CREATE_NO_WINDOW` causes
+/// `user32.dll` `DllMain` (`0xC0000142` `STATUS_DLL_INIT_FAILED`) on binaries that link it (e.g. `brush`).
+#[cfg(windows)]
+fn no_window_flag() -> u32 {
+    if in_appcontainer() {
+        0
+    } else {
+        CREATE_NO_WINDOW
+    }
+}
 
 fn timeout_secs(a: &Value) -> u64 {
     opt_u(a, "timeout_s").map_or(DEFAULT_TIMEOUT_S, |n| {
@@ -260,6 +370,11 @@ fn timeout_secs(a: &Value) -> u64 {
 /// clone kills them all (Windows: a `KILL_ON_JOB_CLOSE` job; Unix: the recorded process groups).
 #[derive(Debug)]
 pub(crate) struct Procs {
+    /// Background jobs (see `jobs.rs`).
+    jobs: Mutex<Vec<jobs::Entry>>,
+    next_job: AtomicU64,
+    /// Counts background jobs whose output ended (the job exited); the executor tells the host.
+    pub(crate) exits: Arc<tokio::sync::watch::Sender<u64>>,
     #[cfg(windows)]
     job: Option<crate::job::Job>,
     /// shortcut: a process that leaves its group (`setsid`) escapes; the Linux cell's PID namespace still ends it.
@@ -270,6 +385,9 @@ pub(crate) struct Procs {
 impl Procs {
     pub(crate) fn new() -> Self {
         Self {
+            jobs: Mutex::new(Vec::new()),
+            next_job: AtomicU64::new(1),
+            exits: Arc::new(tokio::sync::watch::Sender::new(0)),
             #[cfg(windows)]
             job: crate::job::Job::new(true),
             #[cfg(unix)]
@@ -299,10 +417,21 @@ impl Procs {
 #[cfg(unix)]
 impl Drop for Procs {
     fn drop(&mut self) {
-        let groups = self
+        // Job groups whose leader is still unreaped, plus the foreground groups that outlived their
+        // call and still have a member. A group whose leader was reaped is forgotten: its number
+        // could belong to someone else by now (the Linux cell's PID namespace ends any survivors).
+        let mut groups: Vec<u32> = self
+            .jobs
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter_mut()
+            .filter_map(jobs::Entry::live_pgid)
+            .collect();
+        let left = self
             .groups
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
+        groups.extend(left.iter().copied().filter(|g| group_alive_sync(*g)));
         if groups.is_empty() {
             return;
         }
@@ -315,6 +444,17 @@ impl Drop for Procs {
             .status()
             .ok();
     }
+}
+
+#[cfg(unix)]
+fn group_alive_sync(pgid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Whether process group `pgid` still has a member.
@@ -341,42 +481,135 @@ enum End {
     Cancel,
 }
 
+/// What ends a call's process tree besides `kill_tree`: on Windows its per-call Job object.
+#[derive(Debug)]
+struct Guard {
+    #[cfg(windows)]
+    job: crate::job::Job,
+}
+
+impl Guard {
+    fn kill(&self) {
+        #[cfg(windows)]
+        self.job.kill();
+    }
+}
+
+mod jobs;
+
+/// What a call starts: a command line for the shell, or a program and its arguments as given
+/// (no shell reads them: a command-line agent of a plan, design §3.9).
+#[derive(Clone, Copy)]
+pub(crate) enum Run<'a> {
+    Shell(&'a str),
+    Argv(&'a [String]),
+}
+
 impl Tools {
-    pub(crate) async fn bash(&self, a: &Value, mut cancel: watch::Receiver<bool>) -> Res {
-        let cmd = s(a, "command")?;
-        let secs = timeout_secs(a);
-        let mut c = Command::new(&self.shell.program);
-        c.args(&self.shell.args)
-            .arg(cmd)
-            .current_dir(&self.root)
-            .env_clear();
+    /// Starts `run` in the root with the allow-listed environment, stdout and stderr piped, and
+    /// `stdin` written to it (else no input).
+    fn start(
+        &self,
+        run: Run<'_>,
+        stdin: Option<String>,
+    ) -> Result<(tokio::process::Child, Guard), String> {
+        let mut c = match run {
+            Run::Shell(cmd) => {
+                let mut c = Command::new(&self.shell.program);
+                c.args(&self.shell.args).arg(cmd);
+                c
+            }
+            Run::Argv(argv) => {
+                let (program, args) = argv.split_first().ok_or("error: argv is empty")?;
+                let mut c = Command::new(program);
+                c.args(args);
+                c
+            }
+        };
+        c.current_dir(&self.root).env_clear();
         c.envs(
             ENV_ALLOW
                 .iter()
                 .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
         );
-        c.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        c.envs(self.env.iter().map(|(k, v)| (k, v)));
+        c.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
         #[cfg(unix)]
         c.process_group(0);
         // Suspended until it is in the jobs, so nothing it starts can escape them.
         #[cfg(windows)]
-        c.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        c.creation_flags(no_window_flag() | CREATE_SUSPENDED);
+        let program = match run {
+            Run::Shell(_) => self.shell.program.display().to_string(),
+            Run::Argv(a) => a.first().cloned().unwrap_or_default(),
+        };
         let mut child = c
             .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", self.shell.program.display()))?;
-        let pid = child.id();
+            .map_err(|e| format!("cannot start {program}: {e}"))?;
+        if let (Some(text), Some(mut w)) = (stdin, child.stdin.take()) {
+            tokio::spawn(async move {
+                w.write_all(text.as_bytes()).await.ok();
+            });
+        }
         #[cfg(windows)]
-        let job = match self.procs.adopt(&child) {
-            Ok(j) => j,
+        let guard = match self.procs.adopt(&child) {
+            Ok(job) => Guard { job },
             Err(e) => {
                 child.start_kill().ok();
-                child.wait().await.ok();
                 return Err(e);
             }
         };
+        #[cfg(not(windows))]
+        let guard = Guard {};
+        Ok((child, guard))
+    }
+
+    /// `job` reads or stops a background job, `background` starts one, no `command` lists them.
+    pub(crate) async fn bash(&self, a: &Value, cancel: watch::Receiver<bool>) -> Res {
+        if let Some(id) = opt_s(a, "job") {
+            let stop = a.get("stop").and_then(Value::as_bool).unwrap_or(false);
+            let wait_s = u64::try_from(opt_u(a, "wait_s").unwrap_or(0))
+                .unwrap_or(u64::MAX)
+                .min(MAX_TIMEOUT_S);
+            return self.job(id, stop, wait_s, cancel).await;
+        }
+        if let Some(argv) = a.get("argv").and_then(Value::as_array) {
+            let argv: Vec<String> = argv
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect::<Option<_>>()
+                .ok_or("error: argv holds only strings")?;
+            let stdin = opt_s(a, "stdin").map(str::to_owned);
+            return self
+                .foreground(Run::Argv(&argv), stdin, timeout_secs(a), cancel)
+                .await;
+        }
+        let Some(cmd) = opt_s(a, "command") else {
+            return Ok(Output::text(self.job_list()));
+        };
+        if a.get("background").and_then(Value::as_bool) == Some(true) {
+            return self.background(cmd).await;
+        }
+        self.foreground(Run::Shell(cmd), None, timeout_secs(a), cancel)
+            .await
+    }
+
+    async fn foreground(
+        &self,
+        run: Run<'_>,
+        stdin: Option<String>,
+        secs: u64,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Res {
+        let (mut child, guard) = self.start(run, stdin)?;
+        let pid = child.id();
         let stem = format!(
             "bash-{}-{}",
             std::time::SystemTime::now()
@@ -387,8 +620,18 @@ impl Tools {
         let dir = self
             .real_inside(&self.spool_dir)
             .map(|()| self.spool_dir.clone());
-        let (out, out_task) = capture(child.stdout.take(), dir.clone(), format!("{stem}.txt"));
-        let (err, err_task) = capture(child.stderr.take(), dir, format!("{stem}.stderr.tmp"));
+        let (out, out_task) = capture(
+            child.stdout.take(),
+            dir.clone(),
+            format!("{stem}.txt"),
+            self.spool_cap,
+        );
+        let (err, err_task) = capture(
+            child.stderr.take(),
+            dir,
+            format!("{stem}.stderr.tmp"),
+            self.spool_cap,
+        );
 
         let end = tokio::select! {
             r = child.wait() => End::Done(r.map_err(|e| format!("wait failed: {e}"))?.code()),
@@ -408,8 +651,7 @@ impl Tools {
                     .push(g);
             }
         } else {
-            #[cfg(windows)]
-            job.kill();
+            guard.kill();
             kill_tree(pid).await;
             child.start_kill().ok();
             child.wait().await.ok();
@@ -453,11 +695,15 @@ impl Tools {
                 .copied()
                 .collect();
             tail.reverse();
+            let capped = out.capped || err.capped;
             let saved = self.join_spool(&stem, out, sep, err).await;
-            let note = self.note(saved);
+            let mut note = self.note(saved);
+            if capped {
+                note = format!("{note}; {}", self.cap_note());
+            }
             let omitted = len.saturating_sub(head.len() + tail.len());
             let (head, tail) = (head_text(&head), tail_text(&tail));
-            format!("{header}\n{head}\n[... {omitted} bytes omitted; {note}]\n{tail}")
+            format!("{header}\n{head}\n[... {omitted}{CUT}{note}]\n{tail}")
         };
         Ok(Output {
             model,
@@ -470,12 +716,17 @@ impl Tools {
     /// `prefix` names the spool file (`bash`, `mcp`).
     pub async fn shape(&self, prefix: &str, header: String, body: String) -> String {
         if body.len() <= INLINE_MAX {
-            return if body.is_empty() {
-                header
-            } else {
-                format!("{header}\n{body}")
+            return match (header.is_empty(), body.is_empty()) {
+                (_, true) => header,
+                (true, false) => body,
+                _ => format!("{header}\n{body}"),
             };
         }
+        let header = if header.is_empty() {
+            header
+        } else {
+            header + "\n"
+        };
         let name = format!(
             "{prefix}-{}-{}.txt",
             std::time::SystemTime::now()
@@ -493,7 +744,11 @@ impl Tools {
             .unwrap_or_default();
         let omitted = body.len() - head.len() - tail.len();
         let note = self.note(saved.map(|()| path));
-        format!("{header}\n{head}\n[... {omitted} bytes omitted; {note}]\n{tail}")
+        format!("{header}{head}\n[... {omitted}{CUT}{note}]\n{tail}")
+    }
+
+    pub(crate) fn cap_note(&self) -> String {
+        format!("[output truncated at {} MiB]", self.spool_cap >> 20)
     }
 
     /// Where the full output is and how to search it, or why it is not there.
@@ -501,10 +756,12 @@ impl Tools {
         match saved {
             Ok(path) => {
                 let p = self.rel(&path);
-                let how = if self.shell.name() == "powershell" {
-                    format!("bash `Select-String PATTERN {p}` or `Get-Content {p} -Tail 200`")
-                } else {
-                    format!("bash `grep -n PATTERN {p}` or `tail -n 200 {p}`")
+                let how = match self.shell.name() {
+                    "powershell" => {
+                        format!("bash `Select-String PATTERN {p}` or `Get-Content {p} -Tail 200`")
+                    }
+                    "cmd" => format!("bash `findstr PATTERN {p}`"),
+                    _ => format!("bash `grep -n PATTERN {p}` or `tail -n 200 {p}`"),
                 };
                 format!("full output: {p}; search it with {how}, or read with offset/limit")
             }
@@ -520,6 +777,7 @@ impl Tools {
         sep: &[u8],
         err: Cap,
     ) -> Result<PathBuf, String> {
+        let capped = out.capped || err.capped;
         if let Some(e) = out.lost.or(err.lost) {
             return Err(e);
         }
@@ -549,6 +807,10 @@ impl Tools {
                 tokio::fs::remove_file(&p).await.ok();
             }
             None => f.write_all(&err.head).await.map_err(e)?,
+        }
+        if capped {
+            let note = format!("\n{}\n", self.cap_note());
+            f.write_all(note.as_bytes()).await.map_err(e)?;
         }
         f.flush().await.map_err(e)?;
         Ok(path)
@@ -597,6 +859,29 @@ mod tests {
         assert_eq!((o.exit, o.model.trim_end()), (Some(0), "[exit 0]\nfine"));
     }
 
+    #[tokio::test]
+    async fn argv_starts_the_program_as_given_and_feeds_stdin() {
+        let (_d, t) = tools();
+        let script = if ps(&t) {
+            "[Console]::Out.Write([Console]::In.ReadToEnd())"
+        } else {
+            "cat"
+        };
+        let mut argv = vec![t.shell.program.display().to_string()];
+        argv.extend(t.shell.args.iter().cloned());
+        argv.push(script.to_owned());
+        let o = call(
+            &t,
+            "bash",
+            json!({"argv": argv, "stdin": "a $HOME `x` & b"}),
+        )
+        .await;
+        assert_eq!(o.exit, Some(0), "{}", o.model);
+        assert!(o.model.contains("a $HOME `x` & b"), "{}", o.model);
+        let o = call(&t, "bash", json!({"argv": []})).await;
+        assert!(o.model.contains("argv is empty"), "{}", o.model);
+    }
+
     #[test]
     fn shell_name_is_static_label() {
         assert!(["bash", "powershell", "sh"].contains(&Shell::detect().name()));
@@ -630,13 +915,13 @@ mod tests {
     async fn bash_long_output_is_spooled_and_readable() {
         let (_d, t) = tools();
         let cmd = if ps(&t) {
-            "1..3000 | ForEach-Object { 'abcdefghi' }"
+            "1..6000 | ForEach-Object { 'abcdefghi' }"
         } else {
-            "yes abcdefghi | head -n 3000"
+            "yes abcdefghi | head -n 6000"
         };
         let o = call(&t, "bash", json!({"command": cmd})).await.model;
         let marker = o.find("[... ").expect("omission marker");
-        assert!(o.len() < 13_000, "{}", o.len());
+        assert!(o.len() < 49_500, "{}", o.len());
         let tail = o.get(marker..).unwrap_or_default();
         let path = tail
             .split("full output: ")
@@ -653,7 +938,7 @@ mod tests {
         );
         let full = call(&t, "read", json!({"path": path})).await.model;
         assert!(
-            full.contains("abcdefghi") && full.contains("of 3000]") || full.contains("of 30"),
+            full.contains("abcdefghi") && full.contains("of 6000"),
             "{}",
             full.len()
         );
@@ -661,6 +946,60 @@ mod tests {
             .await
             .model;
         assert!(g.contains("abcdefghi"));
+    }
+
+    /// Q2: a round trip costs more than 40 KB of result, so 40 KB arrives whole.
+    #[tokio::test]
+    async fn bash_output_of_forty_kb_arrives_in_one_result() {
+        let (_d, t) = tools();
+        let cmd = if ps(&t) {
+            "1..4000 | ForEach-Object { 'abcdefghi' }"
+        } else {
+            "yes abcdefghi | head -n 4000"
+        };
+        let o = call(&t, "bash", json!({"command": cmd})).await.model;
+        assert!(!o.contains(crate::CUT), "{}", o.len());
+        assert_eq!(o.matches("abcdefghi").count(), 4000);
+    }
+
+    /// Q4: `.log10/tmp` exists for read, write and bash, and git does not see it.
+    #[tokio::test]
+    async fn scratch_dir_is_usable_and_invisible_to_git() {
+        let (d, t) = tools();
+        let w = call(
+            &t,
+            "write",
+            json!({"path": ".log10/tmp/x", "content": "hi"}),
+        )
+        .await;
+        assert_eq!(w.model, "wrote .log10/tmp/x (2 bytes)");
+        let r = call(&t, "read", json!({"path": ".log10/tmp/x"}))
+            .await
+            .model;
+        assert_eq!(r, "hi");
+        let cmd = if ps(&t) {
+            "Set-Content .log10/tmp/y z; Get-Content .log10/tmp/y"
+        } else {
+            "echo z > .log10/tmp/y && cat .log10/tmp/y"
+        };
+        let o = call(&t, "bash", json!({"command": cmd})).await.model;
+        assert!(o.contains("[exit 0]") && o.contains('z'), "{o}");
+        std::fs::create_dir_all(d.path().join(".log10/out")).expect("d");
+        std::fs::write(d.path().join(".log10/out/o"), "spooled").expect("w");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(d.path())
+                .output()
+        };
+        let Ok(init) = git(&["init", "-q"]) else {
+            println!("SKIPPED: no git");
+            return;
+        };
+        assert!(init.status.success());
+        let st = git(&["status", "--porcelain"]).expect("git status");
+        let st = String::from_utf8_lossy(&st.stdout);
+        assert!(st.trim().is_empty(), "git sees: {st}");
     }
 
     /// L3: output past the in-memory share streams to the spool file, all of it, in order.
@@ -683,7 +1022,7 @@ mod tests {
             "{}",
             o.model.get(..300).unwrap_or_default()
         );
-        assert!(o.model.len() < 13_500, "{}", o.model.len());
+        assert!(o.model.len() < 49_500, "{}", o.model.len());
         assert!(o.model.ends_with("stderr:\nE"), "{}", o.model);
         let path = o
             .model
@@ -707,7 +1046,9 @@ mod tests {
         let out = temp();
         std::fs::create_dir_all(d.path().join(".log10")).expect("d");
         dir_link(out.path(), &d.path().join(".log10").join("out"));
-        let o = t.shape("bash", "[exit 0]".into(), "A".repeat(20_000)).await;
+        let o = t
+            .shape("bash", "[exit 0]".into(), "A".repeat(super::INLINE_MAX + 1))
+            .await;
         assert!(o.contains("full output could not be saved"), "{o}");
         assert_eq!(std::fs::read_dir(out.path()).expect("rd").count(), 0);
     }
@@ -820,5 +1161,277 @@ mod tests {
             "{}",
             o.model
         );
+    }
+
+    /// A background job returns at once, can be read while it runs, listed and stopped.
+    #[tokio::test]
+    async fn background_job_can_be_read_listed_and_stopped() {
+        let (d, t) = tools();
+        let cmd = if ps(&t) {
+            "'hello'; [Console]::Error.Write('oops'); Start-Sleep 60"
+        } else {
+            "echo hello; echo oops >&2; sleep 60"
+        };
+        let t0 = Instant::now();
+        let o = call(&t, "bash", json!({"command": cmd, "background": true})).await;
+        assert!(o.model.starts_with("started job j1;"), "{}", o.model);
+        assert!(t0.elapsed() < Duration::from_secs(30));
+        let seen = |s: &str| s.contains("hello") && s.contains("oops");
+        let mut last = String::new();
+        let mut ok = false;
+        for _ in 0..1200 {
+            last = call(&t, "bash", json!({"job": "j1"})).await.model;
+            if seen(&last) {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ok && last.starts_with("[job j1 running;"), "{last}");
+        let list = call(&t, "bash", json!({})).await.model;
+        assert!(list.starts_with("j1 [running] "), "{list}");
+        let o = call(&t, "bash", json!({"job": "j1", "stop": true}))
+            .await
+            .model;
+        assert!(o.starts_with("[job j1 stopped;") && seen(&o), "{o}");
+        let list = call(&t, "bash", json!({})).await.model;
+        assert!(list.starts_with("j1 [stopped] "), "{list}");
+        // The output is a spool file in the workspace.
+        let n = std::fs::read_dir(d.path().join(".log10/out"))
+            .expect("dir")
+            .count();
+        assert_eq!(n, 1);
+        let o = call(&t, "bash", json!({"job": "nope"})).await.model;
+        assert!(o.starts_with("error: no job `nope`"), "{o}");
+    }
+
+    #[tokio::test]
+    async fn finished_background_job_reports_its_exit_code() {
+        let (_d, t) = tools();
+        let cmd = if ps(&t) {
+            "'done'; exit 7"
+        } else {
+            "echo done; exit 7"
+        };
+        call(&t, "bash", json!({"command": cmd, "background": true})).await;
+        let mut last = String::new();
+        for _ in 0..1200 {
+            last = call(&t, "bash", json!({"job": "j1"})).await.model;
+            if last.contains("exit 7") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            last.starts_with("[job j1 exit 7;") && last.contains("done"),
+            "{last}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_job_wait_s_waits_for_completion() {
+        let (_d, t) = tools();
+        let cmd = if ps(&t) {
+            "Start-Sleep -Milliseconds 150; 'waited'; exit 3"
+        } else {
+            "sleep 0.15; echo waited; exit 3"
+        };
+        call(&t, "bash", json!({"command": cmd, "background": true})).await;
+        let out = call(&t, "bash", json!({"job": "j1", "wait_s": 10}))
+            .await
+            .model;
+        assert!(
+            out.starts_with("[job j1 exit 3;") && out.contains("waited"),
+            "{out}"
+        );
+    }
+
+    /// A runaway command stops filling the spool file at the cap but is still drained to the end.
+    #[tokio::test]
+    async fn spool_files_stop_at_the_cap_for_foreground_and_background() {
+        let (d, mut t) = tools();
+        t.spool_cap = 1 << 20;
+        let cmd = if ps(&t) {
+            "$s = 'a' * 1000; 1..3000 | ForEach-Object { [Console]::Out.Write($s) }; 'end'"
+        } else {
+            "head -c 3000000 /dev/zero | tr '\\0' a; echo end"
+        };
+        let o = call(&t, "bash", json!({"command": cmd, "timeout_s": 600})).await;
+        assert_eq!(
+            o.exit,
+            Some(0),
+            "{}",
+            o.model.get(..300).unwrap_or_default()
+        );
+        assert!(
+            o.model.contains("[output truncated at 1 MiB]"),
+            "{}",
+            o.model
+        );
+        let big = |dir: &std::path::Path| {
+            std::fs::read_dir(dir)
+                .expect("dir")
+                .map(|e| e.expect("e").metadata().expect("m").len())
+                .max()
+                .unwrap_or(0)
+        };
+        let out = d.path().join(".log10/out");
+        let n = big(&out);
+        assert!(((1 << 20)..(1 << 20) + 100).contains(&n), "{n}");
+        // Background: the job finishes (the pipe was drained) and says so.
+        call(&t, "bash", json!({"command": cmd, "background": true})).await;
+        let mut last = String::new();
+        for _ in 0..1200 {
+            last = call(&t, "bash", json!({"job": "j1"})).await.model;
+            if last.starts_with("[job j1 exit 0") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(last.starts_with("[job j1 exit 0;"), "{last}");
+        assert!(last.contains("[output truncated at 1 MiB]"), "{last}");
+        let sizes: Vec<u64> = std::fs::read_dir(&out)
+            .expect("dir")
+            .map(|e| e.expect("e").metadata().expect("m").len())
+            .collect();
+        assert!(sizes.contains(&(1 << 20)), "{sizes:?}");
+    }
+
+    /// Builder-supplied variables reach children (and jobs); other host variables still do not.
+    #[tokio::test]
+    async fn extra_env_reaches_children_but_host_env_does_not_leak() {
+        let (_d, t) = tools();
+        let t = t.with_env([("LOG10_EXTRA".to_owned(), "granted".to_owned())]);
+        let cmd = if ps(&t) {
+            "'[' + $env:LOG10_EXTRA + '][' + $env:CARGO_PKG_NAME + ']'"
+        } else {
+            "echo [$LOG10_EXTRA][$CARGO_PKG_NAME]"
+        };
+        let o = call(&t, "bash", json!({"command": cmd})).await.model;
+        assert!(o.contains("[granted][]"), "{o}");
+        call(&t, "bash", json!({"command": cmd, "background": true})).await;
+        let mut last = String::new();
+        for _ in 0..1200 {
+            last = call(&t, "bash", json!({"job": "j1"})).await.model;
+            if last.contains("exit 0") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(last.contains("[granted][]"), "{last}");
+    }
+
+    /// L8: the job table is capped; finished jobs make room and their spool files are deleted.
+    #[tokio::test]
+    async fn job_cap_drops_finished_jobs_and_their_files() {
+        let (d, t) = tools();
+        let cmd = if ps(&t) { "'x'" } else { "echo x" };
+        for _ in 0..16 {
+            let o = call(&t, "bash", json!({"command": cmd, "background": true})).await;
+            assert!(o.model.starts_with("started job"), "{}", o.model);
+        }
+        let mut list = String::new();
+        for _ in 0..1200 {
+            list = call(&t, "bash", json!({})).await.model;
+            if list.lines().all(|l| l.contains("[exit 0]")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(list.lines().count(), 16, "{list}");
+        let o = call(&t, "bash", json!({"command": cmd, "background": true})).await;
+        assert!(o.model.starts_with("started job j17"), "{}", o.model);
+        let list = call(&t, "bash", json!({})).await.model;
+        assert_eq!(list.lines().count(), 16, "{list}");
+        assert!(!list.contains("j1 "), "{list}");
+        let files = std::fs::read_dir(d.path().join(".log10/out"))
+            .expect("dir")
+            .count();
+        assert_eq!(files, 16);
+    }
+
+    /// L9: no proxy variable (they can carry credentials) is in the toolchain set.
+    #[test]
+    fn toolchain_env_forwards_no_proxy_settings() {
+        assert!(
+            super::ENV_TOOLCHAIN
+                .iter()
+                .all(|k| !k.to_ascii_lowercase().contains("proxy"))
+        );
+        assert!(super::ENV_TOOLCHAIN.contains(&"CARGO_HOME"));
+    }
+
+    #[test]
+    fn shell_can_be_chosen_explicitly() {
+        assert_eq!(Shell::bash("/opt/bash").name(), "bash");
+        assert_eq!(Shell::bash("/bin/sh").name(), "sh");
+        assert_eq!(Shell::powershell().name(), "powershell");
+        assert_eq!(Shell::bash(r"C:\x\tools\brush.exe").name(), "bash");
+        assert_eq!(Shell::cmd().name(), "cmd");
+        assert_eq!(
+            Shell::bash(r"C:\x\tools\brush.exe").note().is_some(),
+            cfg!(windows)
+        );
+        // No `tools` folder next to the test binary: unconfined executor uses Shell::detect(),
+        // confined Windows cell falls back to cmd.
+        assert!(super::shipped_tools().is_none());
+        assert_eq!(Shell::for_executor().name(), Shell::detect().name());
+        let confined_want = if cfg!(windows) {
+            "cmd"
+        } else {
+            Shell::detect().name()
+        };
+        assert_eq!(Shell::for_cell(true).name(), confined_want);
+    }
+
+    #[tokio::test]
+    async fn cmd_spool_note_does_not_recommend_grep_or_tail() {
+        let d = temp();
+        let t = Tools::new(d.path(), ".log10/out", Shell::cmd());
+        let body = "x".repeat(super::INLINE_MAX + 512);
+        let shaped = t.shape("bash", String::new(), body).await;
+        assert!(!shaped.contains("grep -n"), "{shaped}");
+        assert!(!shaped.contains("tail -n"), "{shaped}");
+        assert!(shaped.contains("findstr"), "{shaped}");
+    }
+
+    /// The shipped shell (C5): brush with uutils under their own names, as built in M0
+    /// (`m0/tools/bin`; skipped where it is absent). Pipes, `$TEMP` and Windows paths work.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shipped_brush_runs_pipes_with_uutils() {
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(r"..\..\m0\tools\bin");
+        if !bin.join("brush.exe").is_file() {
+            return println!("SKIPPED: no m0/tools/bin/brush.exe");
+        }
+        let d = temp();
+        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let path = format!("{};{sys}\\System32", bin.display());
+        let t = Tools::new(d.path(), ".log10/out", Shell::bash(bin.join("brush.exe")))
+            .with_env([("PATH".to_owned(), path)]);
+        std::fs::write(d.path().join("f.txt"), "b\na\nb\n").expect("w");
+        let o = call(
+            &t,
+            "bash",
+            json!({"command": "sort f.txt | uniq -c | grep b | tr -s ' ' && echo \"$TEMP\" | wc -l && pwd"}),
+        )
+        .await;
+        assert_eq!(o.exit, Some(0), "{}", o.model);
+        assert!(o.model.contains("2 b"), "{}", o.model);
+        let root = d.path().display().to_string();
+        assert!(
+            o.model.contains(&root),
+            "pwd is a Windows path: {}",
+            o.model
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn explicit_powershell_runs_commands() {
+        let d = temp();
+        let t = Tools::new(d.path(), ".log10/out", Shell::powershell());
+        let o = call(&t, "bash", json!({"command": "'hi'"})).await;
+        assert_eq!((o.exit, o.model.trim_end()), (Some(0), "[exit 0]\nhi"));
     }
 }

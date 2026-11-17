@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Semi-automatic proving loop for spec/lean (spec/design.md §5, spec/workplan.md W14).
+# Semi-automatic proving loop for spec/lean (spec/v2/design.md §6, spec/v2/workplan.md L1).
 #
 #   scripts/lean-prove.sh [ROUNDS] [--strict]
 #
@@ -37,7 +37,12 @@ cd "$lean_dir"
 # Prompts live inside the repo so the prover can read them; .prove/ is git-ignored.
 work=$lean_dir/.prove
 mkdir -p "$work"
-trap 'rm -rf "$work/snap" "$work"/*.lean' EXIT
+# One run at a time: two runs sharing $work/snap once wiped the whole tree.
+if ! mkdir "$work/lock" 2>/dev/null; then
+  echo "lean-prove: another run holds $work/lock (remove it if no run is alive)" >&2
+  exit 1
+fi
+trap 'rm -rf "$work/snap" "$work"/*.lean "$work/lock"' EXIT
 
 check_hashes() {
   sha256sum --quiet --strict -c statements.sha256 || {
@@ -103,23 +108,26 @@ count() { awk -F'\t' -v s="$1" '$2 == s' "$work/inventory.tsv" | wc -l; }
 # The proof file declaring `theorem NAME`.
 proof_file() { grep -l "^theorem $1 " Log10/Proofs/*.lean | head -n1; }
 
+# A line that starts the next top-level declaration (so a proof may contain unindented lines).
+next_decl='^(theorem|lemma|def|abbrev|instance|structure|inductive|namespace|section|end|open|set_option|@[[]|/--|#)'
+
 # First and last line of NAME's block: the theorem line through the line before the next
-# non-indented, non-blank line.
+# top-level declaration (trailing blank lines excluded).
 block_range() {
-  awk -v n="$1" '
-    found && NF && $0 !~ /^[ \t]/ { print start "\t" NR - 1; done = 1; exit }
-    $1 == "theorem" && $2 == n { found = 1; start = NR }
-    END { if (found && !done) print start "\t" NR }
+  awk -v n="$1" -v nd="$next_decl" '
+    found && $0 ~ nd { print start "\t" last; done = 1; exit }
+    found && NF { last = NR }
+    $1 == "theorem" && $2 == n { found = 1; start = NR; last = NR }
+    END { if (found && !done) print start "\t" last }
   ' "$2"
 }
 
-# The file with NAME's proof body removed: everything a prover must leave untouched.
+# The file with NAME's block removed: everything a prover must leave untouched.
 outside_body() {
-  awk -v n="$1" '
-    skipping && NF && $0 !~ /^[ \t]/ { skipping = 0 }
-    $1 == "theorem" && $2 == n { print; skipping = 1; next }
-    !skipping { print }
-  ' "$2"
+  local range
+  range=$(block_range "$1" "$2")
+  [[ -n $range ]] || { cat "$2"; return; }
+  awk -v s="${range%%$'\t'*}" -v e="${range##*$'\t'}" 'NR < s || NR > e' "$2"
 }
 
 # Frozen files and other proof files, hashed, to catch edits outside the target body.
@@ -214,15 +222,41 @@ write_prompt() {
   echo "$prompt"
 }
 
+# The tree without .lake and .prove, as a list of files.
+tree_files() { find . -path ./.lake -prune -o -path ./.prove -prune -o -type f -print | sort; }
+
 snapshot() {
   rm -rf "$work/snap"
   mkdir -p "$work/snap"
+  tree_files >"$work/snap/files"
   tar --force-local --exclude=./.lake --exclude=./.prove -cf "$work/snap/tree.tar" .
 }
 
+# Puts every snapshotted file back and removes files created since. Never deletes anything
+# unless the snapshot is present and lists the same files it archived.
 restore() {
-  find . -path ./.lake -prune -o -path ./.prove -prune -o -type f -print | xargs rm -f
+  if [[ ! -s $work/snap/tree.tar || ! -s $work/snap/files ]] ||
+    ! diff -q <(tar --force-local -tf "$work/snap/tree.tar" | grep -v '/$' | sed 's|^\([^.]\)|./\1|' | sort) \
+      "$work/snap/files" >/dev/null; then
+    echo "lean-prove: snapshot missing or incomplete; NOT restoring (tree left as is)" >&2
+    return 1
+  fi
   tar --force-local -xf "$work/snap/tree.tar"
+  comm -13 "$work/snap/files" <(tree_files) | while read -r f; do rm -f -- "$f"; done
+}
+
+# NAME's block from FILE replaces NAME's block in the same file as snapshotted.
+splice() {
+  local name=$1 file=$2 new r s e
+  r=$(block_range "$name" "$file")
+  [[ -n $r ]] || return 1
+  new=$(sed -n "${r%%$'\t'*},${r##*$'\t'}p" "$file")
+  restore || return 1
+  r=$(block_range "$name" "$file")
+  s=${r%%$'\t'*}
+  e=${r##*$'\t'}
+  { sed -n "1,$((s - 1))p" "$file"; printf '%s\n' "$new"; sed -n "$((e + 1)),\$p" "$file"; } >"$work/splice.tmp"
+  cp "$work/splice.tmp" "$file"
 }
 
 attempt() {
@@ -239,11 +273,13 @@ attempt() {
     --model "$model" --title "lean-$name" --file "spec/lean/.prove/${prompt##*/}" \
     "Follow the attached task file exactly: replace the one sorry of theorem $name in spec/lean/$file and nothing else.") \
     >"$work/opencode-$name.log" 2>&1 || true
-  if ! check_hashes 2>/dev/null; then
-    echo "  $name: frozen file changed, reverted"; restore; return 0
-  fi
+  # Keep only the theorem's own block; whatever else the prover touched goes back.
   if [[ $(others_hash "$file") != "$before_others" || $(outside_body "$name" "$file") != "$before_out" ]]; then
-    echo "  $name: edits outside the proof body, reverted"; restore; return 0
+    echo "  $name: edits outside the proof body dropped, keeping only its block"
+  fi
+  splice "$name" "$file" || { echo "  $name: could not take its block, reverted"; restore; return 0; }
+  if ! check_hashes 2>/dev/null || [[ $(others_hash "$file") != "$before_others" || $(outside_body "$name" "$file") != "$before_out" ]]; then
+    echo "  $name: tree not as before after splicing, reverted"; restore; return 0
   fi
   if ! build; then
     echo "  $name: build failed, reverted"; restore; return 0

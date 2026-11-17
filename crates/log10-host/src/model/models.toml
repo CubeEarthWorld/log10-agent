@@ -1,0 +1,54 @@
+# The constraints table (design 3.7): what each model accepts, by id: exact, then normalised (the
+# part after the last `/`, `.` as `-`, nothing from `:` on). A model that is not listed gets the
+# conservative defaults (no forced tool choice, thinking cannot be switched off, no cache key,
+# unknown window). The user's `models.toml` in the home directory adds to this
+# table and replaces an entry of the same id. Windows and boundaries are token counts.
+#
+# window               context window; 0 = unknown (no compaction by size, only on a refusal)
+# tier_boundary        input size above which the price tier changes; compaction stays below it
+# forced_choice        `tool_choice` any/tool is accepted
+# can_disable_thinking "thinking disabled" is accepted
+# prompt_cache_key     the API takes a `prompt_cache_key`
+# cache_control        chat format: mark cache breakpoints with `cache_control` (Anthropic models behind
+#                      a router such as OpenRouter cache nothing without it)
+# reasoning_content    past assistant turns must carry `reasoning_content`
+# max_output           the provider's cap on one answer
+# attachments          media types the model reads itself (others go through a converter)
+# labels               data labels the model may be shown beyond the default
+
+[models."claude-sonnet-5-5"]
+cache_control = true
+window = 1000000
+tier_boundary = 200000
+can_disable_thinking = true
+prompt_cache_key = true
+attachments = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]
+
+[models."claude-opus-5-5"]
+cache_control = true
+window = 1000000
+tier_boundary = 200000
+prompt_cache_key = true
+attachments = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]
+
+[models."claude-fable-5-2"]
+cache_control = true
+window = 1000000
+tier_boundary = 200000
+prompt_cache_key = true
+attachments = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]
+
+[models."claude-haiku-5-5"]
+cache_control = true
+window = 200000
+forced_choice = true
+can_disable_thinking = true
+prompt_cache_key = true
+attachments = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+
+[models."deepseek-v4-flash"]
+window = 1000000
+forced_choice = true
+can_disable_thinking = true
+reasoning_content = true
+max_output = 32768

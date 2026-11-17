@@ -8,8 +8,8 @@
 
 use super::*;
 use crate::error::{Error, ModelError};
-use log10_kernel::entry::{Blob, Call, Outcome, Usage};
 use log10_kernel::project::{Message, Part, Request, Role};
+use log10_proto::{Blob, Call, CallId, Json, Outcome, Usage};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,7 +21,7 @@ const FORMATS: [Format; 3] = [Format::Anthropic, Format::Chat, Format::Responses
 fn model_of(f: Format) -> &'static str {
     match f {
         Format::Anthropic => "claude-test",
-        Format::Chat => "deepseek-v4",
+        Format::Chat => "deepseek-v4-flash",
         Format::Responses => "gpt-test",
     }
 }
@@ -35,6 +35,7 @@ fn settings(f: Format) -> Settings {
         model: model_of(f).into(),
         effort: Some("low".into()),
         max_output: None,
+        provider: None,
     }
 }
 
@@ -58,13 +59,17 @@ fn res(blobs: &Blobs) -> impl Fn(&Blob) -> Option<Vec<u8>> + '_ {
 }
 
 fn put(blobs: &mut Blobs, s: &str) -> Blob {
-    let b = Blob::of(s.as_bytes());
+    let b = log10_kernel::log::blob(s.as_bytes());
     blobs.insert(b, s.as_bytes().to_vec());
     b
 }
 
 fn msg(role: Role, parts: Vec<Part>) -> Message {
-    Message { role, parts }
+    Message {
+        role,
+        from: None,
+        parts,
+    }
 }
 
 /// A log of `turns` assistant/tool exchanges after one user message.
@@ -81,16 +86,16 @@ fn request(f: Format, turns: usize, blobs: &mut Blobs) -> Request {
                 Part::Reasoning(put(blobs, &reasoning_json(f))),
                 Part::Text(format!("t{i}")),
                 Part::Call(Call {
-                    id: id.clone(),
-                    name: "read".into(),
-                    input: json!({"p": i}),
+                    id: CallId((id.clone()).to_string()),
+                    tool: "read".to_string(),
+                    args: Json((json!({"p": i})).to_string()),
                 }),
             ],
         ));
         messages.push(msg(
             Role::Tool,
             vec![Part::Result {
-                call: id,
+                call: CallId(id),
                 status: Outcome::Ok,
                 body: put(blobs, &format!("out{i}")),
             }],
@@ -196,6 +201,41 @@ fn anthropic_marks_system_and_last_two_message_boundaries() {
             .iter()
             .all(|b| b.get("cache_control").is_none())
     );
+}
+
+/// R4: a model whose row says `cache_control` gets Anthropic's breakpoints on the chat format
+/// (system, and the last two messages with content, as text parts); one without gets none.
+#[test]
+fn chat_marks_the_same_breakpoints_for_a_cache_control_model() {
+    let mut blobs = Blobs::new();
+    let r = request(Format::Chat, 2, &mut blobs);
+    let mut s = settings(Format::Chat);
+    s.model = "anthropic/claude-haiku-5.5".into();
+    let body = encode(&r, &s, &provider(Format::Chat), &res(&blobs));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&body)
+            .matches("cache_control")
+            .count(),
+        3
+    );
+    let m = v["messages"].as_array().unwrap();
+    assert_eq!(m[0]["content"][0]["text"], "sys");
+    assert!(m[0]["content"][0]["cache_control"].is_object());
+    let n = m.len();
+    // The last tool result and the assistant text before it.
+    assert_eq!(m[n - 1]["content"][0]["text"], "out1");
+    assert!(m[n - 1]["content"][0]["cache_control"].is_object());
+    assert_eq!(m[n - 2]["content"][0]["text"], "t1");
+    assert!(m[n - 2]["content"][0]["cache_control"].is_object());
+    assert!(m[n - 3]["content"].is_string());
+    let plain = encode(
+        &r,
+        &settings(Format::Chat),
+        &provider(Format::Chat),
+        &res(&blobs),
+    );
+    assert!(!String::from_utf8_lossy(&plain).contains("cache_control"));
 }
 
 #[test]
@@ -316,9 +356,9 @@ data: {"type":"response.completed","response":{"usage":{"input_tokens":30,"outpu
 
 fn call() -> Event {
     Event::Call(Call {
-        id: "c1".into(),
-        name: "read".into(),
-        input: json!({"a": 1}),
+        id: CallId("c1".to_string()),
+        tool: "read".to_string(),
+        args: Json((json!({"a": 1})).to_string()),
     })
 }
 
@@ -330,6 +370,7 @@ fn expected(f: Format) -> Vec<Event> {
             cache_read,
             cache_write,
             reasoning,
+            cost_micros: 0,
         })
     };
     match f {
@@ -338,9 +379,9 @@ fn expected(f: Format) -> Vec<Event> {
             Event::Text("h\u{e9}llo".into()),
             Event::Reasoning(json!({"type": "redacted_thinking", "data": "xyz"}).to_string()),
             Event::Call(Call {
-                id: "t1".into(),
-                name: "read".into(),
-                input: json!({"a": 1}),
+                id: CallId("t1".to_string()),
+                tool: "read".to_string(),
+                args: Json((json!({"a": 1})).to_string()),
             }),
             u(10, 7, 5, 2, 0),
             Event::Stop(Stop::ToolUse),
@@ -453,6 +494,43 @@ fn stream_errors_are_classified() {
     assert!(matches!(e, Err(ModelError::RateLimited { .. })));
 }
 
+/// S2: a call cut at the output limit comes through with its broken arguments and the
+/// `MaxTokens` stop (the Host answers it); the same broken arguments without that stop are
+/// still a retryable error.
+#[test]
+fn a_call_cut_at_the_output_limit_is_passed_on_not_retried() {
+    let anth = |stop: &str| {
+        format!(
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"write\"}}}}\n\n\
+             event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"path\\\":\\\"a\"}}}}\n\n\
+             event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+             event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop}\"}}}}\n\n\
+             event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        )
+    };
+    let chat = |stop: &str| {
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"function\":{{\"name\":\"write\",\"arguments\":\"{{\\\"path\\\":\\\"a\"}}}}]}}}}]}}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{stop}\"}}]}}\n\ndata: [DONE]\n\n"
+        )
+    };
+    for (f, cut, ok) in [
+        (Format::Anthropic, anth("max_tokens"), anth("tool_use")),
+        (Format::Chat, chat("length"), chat("tool_calls")),
+    ] {
+        let ev = decode(f, &[cut.as_bytes()]);
+        let args = ev.iter().find_map(|e| match e {
+            Event::Call(c) => Some(c.args.0.clone()),
+            _ => None,
+        });
+        assert_eq!(args.as_deref(), Some("{\"path\":\"a"), "{f:?} {ev:?}");
+        assert_eq!(ev.last(), Some(&Event::Stop(Stop::MaxTokens)), "{f:?}");
+        let mut d = Decoder::new(f);
+        let r = d.feed(ok.as_bytes()).and_then(|_| d.finish());
+        assert!(matches!(r, Err(ModelError::Retryable(_))), "{f:?} {r:?}");
+    }
+}
+
 #[test]
 fn reasoning_round_trips_into_the_next_request() {
     for f in FORMATS {
@@ -474,16 +552,16 @@ fn reasoning_round_trips_into_the_next_request() {
                     vec![
                         Part::Reasoning(put(&mut blobs, &reasoning)),
                         Part::Call(Call {
-                            id: "c1".into(),
-                            name: "read".into(),
-                            input: json!({}),
+                            id: CallId("c1".to_string()),
+                            tool: "read".to_string(),
+                            args: Json((json!({})).to_string()),
                         }),
                     ],
                 ),
                 msg(
                     Role::Tool,
                     vec![Part::Result {
-                        call: "c1".into(),
+                        call: CallId("c1".into()),
                         status: Outcome::Error,
                         body: put(&mut blobs, "bad"),
                     }],
@@ -531,6 +609,7 @@ fn caps_table_keeps_forbidden_fields_off_the_wire() {
             model: model.into(),
             effort: Some(effort.into()),
             max_output: None,
+            provider: None,
         };
         String::from_utf8(encode(&r, &s, &p, &res(&blobs))).unwrap()
     };
@@ -565,7 +644,12 @@ fn caps_table_keeps_forbidden_fields_off_the_wire() {
         )
         .contains(r#""tool_choice":{"type":"none"}"#)
     );
-    assert!(!Caps::for_model(Format::Responses, "fable-5.2").forced_choice);
+    assert!(
+        !Table::builtin()
+            .info("claude-fable-5-2")
+            .caps(Format::Responses)
+            .forced_choice
+    );
     for f in [Format::Chat, Format::Responses] {
         let b = body(f, "m", "low", ToolChoice::Auto);
         assert!(b.contains(r#""parallel_tool_calls":true"#), "{f:?}");
@@ -849,6 +933,7 @@ async fn live_anthropic_round_trip() {
         model,
         effort: None,
         max_output: None,
+        provider: None,
     };
     let req = tiny();
     let mut rx = with_retry(1, &tokio_sleep(), || m.send(&req, &s, &|_| None))
@@ -863,10 +948,7 @@ async fn live_anthropic_round_trip() {
 
 mod deferred {
     use super::*;
-    use log10_kernel::catalog::{
-        self, Catalog, Exposure, Settings, Tool, index, search, search_body,
-    };
-    use log10_kernel::policy::Class;
+    use crate::catalog::{self, Catalog, Exposure, Settings, Tool, index, search, search_body};
 
     fn mcp_tool(server: usize, i: usize, exposure: Exposure) -> Tool {
         let p = |d: &str| json!({"type": "string", "description": d});
@@ -881,7 +963,6 @@ mod deferred {
                 "limit": {"type": "integer", "description": "Maximum number of items."},
                 "format": {"type": "string", "enum": ["json", "text"]}}, "required": ["id"]}),
             exposure,
-            class: Class::Read,
         }
     }
 
@@ -912,6 +993,53 @@ mod deferred {
         serde_json::from_slice::<Value>(body).unwrap()["tools"].clone()
     }
 
+    /// S4: on Anthropic the "loaded the nearest name" note survives next to the references.
+    #[test]
+    fn anthropic_keeps_the_nearest_name_note_as_text() {
+        let c = catalog(3, Exposure::Deferred);
+        let found = crate::catalog::Found {
+            tools: vec![&c.tools()[0]],
+            suggested: false,
+            corrected: true,
+        };
+        let mut blobs = Blobs::new();
+        let sb = put(&mut blobs, &search_body(&found, 0));
+        let r = base(
+            &c,
+            vec![
+                msg(Role::User, vec![Part::Text("go".into())]),
+                msg(
+                    Role::Assistant,
+                    vec![Part::Call(Call {
+                        id: CallId("s1".into()),
+                        tool: catalog::SEARCH.into(),
+                        args: Json(json!({"query": "x"}).to_string()),
+                    })],
+                ),
+                msg(
+                    Role::Tool,
+                    vec![Part::Result {
+                        call: CallId("s1".into()),
+                        status: Outcome::Ok,
+                        body: sb,
+                    }],
+                ),
+            ],
+        );
+        let f = Format::Anthropic;
+        let v: Value =
+            serde_json::from_slice(&encode(&r, &settings(f), &provider(f), &res(&blobs))).unwrap();
+        let content = &v["messages"][2]["content"][0]["content"];
+        assert_eq!(content[0]["type"], "tool_reference", "{content}");
+        assert!(
+            content[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("nearest name"),
+            "{content}"
+        );
+    }
+
     #[test]
     fn tools_array_is_identical_whatever_was_loaded() {
         let c = catalog(12, Exposure::Deferred);
@@ -922,9 +1050,9 @@ mod deferred {
             msg(
                 Role::Assistant,
                 vec![Part::Call(Call {
-                    id: id.into(),
-                    name: name.into(),
-                    input,
+                    id: CallId(id.to_string()),
+                    tool: name.to_string(),
+                    args: Json(input.to_string()),
                 })],
             )
         };
@@ -932,7 +1060,7 @@ mod deferred {
             msg(
                 Role::Tool,
                 vec![Part::Result {
-                    call: id.into(),
+                    call: CallId(id.into()),
                     status: Outcome::Ok,
                     body: b,
                 }],
@@ -942,7 +1070,7 @@ mod deferred {
             let schemas = if f == Format::Anthropic {
                 0
             } else {
-                catalog::SEARCH_SCHEMAS
+                catalog::SEARCH_LIMIT
             };
             let sb = put(&mut blobs, &search_body(&found, schemas));
             let ob = put(&mut blobs, "[ok]\n{}");
@@ -1070,7 +1198,7 @@ mod deferred {
                 .filter(|t| t["defer_loading"] == json!(true))
                 .map(|t| t.to_string().len() + 1)
                 .sum();
-            let idx = index(&deferred, catalog::INDEX_BUDGET).len();
+            let idx = index(&deferred, catalog::INDEX_BUDGET, true).len();
             rows.push(format!(
                 "n={n}: direct {} B | deferred wire {} B, counted {} B (+index {idx} B)",
                 w.len(),
@@ -1096,9 +1224,9 @@ mod deferred {
         let c = catalog(500, Exposure::Deferred);
         rows.push(format!(
             "bridge defs {chat_bridge} B; index 500 tools: full {} / names {} / counts {} B",
-            index(&c, usize::MAX).len(),
-            index(&c, 6_000).len(),
-            index(&c, 1_000).len()
+            index(&c, usize::MAX, true).len(),
+            index(&c, 6_000, true).len(),
+            index(&c, 1_000, true).len()
         ));
         eprintln!("{}", rows.join("\n"));
     }
@@ -1131,4 +1259,122 @@ async fn a_key_is_never_sent_in_clear_text_off_this_machine() {
         matches!(&e, Error::Model(ModelError::Fatal(m)) if m.contains("https://")),
         "{e}"
     );
+}
+
+/// The fixed part (system + the tools shown from the start) stays under 2,000 tokens per wire
+/// format; offline, 3 bytes per token means 6,000 bytes (design §3.13). The system is the
+/// general role's budgeted 1.1KB; the tools are the real files definitions plus the bridge.
+#[test]
+fn fixed_part_fits_the_token_budget_in_every_format() {
+    let system = "You are log10, a careful agent. Use the tools; ask when unsure. "
+        .repeat(20)
+        .chars()
+        .take(1100)
+        .collect::<String>();
+    let mut tools = log10_cell::definitions()
+        .as_array()
+        .expect("definitions are an array")
+        .clone();
+    tools.push(crate::catalog::search_tool());
+    tools.push(crate::catalog::call_tool());
+    for f in FORMATS {
+        let req = Request {
+            system: system.clone(),
+            tools: tools.clone(),
+            messages: vec![],
+        };
+        let b = encode(&req, &settings(f), &provider(f), &|_| None);
+        assert!(b.len() <= 6_000, "{f:?}: fixed part is {} bytes", b.len());
+    }
+}
+
+/// One connection serves two requests: the second send reuses the kept connection instead of
+/// opening a new one (design §3.13 #9).
+#[tokio::test(flavor = "current_thread")]
+async fn a_finished_answer_leaves_the_connection_reusable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let data = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{data}",
+        data.len()
+    );
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (a, r) = (accepts.clone(), requests.clone());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            a.fetch_add(1, Ordering::SeqCst);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = s.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf).to_lowercase();
+                let Some(end) = text.find("\r\n\r\n") else {
+                    continue;
+                };
+                let want = text
+                    .split("content-length: ")
+                    .nth(1)
+                    .and_then(|x| x.split("\r\n").next())
+                    .and_then(|x| x.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + want {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    buf.clear();
+                    if s.write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let m = http_model(Format::Chat, port);
+    let drain = |mut rx: tokio::sync::mpsc::Receiver<Item>| async move {
+        while let Some(i) = rx.recv().await {
+            i.unwrap();
+        }
+    };
+    let run = async {
+        for _ in 0..2 {
+            let rx = m
+                .send(&tiny(), &settings(Format::Chat), &|_| None)
+                .await
+                .unwrap();
+            drain(rx).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("two requests within 10s");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "the connection was reused"
+    );
+}
+
+#[test]
+fn sse_error_includes_metadata_raw() {
+    let mut dec = super::sse::Decoder::new(Format::Chat);
+    let err = dec
+        .feed(
+            br#"data: {"error":{"message":"JSON error injected into SSE stream","metadata":{"raw":"upstream 502 bad gateway"}}}
+
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("JSON error injected into SSE stream"), "{err}");
+    assert!(err.contains("upstream 502 bad gateway"), "{err}");
 }

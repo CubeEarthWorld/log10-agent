@@ -5,27 +5,49 @@
 //! byte stream into `Event`s; `HttpModel` ties them to one HTTP/1.1 connection per request.
 
 mod encode;
-#[cfg(feature = "native")]
 mod http;
 mod retry;
 mod sse;
+mod table;
 #[cfg(test)]
-#[cfg(feature = "native")]
 mod tests;
 
 use crate::error::{Error, ModelError};
-use log10_kernel::entry::{Blob, Call, Usage};
 use log10_kernel::project::Request;
+use log10_proto::{Blob, Call, Usage};
 use std::fmt;
-use tokio::sync::mpsc::Receiver;
+use std::sync::Arc;
+use tokio::sync::{Mutex, mpsc::Receiver};
 
 pub use encode::{encode, missing};
-#[cfg(feature = "native")]
-pub use http::client_config;
-#[cfg(feature = "native")]
+pub use http::{Conn, client_config};
 pub use retry::tokio_sleep;
 pub use retry::{Sleep, backoff, classify, parse_retry_after, with_retry, within};
 pub use sse::Decoder;
+pub use table::{Info, Table};
+
+/// Bytes of a request that holds only the fixed part (`system` and `tools`), as each wire format
+/// encodes it: what a role's prefix costs before the conversation starts. Deferred tools
+/// (`defer_loading`) are left out: they enter the context only when loaded, so installing skills
+/// or MCP tools must not push a role over its limit.
+pub fn fixed_bytes(system: &str, tools: &[serde_json::Value]) -> [(Format, usize); 3] {
+    let deferred = |t: &serde_json::Value| t.get("defer_loading") == Some(&serde_json::json!(true));
+    let req = Request {
+        system: system.to_owned(),
+        tools: tools.iter().filter(|t| !deferred(t)).cloned().collect(),
+        messages: Vec::new(),
+    };
+    let settings = Settings {
+        model: "m".into(),
+        effort: None,
+        max_output: None,
+        provider: None,
+    };
+    [Format::Anthropic, Format::Chat, Format::Responses].map(|f| {
+        let p = Provider::new(f, "https://x.invalid", "", "m");
+        (f, encode(&req, &settings, &p, &|_| None).len())
+    })
+}
 
 /// Per-request knobs. Not part of the cached prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +59,8 @@ pub struct Settings {
     /// The most the answer may take, when the caller has less left than the provider allows (a
     /// child that is about to use up its reservation). The provider's own cap still applies.
     pub max_output: Option<u32>,
+    /// The connection the session names (`providers.toml`); `None` is the default one.
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +117,11 @@ pub trait Model {
     fn search_schemas(&self) -> bool {
         true
     }
+
+    /// The names of the connections besides the default one that `Settings::provider` may name.
+    fn providers(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +139,8 @@ pub enum ToolChoice {
     Tool(String),
 }
 
-/// What a model accepts. `Caps::for_model` is the constraints table (design §3.4).
+/// What a model accepts. The constraints table ([`Table`], `models.toml`) is the source; the
+/// wire format supplies the format-dependent facts. No guessing from the model's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
     /// `tool_choice` any/tool is accepted (400 on Sonnet 5.5, Opus 5.5, Fable 5.2).
@@ -120,29 +150,11 @@ pub struct Caps {
     /// The API has a `parallel_tool_calls` parameter (Anthropic parallelises by default).
     pub parallel_param: bool,
     pub prompt_cache_key: bool,
+    /// Cache breakpoints are marked with `cache_control` (always on Anthropic).
+    pub cache_control: bool,
     /// Past assistant turns must carry `reasoning_content` (DeepSeek with tools).
     pub reasoning_content: bool,
     pub max_output: Option<u32>,
-}
-
-impl Caps {
-    pub fn for_model(format: Format, model: &str) -> Self {
-        let m = model.to_ascii_lowercase().replace('.', "-");
-        let has = |s: &str| m.contains(s);
-        let deepseek = has("deepseek");
-        Self {
-            forced_choice: !(has("sonnet-5-5") || has("opus-5-5") || has("fable-5-2")),
-            can_disable_thinking: !(has("opus-5-5") || has("fable-5-2")),
-            parallel_param: format != Format::Anthropic,
-            prompt_cache_key: format == Format::Responses || (format == Format::Chat && !deepseek),
-            reasoning_content: format == Format::Chat && deepseek,
-            max_output: match format {
-                Format::Anthropic => Some(32_000),
-                Format::Chat if deepseek => Some(32_768),
-                _ => None,
-            },
-        }
-    }
 }
 
 /// Endpoint and credentials. The key lives only in memory, is injected as a header at send time
@@ -154,7 +166,8 @@ pub struct Provider {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
-    pub caps: Caps,
+    /// The constraints table the encoders read (builtin, or the home file's additions).
+    pub table: Table,
     pub tool_choice: Option<ToolChoice>,
 }
 
@@ -165,9 +178,14 @@ impl Provider {
             base_url: base_url.into(),
             api_key: api_key.into(),
             model: model.into(),
-            caps: Caps::for_model(format, model),
+            table: Table::builtin(),
             tool_choice: None,
         }
+    }
+
+    pub fn with_table(mut self, table: Table) -> Self {
+        self.table = table;
+        self
     }
 }
 
@@ -187,14 +205,14 @@ impl fmt::Debug for Provider {
 pub type Resolve<'a> = &'a dyn Fn(&Blob) -> Option<Vec<u8>>;
 
 /// The real `Model`: encodes with `encode`, posts over HTTP/1.1 (TLS via rustls + RustCrypto) and
-/// decodes the SSE answer. It holds no blob bodies.
-#[cfg(feature = "native")]
+/// decodes the SSE answer. It holds no blob bodies. One connection is kept and reused for the
+/// next request once its answer has been read to the end.
 pub struct HttpModel {
     provider: Provider,
     tls: std::sync::Arc<rustls::ClientConfig>,
+    conn: Arc<Mutex<Option<Conn>>>,
 }
 
-#[cfg(feature = "native")]
 impl HttpModel {
     pub fn new(provider: Provider) -> Result<Self, Error> {
         Ok(Self::with_tls(provider, client_config()?))
@@ -202,11 +220,20 @@ impl HttpModel {
 
     /// Shares a TLS config built once (see `client_config`).
     pub fn with_tls(provider: Provider, tls: std::sync::Arc<rustls::ClientConfig>) -> Self {
-        Self { provider, tls }
+        Self {
+            provider,
+            tls,
+            conn: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Shares a connection cache across sends (the key is read per send, the connection is not).
+    pub fn with_conn(mut self, conn: Arc<Mutex<Option<Conn>>>) -> Self {
+        self.conn = conn;
+        self
     }
 }
 
-#[cfg(feature = "native")]
 impl Model for HttpModel {
     async fn send(
         &self,
@@ -219,7 +246,7 @@ impl Model for HttpModel {
             return Err(Error::NotFound(format!("blob {hex}.. not found")));
         }
         let body = encode(req, settings, &self.provider, resolve);
-        http::open(&self.provider, &self.tls, body).await
+        http::open(&self.provider, &self.tls, body, &self.conn).await
     }
 
     fn search_schemas(&self) -> bool {

@@ -1,33 +1,49 @@
-//! Windows cell launch (design §3.2, W10 measurements).
+//! Windows cell launch (design §3.4, C4).
 //!
-//! Per session: an AppContainer profile `log10.cell.<session>` whose processes carry no
-//! capability except `log10.toolchain` (granted read+execute on the toolchains once, by
-//! `install`). The container SID gets Modify on the workspace and deny-write on the
-//! protected paths; every ACE is listed in `<home>\cell\sessions\<session>.acl` before it
-//! is applied, and `remove_session` removes exactly those. The payload starts suspended,
-//! is put in a `KILL_ON_JOB_CLOSE` job and only then resumed, with an explicit environment
-//! and only its three stdio handles inherited.
+//! Trust is per folder and one-time ([`trust`]): the folder's capability SID (derived from
+//! the path hash) gets Modify on the tree, attribute-read on the user-owned ancestors, a
+//! Low integrity label when an ancestor's inherited Medium+ label would block writes, and
+//! the secret-looking files are hidden. Everything is recorded under `<home>\cell\trust`
+//! before it is applied; [`revoke`] (the `doctor` path) removes exactly what was recorded.
 //!
-//! Fail-closed: any failure before `ResumeThread` (profile, ACE, directory, job) means no
-//! payload runs. Dropping the returned `Child` closes the job and ends every process in it.
+//! Per session: an AppContainer profile `log10.cell.<session>` carrying the folder's
+//! capability and `log10.toolchain` (granted read+execute on the toolchains once, by
+//! [`install`]). `enter` does no ACL walk — it only re-counts the secret files — so a
+//! second session starts in well under a second. The payload starts suspended, is put in
+//! a `KILL_ON_JOB_CLOSE` job with the spec's memory and process limits, and only then
+//! resumed, with an explicit environment and only its three stdio handles inherited.
 //!
-//! Egress contract (W9b): the host serves `pipe_name(session)`, created with `egress_pipe`
-//! (DACL: owner and this container only, remote clients rejected). The cell finds the
-//! name in `LOG10_PROXY_PIPE`. There is no other way out: the container has no network
-//! capability and no loopback exemption.
+//! Fail-closed: any failure before `ResumeThread` (profile, trust, directory, job) means
+//! no payload runs. Dropping the returned `Child` closes the job and ends every process in
+//! it; [`Child::stop`] returns the [`crate::gitguard::Stopped`] proof after reaping.
+//!
+//! Egress contract: the host serves `pipe_name(session)` with [`egress_pipe`] (async,
+//! DACL: owner and this container only, remote clients rejected). The executor's relay
+//! (`crate::relay`, started by `exec::serve_stdio`) listens on loopback inside the cell
+//! and forwards to the pipe named in `LOG10_PROXY_PIPE`. There is no other way out: the
+//! container has no network capability and no loopback exemption.
 
 #![allow(
     unsafe_code,
-    reason = "CreateProcessW with an AppContainer attribute list, Job objects and named pipes have no safe wrapper; each block states its invariant"
+    reason = "CreateProcessW with an AppContainer attribute list and Job objects have no safe wrapper; each block states its invariant"
 )]
 
 mod acl;
 #[cfg(test)]
 mod tests;
+mod toolchain;
+mod trust;
 
-pub use acl::{InstallReport, Sid, TOOLCHAIN_CAPABILITY, capability_sid, install, uninstall};
+pub use acl::{
+    InstallReport, Sid, TOOLCHAIN_CAPABILITY, capability_sid, folder_capability, install,
+    installed, uninstall,
+};
+pub use toolchain::{
+    Access, MAX_COPY_BYTES, MAX_COPY_FILES, ToolDir, classify, survey, unavailable_commands,
+};
+pub use trust::{TrustReport, is_trusted, origin, revoke, set_origin, trust, trusted_folders};
 
-use acl::{Entry, Local, Scope, wide};
+use acl::wide;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, File};
@@ -35,43 +51,59 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use tokio::net::windows::named_pipe::NamedPipeServer;
 use windows_sys::Win32::Foundation::{
-    ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, DENY_ACCESS, GRANT_ACCESS,
-    SDDL_REVISION_1,
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
-    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DELETE, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, SYNCHRONIZE,
+    GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    TOKEN_QUERY, TokenIsAppContainer,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject,
 };
-use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-};
+use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
+
+/// True when the current process token is an AppContainer token.
+pub(crate) fn in_appcontainer() -> bool {
+    let mut token: HANDLE = null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle; token is initialized on success.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let mut is_ac: u32 = 0;
+    let mut len: u32 = 0;
+    // SAFETY: token is a valid query handle and is_ac is a 4-byte u32 buffer.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            (&raw mut is_ac).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+            &mut len,
+        )
+    };
+    // SAFETY: token was opened by OpenProcessToken above.
+    unsafe {
+        CloseHandle(token);
+    }
+    ok != 0 && is_ac != 0
+}
 
 /// Environment variable naming the egress pipe inside the cell.
 pub const PROXY_ENV: &str = "LOG10_PROXY_PIPE";
-const MODIFY: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
 /// Host variables that only describe the machine; copied when present.
 const MACHINE_ENV: [&str; 13] = [
     "SystemRoot",
@@ -92,19 +124,22 @@ const MACHINE_ENV: [&str; 13] = [
 /// What the host asks for. Same role as `plan::CellSpec`, Windows fields.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CellSpec {
-    /// log10 home: every ACE log10 adds is listed under `<home>\cell`.
+    /// log10 home: the trust records live under `<home>\cell`.
     pub home: PathBuf,
     /// `[A-Za-z0-9_-]{1,40}`; names the profile `log10.cell.<session>` and the egress pipe.
     pub session: String,
-    /// Read-write for the container. Must not be a link, a drive root or the user profile.
+    /// Read-write for the container. Must be trusted, not a link, a drive root or the user
+    /// profile.
     pub workspace: PathBuf,
-    /// Auto-exec files relative to the workspace, deny-write besides `plan::ALWAYS_PROTECTED`.
-    pub protect: Vec<PathBuf>,
     /// The cell's environment as resolved by the host (PATH, LIB, INCLUDE, RUSTUP_HOME…).
     /// Nothing else of the host's environment is passed except `MACHINE_ENV`.
     pub env: Vec<(OsString, OsString)>,
     /// Sets `LOG10_PROXY_PIPE` to `pipe_name(session)`.
     pub proxy: bool,
+    /// Total commit charge of the cell's processes (Job memory limit); `None` is unlimited.
+    pub memory_bytes: Option<u64>,
+    /// Processes alive in the cell at once (Job active-process limit); `None` is unlimited.
+    pub max_processes: Option<u32>,
     /// `argv[0]` is absolute or found on `env`'s PATH (`.exe`/`.com`).
     pub argv: Vec<OsString>,
 }
@@ -114,13 +149,14 @@ pub struct CellSpec {
 pub struct CellReport {
     pub profile: String,
     pub container_sid: String,
+    /// The folder capability the container carries (one per trusted folder).
+    pub capability: String,
     /// The toolchain capability was attached (`install` has run).
     pub toolchain: bool,
-    /// Relative paths that carry the deny-write ACE.
-    pub protected: Vec<PathBuf>,
-    /// Protected names that did not exist: the host checks them after each exec
-    /// (`protected_created`) and quarantines what the cell created.
-    pub unprotected: Vec<PathBuf>,
+    /// Secret-looking files hidden from the cell, relative to the workspace.
+    pub hidden: Vec<PathBuf>,
+    /// How the cell reaches each folder of its PATH (copies already made or refreshed).
+    pub toolchains: Vec<ToolDir>,
 }
 
 /// A running cell. Dropping it closes the job, which kills every process in the cell.
@@ -129,6 +165,8 @@ pub struct Child {
     process: OwnedHandle,
     job: OwnedHandle,
     pid: u32,
+    /// The executor's request stream (JSONL); the host writes, the cell reads.
+    pub stdin: Option<File>,
     pub stdout: Option<File>,
     pub stderr: Option<File>,
 }
@@ -138,13 +176,15 @@ impl Child {
         self.pid
     }
 
-    /// Ends every process in the cell, grandchildren included.
-    pub fn kill(&mut self) -> io::Result<()> {
+    /// Ends every process in the cell (grandchildren included) and reaps the payload, then
+    /// returns the proof [`crate::gitguard::GitGuard::restore`] requires.
+    pub fn stop(&mut self) -> io::Result<crate::gitguard::Stopped> {
         // SAFETY: the job handle is valid while `self` lives.
-        match unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } {
-            0 => Err(io::Error::last_os_error()),
-            _ => Ok(()),
+        if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
+            return Err(io::Error::last_os_error());
         }
+        self.wait()?;
+        Ok(crate::gitguard::Stopped::confirm())
     }
 
     /// Waits for the payload (not its descendants; drop the `Child` to end those).
@@ -182,12 +222,6 @@ pub fn pipe_name(session: &str) -> String {
     format!(r"\\.\pipe\log10-egress-{session}")
 }
 
-fn session_manifest(home: &Path, session: &str) -> PathBuf {
-    home.join("cell")
-        .join("sessions")
-        .join(format!("{session}.acl"))
-}
-
 fn check_session(s: &str) -> io::Result<()> {
     let ok = (1..=40).contains(&s.len())
         && s.bytes()
@@ -204,13 +238,8 @@ impl CellSpec {
         check_session(&self.session).map_err(|e| e.to_string())?;
         acl::checked(&self.workspace)?;
         acl::checked(&self.home)?;
-        let rel = |p: &PathBuf| {
-            p.components().next().is_some()
-                && p.components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-        };
-        if let Some(p) = self.protect.iter().find(|p| !rel(p)) {
-            return Err(format!("not a normal relative path: {}", p.display()));
+        if self.memory_bytes == Some(0) || self.max_processes == Some(0) {
+            return Err("limits must be positive".into());
         }
         let nul = |s: &OsStr| s.to_string_lossy().contains('\0');
         if let Some((k, _)) = self
@@ -243,8 +272,9 @@ fn toolchain_capability(home: &Path) -> io::Result<Option<Sid>> {
     }
 }
 
-/// Creates (or reuses) the session's container, grants and protects the workspace, and
-/// starts `spec.argv` in it.
+/// Creates (or reuses) the session's container and starts `spec.argv` in it. The workspace
+/// must be trusted; no ACL walk happens here — `trust` did it once. Only the secret-looking
+/// files are re-counted and any new ones hidden (design §3.4).
 pub fn enter(spec: &CellSpec) -> io::Result<(Child, CellReport)> {
     spec.validate().map_err(io::Error::other)?;
     let ws = &spec.workspace;
@@ -253,90 +283,48 @@ pub fn enter(spec: &CellSpec) -> io::Result<(Child, CellReport)> {
             "workspace is not a directory (or is a link)",
         ));
     }
+    if !is_trusted(&spec.home, ws)? {
+        return Err(io::Error::other(format!(
+            "workspace is not trusted: {} (trust it first)",
+            ws.display()
+        )));
+    }
+    // PATH folders closed to the cell but copyable are replaced by their copies (S9).
+    let mut spec = spec.clone();
+    let mut toolchains = Vec::new();
+    if let Some((_, path)) = spec
+        .env
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+    {
+        (*path, toolchains) = toolchain::prepare(&spec.home, path)?;
+    }
+    let spec = &spec;
+    let cap = capability_sid(&folder_capability(ws))?;
     let profile = profile_name(&spec.session);
-    let manifest = session_manifest(&spec.home, &spec.session);
-    let cap = toolchain_capability(&spec.home)?;
     let sid = acl::create_profile(&profile)?;
-    let sid_s = sid.string()?;
-    let entry = |scope, path: PathBuf| Entry::new(scope, &sid_s, path);
-    let ws_entry = entry(Scope::Tree, ws.clone());
-    // Reused session: new files inherit the ACE, so skip the (slow) walk.
-    if !acl::read_manifest(&manifest)?.contains(&ws_entry) {
-        acl::grant(&manifest, &ws_entry, &sid, MODIFY, GRANT_ACCESS)?;
-    }
-    // git (realpath, GIT_CEILING_DIRECTORIES) and PowerShell stat every ancestor of the
-    // working directory; under the user profile no ancestor admits AppContainers. Read
-    // attributes on that one directory, no inheritance, no walk (W10b measurement).
-    for dir in ws.ancestors().skip(1).filter(|d| d.parent().is_some()) {
-        let e = entry(Scope::Here, dir.to_path_buf());
-        acl::grant_if_allowed(
-            &manifest,
-            &e,
-            &sid,
-            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            GRANT_ACCESS,
-        )?;
-    }
-    let mut report = CellReport {
+    let toolchain = toolchain_capability(&spec.home)?;
+    let hidden = trust::hide_secrets(&acl::trust_manifest(&spec.home, ws), ws, &cap)?;
+    let report = CellReport {
         profile: profile.clone(),
-        container_sid: sid_s.clone(),
-        toolchain: cap.is_some(),
-        protected: Vec::new(),
-        unprotected: Vec::new(),
+        container_sid: sid.string()?,
+        capability: cap.string()?,
+        toolchain: toolchain.is_some(),
+        hidden,
+        toolchains,
     };
-    let git = ws.join(".git");
-    let mut names = spec.protect.clone();
-    let always = crate::plan::ALWAYS_PROTECTED.map(PathBuf::from);
-    if fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir()) {
-        fs::create_dir_all(git.join("hooks"))?;
-        // `.git` itself must not be renamed away and replaced by a repository with hooks
-        // (a deny of DELETE holds; measured W10b).
-        acl::grant(
-            &manifest,
-            &entry(Scope::Here, git),
-            &sid,
-            DELETE,
-            DENY_ACCESS,
-        )?;
-        names.extend(always);
-    } else {
-        report.unprotected.extend(always); // no repository yet, or a worktree `.git` file
-    }
-    for rel in names {
-        let p = ws.join(&rel);
-        match fs::symlink_metadata(&p) {
-            Ok(m) if m.is_symlink() => {
-                return Err(io::Error::other(format!(
-                    "protected path is a link: {}",
-                    p.display()
-                )));
-            }
-            Ok(_) => {
-                acl::protect(&manifest, &p, &sid)?;
-                report.protected.push(rel);
-            }
-            Err(_) => report.unprotected.push(rel),
-        }
-    }
     let env = cell_env(spec, &profile, |k| std::env::var_os(k))?;
-    let child = launch(spec, &sid, cap.as_ref(), &env)?;
+    let mut caps = vec![cap];
+    caps.extend(toolchain);
+    let child = launch(spec, &sid, &caps, &env)?;
     Ok((child, report))
 }
 
-/// Paths of `unprotected` that exist now: the cell created them and the host must quarantine them.
-pub fn protected_created(workspace: &Path, unprotected: &[PathBuf]) -> Vec<PathBuf> {
-    unprotected
-        .iter()
-        .filter(|p| fs::symlink_metadata(workspace.join(p)).is_ok())
-        .cloned()
-        .collect()
-}
-
-/// Removes every ACE the session's manifest lists, then the profile. The in-workspace
-/// `.log10\cell` directory (TEMP, CARGO_HOME) is workspace data and is left to the host.
-pub fn remove_session(home: &Path, session: &str) -> io::Result<()> {
+/// Deletes the session's AppContainer profile. Trust is per folder: [`revoke`] undoes the
+/// ACLs. The in-workspace `.log10\cell` directory (TEMP, CARGO_HOME) is workspace data and
+/// is left to the host.
+pub fn delete_session_profile(session: &str) -> io::Result<()> {
     check_session(session)?;
-    acl::revoke_all(&session_manifest(home, session))?;
     acl::delete_profile(&profile_name(session))
 }
 
@@ -478,7 +466,7 @@ fn check(ok: i32) -> io::Result<()> {
     }
 }
 
-/// Anonymous pipe: (our non-inheritable read end, the child's inheritable write end).
+/// Anonymous pipe, both ends inheritable; the caller clears the flag on its own end.
 fn stdio_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -488,10 +476,13 @@ fn stdio_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let (mut r, mut w) = (null_mut(), null_mut());
     // SAFETY: out-pointers are valid; `sa` lives for the call.
     check(unsafe { CreatePipe(&mut r, &mut w, &sa, 0) })?;
-    let (r, w) = (owned(r)?, owned(w)?);
-    // SAFETY: `r` is our handle; the read end must not leak into the child.
-    check(unsafe { SetHandleInformation(r.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) })?;
-    Ok((r, w))
+    Ok((owned(r)?, owned(w)?))
+}
+
+/// The host's end of a stdio pipe must not leak into the child.
+fn no_inherit(h: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: `h` is our live handle.
+    check(unsafe { SetHandleInformation(h.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) })
 }
 
 /// Deletes the attribute list on drop.
@@ -509,7 +500,7 @@ impl Drop for Attrs {
 fn launch(
     spec: &CellSpec,
     sid: &Sid,
-    cap: Option<&Sid>,
+    capabilities: &[Sid],
     env: &[(OsString, OsString)],
 ) -> io::Result<Child> {
     let argv0 = spec
@@ -534,12 +525,12 @@ fn launch(
         .collect();
     block.push(0);
 
-    let mut caps: Vec<SID_AND_ATTRIBUTES> = cap
+    let mut caps: Vec<SID_AND_ATTRIBUTES> = capabilities
+        .iter()
         .map(|c| SID_AND_ATTRIBUTES {
             Sid: c.ptr(),
             Attributes: 4, // SE_GROUP_ENABLED
         })
-        .into_iter()
         .collect();
     let sc = SECURITY_CAPABILITIES {
         AppContainerSid: sid.ptr(),
@@ -551,28 +542,15 @@ fn launch(
         CapabilityCount: caps.len() as u32,
         Reserved: 0,
     };
+    // The executor reads requests from a stdin pipe (NUL would end its input at once).
+    let (in_r, in_w) = stdio_pipe()?;
     let (out_r, out_w) = stdio_pipe()?;
     let (err_r, err_w) = stdio_pipe()?;
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: null_mut(),
-        bInheritHandle: 1,
-    };
-    let nul = wide("NUL");
-    // SAFETY: opens the NUL device read-only with an inheritable handle.
-    let stdin = owned(unsafe {
-        CreateFileW(
-            nul.as_ptr(),
-            FILE_GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &sa,
-            OPEN_EXISTING,
-            0,
-            null_mut(),
-        )
-    })?;
+    no_inherit(&in_w)?;
+    no_inherit(&out_r)?;
+    no_inherit(&err_r)?;
     let inherit = [
-        stdin.as_raw_handle(),
+        in_r.as_raw_handle(),
         out_w.as_raw_handle(),
         err_w.as_raw_handle(),
     ];
@@ -613,9 +591,17 @@ fn launch(
 
     // SAFETY: anonymous job with default security.
     let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
-    // SAFETY: an all-zero limit struct is valid; one flag is set below.
+    // SAFETY: an all-zero limit struct is valid; the flags are set below.
     let mut lim: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if let Some(n) = spec.max_processes {
+        lim.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        lim.BasicLimitInformation.ActiveProcessLimit = n;
+    }
+    if let Some(b) = spec.memory_bytes {
+        lim.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        lim.JobMemoryLimit = usize::try_from(b).unwrap_or(usize::MAX);
+    }
     // SAFETY: `lim` is the struct JobObjectExtendedLimitInformation expects, with its size.
     check(unsafe {
         SetInformationJobObject(
@@ -630,7 +616,7 @@ fn launch(
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    si.StartupInfo.hStdInput = stdin.as_raw_handle();
+    si.StartupInfo.hStdInput = in_r.as_raw_handle();
     si.StartupInfo.hStdOutput = out_w.as_raw_handle();
     si.StartupInfo.hStdError = err_w.as_raw_handle();
     si.lpAttributeList = list;
@@ -669,67 +655,21 @@ fn launch(
         process,
         job,
         pid: pi.dwProcessId,
+        stdin: Some(File::from(in_w)),
         stdout: Some(File::from(out_r)),
         stderr: Some(File::from(err_r)),
     })
 }
 
-/// Creates an instance of the session's egress pipe. DACL: the owner (the host user) and
-/// the session's container only; remote clients are rejected. The low mandatory label lets
-/// the (low-integrity) container write; without it the implicit medium label blocks write-up. `first` adds
+/// Creates an instance of the session's egress pipe, async (a synchronous handle deadlocks
+/// a two-way copy). DACL: the owner (the host user) and the session's container only;
+/// remote clients are rejected. The low mandatory label lets the (low-integrity) container
+/// write; without it the implicit medium label blocks write-up. `first` adds
 /// `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a squatted name fails instead of being shared.
-pub fn egress_pipe(session: &str, first: bool) -> io::Result<OwnedHandle> {
+/// Serve it with `connect().await`, then replace it with a fresh `first: false` instance.
+pub fn egress_pipe(session: &str, first: bool) -> io::Result<NamedPipeServer> {
     check_session(session)?;
     let sid = acl::container_sid(&profile_name(session))?.string()?;
-    let sddl = wide(format!("D:P(A;;GA;;;OW)(A;;GRGW;;;{sid})S:(ML;;NW;;;LW)"));
-    let mut sd = null_mut();
-    // SAFETY: `sddl` is NUL-terminated; `sd` receives a LocalAlloc'd descriptor freed by the guard.
-    check(unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            null_mut(),
-        )
-    })?;
-    let _sd = Local(sd);
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
-        bInheritHandle: 0,
-    };
-    let name = wide(pipe_name(session));
-    let open = PIPE_ACCESS_DUPLEX
-        | if first {
-            FILE_FLAG_FIRST_PIPE_INSTANCE
-        } else {
-            0
-        };
-    let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-    // SAFETY: `name` is NUL-terminated and `sa` (with `sd`) is alive for the call.
-    owned(unsafe {
-        CreateNamedPipeW(
-            name.as_ptr(),
-            open,
-            mode,
-            PIPE_UNLIMITED_INSTANCES,
-            65536,
-            65536,
-            0,
-            &sa,
-        )
-    })
-}
-
-/// Blocks until a client connects to this pipe instance.
-pub fn accept(pipe: &OwnedHandle) -> io::Result<()> {
-    // SAFETY: `pipe` is a valid server pipe handle opened for synchronous I/O.
-    if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), null_mut()) } != 0 {
-        return Ok(());
-    }
-    // SAFETY: plain call right after the failing one.
-    match unsafe { GetLastError() } {
-        ERROR_PIPE_CONNECTED => Ok(()),
-        e => Err(io::Error::from_raw_os_error(e as i32)),
-    }
+    let sddl = format!("D:P(A;;GA;;;OW)(A;;GRGW;;;{sid})S:(ML;;NW;;;LW)");
+    crate::ipc::pipe_server(&pipe_name(session), &sddl, first)
 }

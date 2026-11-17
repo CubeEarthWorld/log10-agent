@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/ui/fail_grant_clone.rs:5:5
+  |
+4 | fn copy(g: &Grant) -> Grant {
+  |                       ----- expected `Grant` because of return type
+5 |     g.clone()
+  |     ^^^^^^^^^ expected `Grant`, found `&Grant`
+  |
+note: `Grant` does not implement `Clone`, so `&Grant` was cloned instead
+ --> tests/ui/fail_grant_clone.rs:5:5
+  |
+5 |     g.clone()
+  |     ^

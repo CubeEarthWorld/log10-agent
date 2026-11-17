@@ -1,0 +1,74 @@
+[package]
+name = "log10-ext"
+version = "0.1.0"
+description = "log10 standard extensions, one cargo feature per extension"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["files", "instructions", "front", "skills", "commands", "agents", "schedule", "recall", "lead", "mcp", "web", "media", "memory", "notify", "a2a"]
+# read, edit, write, bash, grep, glob: ports to the cell executor.
+files = []
+# AGENTS.md in three layers into <env>.
+instructions = []
+# /model /mode /resume /branch /compact: tools only a person can call.
+front = []
+# SKILL.md index in <env>, bodies loaded when used; extension bundles.
+skills = []
+# tools/*.toml: command tools that run in the cell.
+commands = []
+# spawn, send, ask: children as sessions, plans folded by the kernel scheduler. Reports,
+# states and outside replies are the A2A v1 types (`a2a`), for children and outside agents alike.
+agents = ["dep:a2a"]
+# schedule: cron, file and completion triggers, as System Saids.
+schedule = []
+# recall: search and range reads over the logs of one root, from an index.
+recall = []
+# media: attachments become themselves, text, or a file in the cell.
+media = []
+# memory: notes by label and origin; off unless a role asks for it.
+memory = []
+# notify: cards and completions to the OS (a sink the embedder gives).
+notify = []
+# mcp: servers by content hash, started only once a person approved the hash.
+mcp = ["dep:rmcp", "dep:url"]
+# web_fetch and web_search through the Host's egress.
+web = ["dep:url"]
+# The lead: rounds from a bounded brief, proposals of lead instructions.
+lead = ["agents"]
+# A2A v1 (official a2aproject/a2a-rs): `serve --a2a` and A2A peers as spawn/send destinations.
+a2a = ["agents", "dep:a2a", "dep:a2a-client", "dep:a2a-server", "dep:axum", "dep:reqwest", "dep:rustls", "dep:rustls-rustcrypto", "dep:futures"]
+
+[dependencies]
+rmcp = { version = "3.9", default-features = false, features = ["client", "transport-async-rw"], optional = true }
+url = { workspace = true, optional = true }
+log10-proto = { path = "../log10-proto" }
+log10-kernel = { path = "../log10-kernel" }
+log10-host = { path = "../log10-host" }
+log10-cell = { path = "../log10-cell" }
+futures-util = { workspace = true }
+serde_json = { workspace = true }
+blake3 = { workspace = true }
+serde = { workspace = true }
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+tokio = { version = "1", default-features = false, features = ["sync", "rt", "macros", "time", "io-util", "fs", "process", "net"] }
+# A2A: TLS without a bundled provider; the provider is rustls-rustcrypto, as in log10-host.
+a2a = { package = "a2a-lf", version = "0.4.2", optional = true }
+a2a-client = { package = "a2a-client-lf", version = "0.2.9", default-features = false, optional = true }
+a2a-server = { package = "a2a-server-lf", version = "0.5.3", default-features = false, optional = true }
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
+rustls-rustcrypto = { version = "0.1.0-pre.0", optional = true }
+futures = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync"] }
+proptest = { workspace = true }
+log10-kernel = { path = "../log10-kernel", features = ["test-seal"] }
+
+[lints]
+workspace = true

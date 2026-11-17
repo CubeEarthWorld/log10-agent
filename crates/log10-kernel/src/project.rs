@@ -1,13 +1,13 @@
 //! Projection of a log into one model request (§3.3, §3.4 prefix rules). Pure.
 //!
-//! Except at a Summary, appending an entry only appends messages: nothing already projected is
+//! Except at a Fold, appending an entry only appends messages: nothing already projected is
 //! rewritten. Bodies stay as blob references; the Host resolves them when encoding for a provider.
 
-use crate::entry::{Blob, Call, Entry, Outcome, Source};
+use log10_proto::{Blob, Call, CallId, Entry, Outcome, Part as Said, Speaker};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// (tools + system) is fixed per Builder. The dynamic facts (`<env>`) are the log's first `User` entry.
+/// (tools + system) is fixed per role. The dynamic facts (`<env>`) are the log's first Said.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cfg {
     pub system: String,
@@ -24,10 +24,14 @@ pub enum Role {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Part {
     Text(String),
+    Attachment {
+        blob: Blob,
+        media: String,
+    },
     Reasoning(Blob),
     Call(Call),
     Result {
-        call: String,
+        call: CallId,
         status: Outcome,
         body: Blob,
     },
@@ -36,6 +40,10 @@ pub enum Part {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub role: Role,
+    /// Who said a user message, as a separate field: the wire encoder renders it in a form the
+    /// speaker's own text cannot imitate (a tag, or an escaped header line). `None` for the
+    /// model's turns, tool results and compaction summaries.
+    pub from: Option<Speaker>,
     pub parts: Vec<Part>,
 }
 
@@ -46,18 +54,28 @@ pub struct Request {
     pub messages: Vec<Message>,
 }
 
-fn label(s: Source) -> &'static str {
-    match s {
-        Source::External => "external",
-        Source::Child => "child",
-        Source::Peer => "peer",
-        Source::Host => "host",
+fn said(speaker: &Speaker, parts: &[Said]) -> Message {
+    let parts = parts
+        .iter()
+        .map(|p| match p {
+            Said::Text(t) => Part::Text(t.clone()),
+            Said::Attachment { blob, media, .. } => Part::Attachment {
+                blob: *blob,
+                media: media.clone(),
+            },
+        })
+        .collect();
+    Message {
+        role: Role::User,
+        from: Some(speaker.clone()),
+        parts,
     }
 }
 
 fn user(text: String) -> Message {
     Message {
         role: Role::User,
+        from: None,
         parts: vec![Part::Text(text)],
     }
 }
@@ -65,12 +83,12 @@ fn user(text: String) -> Message {
 pub fn project(entries: &[Entry], cfg: &Cfg) -> Request {
     let start = entries
         .iter()
-        .rposition(|e| matches!(e, Entry::Summary { .. }))
+        .rposition(|e| matches!(e, Entry::Fold { .. }))
         .unwrap_or(0);
     let mut tail = entries.get(start..).unwrap_or_default();
-    // The first entry (the Host's `<env>` User text) survives compaction as message 0.
+    // The first entry (the Host's `<env>` Said) survives compaction as message 0.
     let pinned = match entries.first() {
-        Some(e @ Entry::User { .. }) if start > 0 => Some(e),
+        Some(e @ Entry::Said { .. }) if start > 0 => Some(e),
         _ => None,
     };
     let owned: Vec<Entry>;
@@ -80,27 +98,22 @@ pub fn project(entries: &[Entry], cfg: &Cfg) -> Request {
             .collect();
         tail = &owned;
     }
-    let mut results: HashMap<&str, Vec<(usize, Outcome, Blob)>> = HashMap::new();
+    let mut results: HashMap<&CallId, Vec<(usize, Outcome, Blob)>> = HashMap::new();
     for (j, e) in tail.iter().enumerate() {
         if let Entry::Result {
             call, status, body, ..
         } = e
         {
-            results
-                .entry(call.as_str())
-                .or_default()
-                .push((j, *status, *body));
+            results.entry(call).or_default().push((j, *status, *body));
         }
     }
     let mut used = vec![false; tail.len()];
     let mut messages = Vec::new();
     for (i, e) in tail.iter().enumerate() {
         match e {
-            Entry::User { text } | Entry::Summary { text } => messages.push(user(text.clone())),
-            Entry::Observation { source, text } => {
-                messages.push(user(format!("[{}] {text}", label(*source))))
-            }
-            Entry::Assistant {
+            Entry::Said { speaker, parts, .. } => messages.push(said(speaker, parts)),
+            Entry::Fold { summary } => messages.push(user(summary.clone())),
+            Entry::Turn {
                 text,
                 reasoning,
                 calls,
@@ -109,7 +122,7 @@ pub fn project(entries: &[Entry], cfg: &Cfg) -> Request {
                 // A call group is emitted whole or not at all; nothing after an incomplete group is emitted.
                 let mut tool = Vec::new();
                 for c in calls {
-                    let hit = results.get(c.id.as_str()).and_then(|v| {
+                    let hit = results.get(&c.id).and_then(|v| {
                         v.iter()
                             .find(|(j, ..)| *j > i && !used.get(*j).copied().unwrap_or(true))
                     });
@@ -133,11 +146,13 @@ pub fn project(entries: &[Entry], cfg: &Cfg) -> Request {
                 parts.extend(calls.iter().cloned().map(Part::Call));
                 messages.push(Message {
                     role: Role::Assistant,
+                    from: None,
                     parts,
                 });
                 if !tool.is_empty() {
                     messages.push(Message {
                         role: Role::Tool,
+                        from: None,
                         parts: tool,
                     });
                 }
@@ -155,8 +170,8 @@ pub fn project(entries: &[Entry], cfg: &Cfg) -> Request {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entry::{Admin, Usage};
-    use crate::taint::Taint;
+    use crate::log::blob;
+    use log10_proto::{Admin, Json, Labels, OperatorId, PartyId, RoleName, Usage};
     use proptest::prelude::*;
     use serde_json::json;
 
@@ -167,51 +182,72 @@ mod tests {
         }
     }
 
-    fn call(id: &str) -> Call {
-        Call {
-            id: id.into(),
-            name: "read".into(),
-            input: json!({}),
+    fn op(text: &str) -> Entry {
+        Entry::Said {
+            speaker: Speaker::Operator {
+                id: OperatorId("o".into()),
+                role: RoleName("r".into()),
+            },
+            parts: vec![Said::Text(text.into())],
+            labels: Labels::default(),
         }
     }
 
-    fn assistant(ids: &[&str]) -> Entry {
-        Entry::Assistant {
+    fn call(id: &str) -> Call {
+        Call {
+            id: CallId(id.into()),
+            tool: "read".into(),
+            args: Json("{}".into()),
+        }
+    }
+
+    fn turn(ids: &[&str]) -> Entry {
+        Entry::Turn {
             text: "t".into(),
-            reasoning: vec![Blob::of(b"r")],
+            reasoning: vec![blob(b"r")],
             calls: ids.iter().map(|i| call(i)).collect(),
             usage: Usage::default(),
             model: "m".into(),
         }
     }
 
-    fn result(id: &str) -> Entry {
+    fn result(id: &str, display: Option<Blob>) -> Entry {
         Entry::Result {
-            call: id.into(),
+            call: CallId(id.into()),
             status: Outcome::Ok,
-            body: Blob::of(id.as_bytes()),
-            display: None,
+            body: blob(id.as_bytes()),
+            display,
+            labels: Labels::of(&["external"]),
+            rules: vec![],
         }
+    }
+
+    fn fold(s: &str) -> Entry {
+        Entry::Fold { summary: s.into() }
     }
 
     fn arb_entry() -> impl Strategy<Value = Entry> {
         let id = prop_oneof![Just("a"), Just("b"), Just("c")];
         prop_oneof![
-            Just(Entry::User { text: "u".into() }),
-            Just(Entry::Observation {
-                source: Source::External,
-                text: "o".into()
+            Just(op("u")),
+            Just(Entry::Said {
+                speaker: Speaker::Party {
+                    id: PartyId("p".into())
+                },
+                parts: vec![Said::Text("o".into())],
+                labels: Labels::of(&["external"]),
             }),
-            prop::collection::vec(id.clone(), 0..3).prop_map(|ids| assistant(&ids)),
-            id.prop_map(result),
-            Just(Entry::Admin(Admin::Taint(Taint::default()))),
+            prop::collection::vec(id.clone(), 0..3).prop_map(|ids| turn(&ids)),
+            id.prop_map(|i| result(i, None)),
+            Just(Entry::Admin(Admin::Loaded { tools: vec![] })),
         ]
     }
 
     proptest! {
+        /// Lean 4: except at a Fold, the projection only grows at its end.
         #[test]
         fn appending_only_extends(
-            mut log in prop::collection::vec(prop_oneof![arb_entry(), Just(Entry::Summary { text: "s".into() })], 0..25),
+            mut log in prop::collection::vec(prop_oneof![arb_entry(), Just(fold("s"))], 0..25),
             e in arb_entry(),
         ) {
             let before = project(&log, &cfg());
@@ -223,113 +259,83 @@ mod tests {
         }
     }
 
-    fn display_result(id: &str, display: Option<Blob>) -> Entry {
-        Entry::Result {
-            call: id.into(),
-            status: Outcome::Ok,
-            body: Blob::of(id.as_bytes()),
-            display,
-        }
-    }
-
     #[test]
     fn display_never_reaches_the_request() {
-        let log = |d| {
-            vec![
-                Entry::User { text: "go".into() },
-                assistant(&["a"]),
-                display_result("a", d),
-            ]
-        };
+        let log = |d| vec![op("go"), turn(&["a"]), result("a", d)];
         assert_eq!(
             project(&log(None), &cfg()),
-            project(&log(Some(Blob::of(b"pretty"))), &cfg())
+            project(&log(Some(blob(b"pretty"))), &cfg())
         );
     }
 
-    /// The Host's first entry is the `<env>` User text; later entries never change message 0.
     #[test]
-    fn env_in_log_keeps_first_message_stable() {
-        let env = "<env>cwd=/w</env>";
-        let mut log = vec![Entry::User { text: env.into() }];
-        let first = project(&log, &cfg()).messages[0].clone();
-        assert_eq!(first.parts, vec![Part::Text(env.into())]);
-        for e in [
-            Entry::User { text: "go".into() },
-            assistant(&["a"]),
-            result("a"),
-            Entry::Observation {
-                source: Source::Host,
-                text: "x".into(),
+    fn speakers_and_attachments() {
+        let party = Entry::Said {
+            speaker: Speaker::Party {
+                id: PartyId("p1".into()),
             },
-        ] {
-            log.push(e);
-            assert_eq!(project(&log, &cfg()).messages[0], first);
-        }
+            parts: vec![
+                Said::Text("help".into()),
+                Said::Attachment {
+                    blob: blob(b"img"),
+                    media: "image/png".into(),
+                    name: "a.png".into(),
+                },
+            ],
+            labels: Labels::of(&["external"]),
+        };
+        let p = project(&[op("<env/>"), party], &cfg());
+        assert_eq!(p.messages[0].parts, vec![Part::Text("<env/>".into())]);
+        // Provenance is a field, never text a Party could imitate.
+        assert_eq!(
+            p.messages[1].from,
+            Some(Speaker::Party {
+                id: PartyId("p1".into())
+            })
+        );
+        assert_eq!(
+            p.messages[1].parts,
+            vec![
+                Part::Text("help".into()),
+                Part::Attachment {
+                    blob: blob(b"img"),
+                    media: "image/png".into()
+                }
+            ]
+        );
     }
 
     #[test]
     fn group_waits_for_all_results_and_keeps_call_order() {
-        let mut log = vec![
-            Entry::User {
-                text: "<env>cwd=/w</env>".into(),
-            },
-            assistant(&["a", "b"]),
-            result("b"),
-        ];
-        let p = project(&log, &cfg());
-        assert_eq!(p.messages.len(), 1);
-        assert_eq!(
-            p.messages[0].parts[0],
-            Part::Text("<env>cwd=/w</env>".into())
-        );
-        log.push(Entry::User {
-            text: "late".into(),
-        });
+        let mut log = vec![op("<env/>"), turn(&["a", "b"]), result("b", None)];
         assert_eq!(project(&log, &cfg()).messages.len(), 1);
-        log.push(result("a"));
+        log.push(op("late"));
+        assert_eq!(project(&log, &cfg()).messages.len(), 1);
+        log.push(result("a", None));
         let p = project(&log, &cfg());
         assert_eq!(p.messages.len(), 4);
         let ids: Vec<_> = p.messages[2]
             .parts
             .iter()
             .map(|x| match x {
-                Part::Result { call, .. } => call.as_str(),
+                Part::Result { call, .. } => call.0.as_str(),
                 _ => "?",
             })
             .collect();
         assert_eq!(ids, ["a", "b"]);
-        log.push(Entry::Summary { text: "sum".into() });
-        let p = project(&log, &cfg());
-        assert_eq!(
-            p.messages,
-            vec![user("<env>cwd=/w</env>".into()), user("sum".into())]
-        );
-    }
-
-    #[test]
-    fn env_survives_compaction_and_prefix_holds_after_it() {
-        let env = Entry::User {
-            text: "<env>x</env>".into(),
+        let parts = |l: &[Entry]| -> Vec<Vec<Part>> {
+            project(l, &cfg())
+                .messages
+                .into_iter()
+                .map(|m| m.parts)
+                .collect()
         };
-        let mut log = vec![
-            env,
-            Entry::User { text: "go".into() },
-            assistant(&["a"]),
-            result("a"),
-        ];
-        log.push(Entry::Summary { text: "s1".into() });
-        let first = project(&log, &cfg()).messages;
-        assert_eq!(first, vec![user("<env>x</env>".into()), user("s1".into())]);
-        log.push(Entry::User {
-            text: "more".into(),
-        });
-        assert!(project(&log, &cfg()).messages.starts_with(&first));
-        // A second Summary replaces the tail but keeps the pin.
-        log.push(Entry::Summary { text: "s2".into() });
-        assert_eq!(
-            project(&log, &cfg()).messages,
-            vec![user("<env>x</env>".into()), user("s2".into())]
-        );
+        let text = |t: &str| vec![Part::Text(t.into())];
+        log.push(fold("sum"));
+        assert_eq!(parts(&log), vec![text("<env/>"), text("sum")]);
+        assert_eq!(project(&log, &cfg()).messages[1], user("sum".into()));
+        log.push(op("more"));
+        log.push(fold("s2"));
+        assert_eq!(parts(&log), vec![text("<env/>"), text("s2")]);
     }
 }

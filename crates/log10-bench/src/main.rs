@@ -18,8 +18,7 @@ mod world;
 use std::io::Write;
 use std::process::ExitCode;
 
-const HELP: &str = "log10-bench: benchmarks for log10\n\nSUBCOMMANDS\n  run     find and call the right tool among 30/300/1000 (tool search); --scripted for an offline self-test\n  coding  log10 vs pi on five coding fixtures (W8)\n  polyglot  Aider polyglot subset (python, rust, javascript) per harness
-  rss     peak memory of a log10 run vs the 10,000,000 B contract\n\nlog10-bench <subcommand> --help for options\n";
+const HELP: &str = "log10-bench: benchmarks for log10\n\nSUBCOMMANDS\n  run     find and call the right tool among 30/300/1000 (tool search); --scripted for an offline self-test\n  coding  log10 vs pi on five coding fixtures (W8)\n  polyglot  Aider polyglot subset (python, rust, javascript) per harness\n  rss     peak memory of a log10 run vs the 10,000,000 B contract\n\nWINDOWS SETUP\n  Before measuring with target\\release\\log10.exe, copy m0\\tools\\bin to target\\release\\tools\n  (so brush.exe is next to log10.exe and the cell shell is bash, not cmd.exe).\n\nlog10-bench <subcommand> --help for options\n";
 
 /// `--scripted` alone means `--scripted follow`.
 fn scripted_default(args: &[String]) -> Vec<String> {

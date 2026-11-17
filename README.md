@@ -52,6 +52,24 @@ APIs will change.
 - MCP servers also run outside any cell for now.
 - No benchmark results are published yet.
 
+## Benchmarks (`log10` vs `pi`)
+
+Measured on Windows 11 with `log10-bench polyglot` (`meta/muse-ember` via OpenRouter, `LOG10_OPENROUTER_PROVIDER=meta`, `LOG10_EFFORT=medium`, both harnesses run side-by-side; `10` exercises across Python, Rust, and JavaScript):
+
+| Metric | `log10` (pre-R1/R4/S) | `log10` (current) | `pi` (same run) |
+| --- | ---: | ---: | ---: |
+| Solved (`pass@1`) | 8/10 | **9/10** | 5/10 |
+| Requests | 133 | **64** | 63 |
+| Uncached input tokens | 214,709 | **161,151** | 162,044 |
+| Cached input tokens | 548,804 | **183,564** | 139,020 |
+| Cache hit rate | 71.9% | **53.3%** | 46.2% |
+| Output tokens (reasoning) | 91,099 (67,469) | **45,260 (28,152)** | 32,548 (n/a) |
+| Total wall time (median) | 333s (32.1s) | **179s (14.3s)** | 1,066s (17.8s) |
+| Median working set | 12.1 MiB | **10.8 MiB** | 159.7 MiB |
+| Total cost (USD) | \$0.06922 | **\$0.03948** | \$0.03303 |
+
+Startup RSS (`log10-bench rss`): `log10 --version` **4.74 MiB** (4,972,544 B), `log10 exec --dump-request -- hello` **5.00 MiB** (5,238,784 B).
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

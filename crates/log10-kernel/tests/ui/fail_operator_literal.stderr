@@ -1,0 +1,5 @@
+error[E0451]: fields `id` and `role` of struct `log10_kernel::seal::Operator` are private
+ --> tests/ui/fail_operator_literal.rs:6:26
+  |
+6 |     let _op = Operator { id: OperatorId("o".into()), role: RoleName("admin".into()) };
+  |                          ^^ private field            ^^^^ private field

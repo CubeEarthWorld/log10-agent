@@ -1,83 +1,48 @@
-//! Mandates: view, policy and budget; a child's mandate is never more than its parent's (§3.9).
+//! Mandates: a child's is never more than its parent's (§3.3, Lean 5).
 
-use crate::policy::{Decision, Origin, Policy, strictness};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-
-/// Ordered by power: None < Ro < Rw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Workspace {
-    None,
-    Ro,
-    Rw,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct View {
-    pub workspace: Workspace,
-    /// Net allowlist (hosts). The Host sets `Effect::Net::listed` from it.
-    pub net: BTreeSet<String>,
-    pub connectors: BTreeSet<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Budget {
-    pub tokens: u64,
-    pub agents: u32,
-    pub concurrency: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Mandate {
-    pub view: View,
-    pub policy: Policy,
-    pub budget: Budget,
-}
+use crate::decide::strictness;
+use crate::log::canonical;
+pub use log10_proto::{Budget, Mandate, View, Workspace};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exceeds;
 
-/// `a` grants no more than `b`. Sound (not complete) for policies: a may be in a stricter mode,
-/// add non-human rules, and drop human Allow rules; its human rules must be a subset of b's,
-/// because adding any human rule can relax.
+/// `a` grants no more than `b`: no more workspace, hides and protects at least as much, labels at
+/// least as much, a mode at least as strict, every tightening rule of `b`, no more budget.
 pub fn le(a: &Mandate, b: &Mandate) -> bool {
-    let human = |p: &Policy| {
-        p.rules
-            .iter()
-            .filter(|r| r.origin == Origin::Human)
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let (ha, hb) = (human(&a.policy), human(&b.policy));
-    let others_kept = b
-        .policy
-        .rules
-        .iter()
-        .filter(|r| r.origin != Origin::Human)
-        .all(|r| a.policy.rules.contains(r));
     let view = a.view.workspace <= b.view.workspace
-        && a.view.net.is_subset(&b.view.net)
-        && a.view.connectors.is_subset(&b.view.connectors);
-    let budget = a.budget.tokens <= b.budget.tokens
-        && a.budget.agents <= b.budget.agents
-        && a.budget.concurrency <= b.budget.concurrency;
-    let policy = strictness(a.policy.mode) >= strictness(b.policy.mode)
-        && others_kept
-        && ha.iter().all(|r| hb.contains(r))
-        && hb
+        && b.view.hidden.is_subset(&a.view.hidden)
+        && b.view.readonly.is_subset(&a.view.readonly)
+        && b.view
+            .labelled
             .iter()
-            .all(|r| ha.contains(r) || r.decision == Decision::Allow);
+            .all(|(p, l)| a.view.labelled.get(p).is_some_and(|m| l.is_subset(m)));
+    let (x, y) = (&a.budget, &b.budget);
+    let deadline = match (x.deadline_ms, y.deadline_ms) {
+        (_, None) => true,
+        (Some(c), Some(p)) => c <= p,
+        (None, Some(_)) => false,
+    };
+    let budget = deadline
+        && x.tokens <= y.tokens
+        && x.cost_micros <= y.cost_micros
+        && x.agents <= y.agents
+        && x.concurrency <= y.concurrency
+        && x.writers <= y.writers
+        && x.questions <= y.questions;
+    let policy =
+        strictness(a.mode) >= strictness(b.mode) && b.rules.iter().all(|r| a.rules.contains(r));
     view && budget && policy
 }
 
-impl Mandate {
-    /// blake3 (hex) of the canonical encoding. Every collection in a Mandate is ordered (struct
-    /// fields, BTreeSet, Vec), so equal mandates have equal digests.
-    pub fn digest(&self) -> String {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
-        blake3::hash(&bytes).to_hex().to_string()
+/// blake3 (hex) of the canonical encoding.
+pub fn digest(m: &Mandate) -> String {
+    let mut bytes = Vec::new();
+    let ok = serde_json::to_value(m).is_ok_and(|v| canonical(&v, &mut bytes).is_ok());
+    if !ok {
+        bytes = format!("{m:?}").into_bytes();
     }
+    blake3::hash(&bytes).to_hex().to_string()
 }
 
 pub fn attenuate(parent: &Mandate, requested: Mandate) -> Result<Mandate, Exceeds> {
@@ -91,18 +56,37 @@ pub fn attenuate(parent: &Mandate, requested: Mandate) -> Result<Mandate, Exceed
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::policy::decide;
-    use crate::policy::tests::{arb_effect, arb_mode, arb_origin, arb_rule};
-    use crate::taint::tests::arb_taint;
+    use crate::decide::decide;
+    use crate::decide::tests::{arb_labels, arb_mode, arb_rule, arb_rules, arb_subject, stricter};
+    use log10_proto::{Labels, Mode};
     use proptest::prelude::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    pub fn mandate(mode: Mode) -> Mandate {
+        Mandate {
+            view: View {
+                workspace: Workspace::Rw,
+                hidden: BTreeSet::new(),
+                readonly: BTreeSet::new(),
+                labelled: BTreeMap::new(),
+            },
+            mode,
+            rules: vec![],
+            budget: Budget {
+                tokens: 10,
+                cost_micros: 10,
+                deadline_ms: Some(10),
+                agents: 2,
+                concurrency: 1,
+                writers: 1,
+                questions: 1,
+            },
+        }
+    }
 
     fn arb_set() -> impl Strategy<Value = BTreeSet<String>> {
         prop::collection::btree_set(
-            prop_oneof![
-                Just("a".to_owned()),
-                Just("b".to_owned()),
-                Just("c".to_owned())
-            ],
+            prop_oneof![Just("a".to_owned()), Just("b".to_owned())],
             0..3,
         )
     }
@@ -113,86 +97,81 @@ pub(crate) mod tests {
             Just(Workspace::Ro),
             Just(Workspace::Rw)
         ];
-        let rules = prop::collection::vec(arb_rule(arb_origin()), 0..3);
+        let labelled = prop::collection::btree_map(
+            prop_oneof![Just("a".to_owned()), Just("b".to_owned())],
+            arb_labels(),
+            0..2,
+        );
         (
-            ws,
-            arb_set(),
-            arb_set(),
+            (ws, arb_set(), arb_set(), labelled),
             arb_mode(),
-            rules,
-            0..4u64,
-            0..4u32,
-            0..4u32,
+            prop::collection::vec(arb_rule(), 0..3),
+            (
+                0..4u64,
+                0..4u32,
+                0..4u32,
+                prop::option::of(0..4u64),
+                0..3u64,
+            ),
         )
             .prop_map(
-                |(workspace, net, connectors, mode, rules, tokens, agents, concurrency)| Mandate {
-                    view: View {
-                        workspace,
-                        net,
-                        connectors,
-                    },
-                    policy: Policy { mode, rules },
-                    budget: Budget {
-                        tokens,
-                        agents,
-                        concurrency,
-                    },
+                |(
+                    (workspace, hidden, readonly, labelled),
+                    mode,
+                    rules,
+                    (tokens, agents, concurrency, deadline_ms, cost_micros),
+                )| {
+                    Mandate {
+                        view: View {
+                            workspace,
+                            hidden,
+                            readonly,
+                            labelled,
+                        },
+                        mode,
+                        rules,
+                        budget: Budget {
+                            tokens,
+                            cost_micros,
+                            deadline_ms,
+                            agents,
+                            concurrency,
+                            writers: concurrency,
+                            questions: agents,
+                        },
+                    }
                 },
             )
     }
 
     /// A mandate derived from `m` by random attenuating steps (so `le` holds often enough to test).
     fn arb_child(m: Mandate) -> impl Strategy<Value = Mandate> {
-        (any::<[bool; 6]>(), arb_rule(Just(Origin::Other))).prop_map(move |(f, r)| {
+        (any::<[bool; 6]>(), arb_rule(), arb_labels()).prop_map(move |(f, r, l)| {
             let mut c = m.clone();
-            let [
-                shrink_ws,
-                drop_net,
-                tighten_mode,
-                add_rule,
-                halve,
-                drop_allow,
-            ] = f;
-            if shrink_ws {
+            let [shrink, hide, strict, add, halve, label] = f;
+            if shrink {
                 c.view.workspace = Workspace::None;
             }
-            if drop_net {
-                c.view.net.pop_first();
+            if hide {
+                c.view.hidden.insert("c".into());
             }
-            if tighten_mode {
-                c.policy.mode = log10_proto::Mode::ReadOnly;
+            if strict {
+                c.mode = Mode::ReadOnly;
             }
-            if add_rule {
-                c.policy.rules.push(r);
+            if add {
+                c.rules.push(r);
             }
             if halve {
                 c.budget.tokens /= 2;
+                c.budget.cost_micros /= 2;
+                c.budget.deadline_ms = Some(c.budget.deadline_ms.unwrap_or(3) / 2);
             }
-            if drop_allow {
-                c.policy
-                    .rules
-                    .retain(|r| !(r.origin == Origin::Human && r.decision == Decision::Allow));
+            if label {
+                let e = c.view.labelled.entry("a".into()).or_default();
+                *e = e.join(&l);
             }
             c
         })
-    }
-
-    /// Like `arb_child`, then maybe reorders the rules and adds a human rule (which `le` must judge).
-    fn arb_variant(m: Mandate) -> impl Strategy<Value = Mandate> {
-        (
-            arb_child(m),
-            any::<[bool; 2]>(),
-            arb_rule(Just(Origin::Human)),
-        )
-            .prop_map(|(mut c, [reorder, add], h)| {
-                if reorder {
-                    c.policy.rules.reverse();
-                }
-                if add {
-                    c.policy.rules.push(h);
-                }
-                c
-            })
     }
 
     proptest! {
@@ -225,47 +204,52 @@ pub(crate) mod tests {
             }
         }
 
-        /// The implication is checked only where `le` holds; pairs are half random, half derived
-        /// (shrunk, rules added, human rules added or reordered) so it holds often enough.
+        /// A child never decides more loosely than its parent.
         #[test]
-        fn le_implies_stricter_decisions(
+        fn le_implies_stricter_verdicts(
             (a, b) in prop_oneof![
                 (arb_mandate(), arb_mandate()),
-                arb_mandate().prop_flat_map(|b| (arb_variant(b.clone()), Just(b))),
+                arb_mandate().prop_flat_map(|b| (arb_child(b.clone()), Just(b))),
             ],
-            e in arb_effect(), t in arb_taint(),
+            s in arb_subject(), rules in arb_rules(), l in arb_labels(),
         ) {
             if le(&a, &b) {
-                prop_assert!(decide(&e, &a.policy, t) >= decide(&e, &b.policy, t));
+                prop_assert!(stricter(&decide(&s, &rules, &l, &a), &decide(&s, &rules, &l, &b)));
             }
         }
     }
 
     #[test]
-    fn attenuate_rejects_more_budget_and_digest_ignores_nothing() {
-        let p = Mandate {
-            view: View {
-                workspace: Workspace::Rw,
-                net: BTreeSet::new(),
-                connectors: BTreeSet::new(),
-            },
-            policy: Policy {
-                mode: log10_proto::Mode::Auto,
-                rules: vec![],
-            },
-            budget: Budget {
-                tokens: 10,
-                agents: 2,
-                concurrency: 1,
-            },
-        };
+    fn attenuate_rejects_more_and_digest_ignores_nothing() {
+        let p = mandate(Mode::Normal);
         let mut more = p.clone();
         more.budget.tokens = 11;
         assert_eq!(attenuate(&p, more.clone()), Err(Exceeds));
-        assert_ne!(more.digest(), p.digest());
+        assert_ne!(digest(&more), digest(&p));
+        let mut looser = p.clone();
+        looser.mode = Mode::Full;
+        assert_eq!(attenuate(&p, looser), Err(Exceeds));
+        let mut shown = mandate(Mode::Normal);
+        shown.view.hidden.insert(".env".into());
+        assert_eq!(attenuate(&shown, p.clone()), Err(Exceeds));
+        let mut unlabelled = p.clone();
+        unlabelled
+            .view
+            .labelled
+            .insert("x".into(), Labels::of(&["private"]));
+        assert_eq!(attenuate(&unlabelled, p.clone()), Err(Exceeds));
         let mut less = p.clone();
+        for later in [None, Some(11)] {
+            let mut late = p.clone();
+            late.budget.deadline_ms = later;
+            assert_eq!(attenuate(&p, late), Err(Exceeds));
+        }
+        let mut costly = p.clone();
+        costly.budget.cost_micros = 11;
+        assert_eq!(attenuate(&p, costly), Err(Exceeds));
         less.budget.tokens = 9;
+        less.budget.deadline_ms = Some(9);
         assert_eq!(attenuate(&p, less.clone()), Ok(less));
-        assert_eq!(p.digest(), p.clone().digest());
+        assert_eq!(digest(&p), digest(&p.clone()));
     }
 }

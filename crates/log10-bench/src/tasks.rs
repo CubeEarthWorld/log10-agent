@@ -678,7 +678,7 @@ mod tests {
             for st in &task.steps {
                 assert!(st.accepts(&st.args), "{} {}", task.id, st.tool);
                 let tool = g.tools.iter().find(|t| t.name == st.tool).unwrap();
-                log10_kernel::catalog::validate(&tool.schema, &st.args).unwrap();
+                log10_host::catalog::validate(&tool.schema, &st.args).unwrap();
             }
         }
     }

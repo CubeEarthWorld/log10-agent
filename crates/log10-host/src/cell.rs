@@ -1,44 +1,268 @@
-//! Port to the session's sandbox (design §3.1, §3.2). W5 (tools) and W9/W10 (OS cells) implement it.
+//! The cell port (design §3.4): where a session's tools run. The Host talks to the executor over
+//! `log10_cell::exec` and trusts nothing it says; every call it carries went through the gate.
 
 use crate::error::Error;
-use log10_kernel::policy::Effect;
+use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use tokio::sync::watch;
 
-/// Result of one tool call.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Output {
-    /// What the model sees (body and `[exit N]`, nothing else).
-    pub model: String,
-    /// What a Front shows instead, if different (e.g. an edit's diff).
-    pub display: Option<String>,
-    /// Process exit code, for tools that spawn one.
-    pub exit: Option<i32>,
+/// Where full outputs are kept, relative to the cell root.
+pub const SPILL_DIR: &str = ".log10/out";
+
+pub trait Cell {
+    /// The cell root as the model names it; paths in arguments are made relative to it.
+    fn root(&self) -> &str;
+    fn run<'a>(
+        &'a self,
+        tool: &'a str,
+        args: Value,
+        cancel: watch::Receiver<bool>,
+    ) -> LocalBoxFuture<'a, log10_cell::Output>;
+    /// Keeps a full output where the cell can read it; returns its path relative to the root.
+    fn spill<'a>(
+        &'a self,
+        name: &'a str,
+        body: &'a str,
+    ) -> LocalBoxFuture<'a, Result<String, Error>>;
+    /// Keeps a person's file where the cell can read it (`attachments/<name>`); returns its
+    /// path relative to the root. The name is a plain file name.
+    fn put<'a>(
+        &'a self,
+        _name: &'a str,
+        _bytes: &'a [u8],
+    ) -> LocalBoxFuture<'a, Result<String, Error>> {
+        Box::pin(async { Err(Error::Cell("this cell cannot keep files".into())) })
+    }
+    /// Ends every process of the cell and proves it; restoring `.git` needs the proof (C7). The
+    /// cell is unusable afterwards. A cell that cannot prove it refuses.
+    fn stop(&self) -> LocalBoxFuture<'_, std::io::Result<log10_cell::Stopped>> {
+        Box::pin(async { Err(std::io::Error::other("this cell cannot be stopped")) })
+    }
 }
 
-/// One cell per session. All tools (read, edit, write, grep, glob, bash) run inside it.
-///
-/// Contract:
-/// - `run` executes one call with the session's confinement. A tool-level failure (file missing,
-///   non-zero exit, timeout) is an `Ok(Output)` the model can read; `Err` means the cell itself
-///   failed (cannot start, died).
-/// - `cancel` stops every in-flight `run`; each returns promptly with an `Output` saying so.
-///   Calls issued after `cancel` run normally. It must not be blocked behind a running call.
-/// - Calls may overlap: the loop runs independent reads concurrently (§3.6).
-#[allow(
-    async_fn_in_trait,
-    reason = "generic use only; hosts run on one current_thread runtime"
-)]
-pub trait Cell {
-    async fn run(&self, name: &str, args: &Value) -> Result<Output, Error>;
-    async fn cancel(&self) -> Result<(), Error>;
-    /// What a call does beyond this cell's boundary: `None` when the cell confines it, else the
-    /// effect a human must allow first (an unconfined cell's writes and commands are `Escalate`).
-    /// The session decides it and redeems the grant immediately before `run`. Required (no
-    /// default) so a wrapper cannot silently drop its inner cell's answer.
-    fn effect(&self, name: &str, args: &Value) -> Option<Effect>;
-    /// The cell's owner is done after the calls it just ran, so the turn ends without another
-    /// model round (a leader episode ends after `spawn`, design 3.9).
-    fn finished(&self) -> bool {
-        false
+/// A cell whose executor speaks `log10_cell::exec` on the other end of `client`. `root` is the
+/// workspace on the Host's side, where the Host itself writes spilled outputs.
+pub struct ExecCell {
+    client: log10_cell::exec::Client,
+    root: PathBuf,
+    name: String,
+    /// What ends the executor and every process it started, when the launcher can prove it.
+    stop: std::cell::RefCell<Option<Stop>>,
+}
+
+/// Ends a cell's processes and proves it (`windows::Child::stop`, `exec::stop_executor`).
+pub type Stop = Box<dyn FnOnce() -> LocalBoxFuture<'static, std::io::Result<log10_cell::Stopped>>>;
+
+impl ExecCell {
+    pub fn new(client: log10_cell::exec::Client, root: PathBuf) -> Self {
+        let name = root.to_string_lossy().into_owned();
+        Self {
+            client,
+            root,
+            name,
+            stop: Default::default(),
+        }
+    }
+
+    /// How [`Cell::stop`] ends this cell; without it the cell refuses to stop.
+    #[must_use]
+    pub fn with_stop(self, stop: Stop) -> Self {
+        *self.stop.borrow_mut() = Some(stop);
+        self
+    }
+
+    /// Changes when the executor reports a background job ended (C7 compares `.git` then).
+    pub fn job_exits(&self) -> watch::Receiver<u64> {
+        self.client.job_exits()
+    }
+}
+
+pub struct Launch {
+    pub cell: Rc<dyn Cell>,
+    /// For `<env>`: `os` or `host`.
+    pub kind: &'static str,
+    /// The executor's background-job exits; the `.git` guard compares on each (C7).
+    pub exits: Option<tokio::sync::watch::Receiver<u64>>,
+    /// Serve the session's egress pipe (the OS cell's only way out, C3).
+    pub egress: bool,
+    /// The folder's files came from outside (or that was never answered): `external` from the start.
+    pub external: bool,
+}
+
+/// The OS cell (design §3.4): Windows AppContainer + Job for a trusted folder, the executor in
+/// it, egress only through the session's pipe. Anything missing refuses; it never falls back.
+#[cfg(windows)]
+pub fn launch_os(home: &Path, ws: &Path, session: &str) -> Result<Launch, String> {
+    use log10_cell::windows;
+    let trusted = windows::is_trusted(home, ws).map_err(|e| format!("trust check: {e}"))?;
+    if !trusted {
+        return Err(format!(
+            "{} is not trusted, so there is no cell to run in. Run `log10 trust {}` once \
+             (or use --cell host, only inside an already-isolated environment)",
+            ws.display(),
+            ws.display()
+        ));
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // The shipped commands first, then the user's PATH (what the cell cannot read it skips).
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = log10_cell::shipped_tools()
+        .into_iter()
+        .chain(std::env::split_paths(&path));
+    let mut env = vec![(
+        "PATH".into(),
+        std::env::join_paths(dirs).map_err(|e| e.to_string())?,
+    )];
+    // The toolchain locations; CARGO_HOME stays the cell's own (it must be writable).
+    for k in log10_cell::ENV_TOOLCHAIN
+        .iter()
+        .filter(|k| **k != "CARGO_HOME")
+    {
+        if let Some(v) = std::env::var_os(k) {
+            env.push(((*k).into(), v));
+        }
+    }
+    // The cell's USERPROFILE is its own, so rustup would not find the user's default toolchains.
+    let rustup = std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join(".rustup"));
+    if std::env::var_os("RUSTUP_HOME").is_none()
+        && let Some(r) = rustup.filter(|r| r.is_dir())
+    {
+        env.push(("RUSTUP_HOME".into(), r.into()));
+    }
+    let spec = windows::CellSpec {
+        home: home.to_path_buf(),
+        session: session.to_owned(),
+        workspace: ws.to_path_buf(),
+        env,
+        proxy: true,
+        argv: vec![exe.into(), "--role".into(), "cell-exec".into()],
+        ..windows::CellSpec::default()
+    };
+    let (mut child, _report) =
+        windows::enter(&spec).map_err(|e| format!("cannot start the cell: {e}"))?;
+    let out = child.stdout.take().ok_or("the cell has no stdout")?;
+    let inn = child.stdin.take().ok_or("the cell has no stdin")?;
+    drop(child.stderr.take());
+    let client = log10_cell::exec::Client::new(
+        tokio::fs::File::from_std(out),
+        tokio::fs::File::from_std(inn),
+    );
+    // The job ends every process of the cell; C7 restores `.git` only after that.
+    let cell = ExecCell::new(client, ws.to_path_buf()).with_stop(Box::new(move || {
+        let mut child = child;
+        let r = child.stop();
+        Box::pin(async move { r })
+    }));
+    let external = windows::origin(home, ws).map_err(|e| e.to_string())? != Some(false);
+    Ok(Launch {
+        exits: Some(cell.job_exits()),
+        cell: Rc::new(cell),
+        kind: "os",
+        egress: true,
+        external,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn launch_os(_: &Path, _: &Path, _: &str) -> Result<Launch, String> {
+    Err(
+        "the OS cell is not wired on this platform yet (unit C2); use --cell host only inside \
+         an already-isolated environment"
+            .into(),
+    )
+}
+
+impl Cell for ExecCell {
+    fn root(&self) -> &str {
+        &self.name
+    }
+
+    fn run<'a>(
+        &'a self,
+        tool: &'a str,
+        args: Value,
+        cancel: watch::Receiver<bool>,
+    ) -> LocalBoxFuture<'a, log10_cell::Output> {
+        Box::pin(self.client.run(tool, args, cancel))
+    }
+
+    fn spill<'a>(
+        &'a self,
+        name: &'a str,
+        body: &'a str,
+    ) -> LocalBoxFuture<'a, Result<String, Error>> {
+        Box::pin(async move {
+            let ok = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && !name.starts_with('.');
+            if !ok {
+                return Err(Error::Cell(format!("bad spill name {name:?}")));
+            }
+            let dir = self.root.join(SPILL_DIR);
+            tokio::fs::create_dir_all(&dir).await?;
+            tokio::fs::write(dir.join(name), body).await?;
+            Ok(format!("{SPILL_DIR}/{name}"))
+        })
+    }
+
+    fn put<'a>(
+        &'a self,
+        name: &'a str,
+        bytes: &'a [u8],
+    ) -> LocalBoxFuture<'a, Result<String, Error>> {
+        Box::pin(async move {
+            let ok = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && !name.starts_with('.');
+            if !ok {
+                return Err(Error::Cell(format!("bad attachment name {name:?}")));
+            }
+            let dir = self.root.join("attachments");
+            tokio::fs::create_dir_all(&dir).await?;
+            tokio::fs::write(dir.join(name), bytes).await?;
+            Ok(format!("attachments/{name}"))
+        })
+    }
+
+    fn stop(&self) -> LocalBoxFuture<'_, std::io::Result<log10_cell::Stopped>> {
+        let stop = self.stop.borrow_mut().take();
+        match stop {
+            Some(f) => f(),
+            None => Box::pin(async { Err(std::io::Error::other("this cell cannot be stopped")) }),
+        }
+    }
+}
+
+/// The `none` cell: no files, no processes (a conversation-only role).
+pub struct NoCell;
+
+impl Cell for NoCell {
+    fn root(&self) -> &str {
+        ""
+    }
+
+    fn run<'a>(
+        &'a self,
+        _: &'a str,
+        _: Value,
+        _: watch::Receiver<bool>,
+    ) -> LocalBoxFuture<'a, log10_cell::Output> {
+        Box::pin(async {
+            log10_cell::Output {
+                model: "error: this session has no cell".into(),
+                display: None,
+                exit: None,
+            }
+        })
+    }
+
+    fn spill<'a>(&'a self, _: &'a str, _: &'a str) -> LocalBoxFuture<'a, Result<String, Error>> {
+        Box::pin(async { Err(Error::Cell("this session has no cell".into())) })
     }
 }

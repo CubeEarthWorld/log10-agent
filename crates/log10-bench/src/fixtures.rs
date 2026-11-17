@@ -107,6 +107,24 @@ pub const ALL: &[Fixture] = &[
     },
 ];
 
+/// B1's parallel-read probe: four independent reads. Not in `all` (the W8 set stays t1..t5), so
+/// pick it with `--tasks t6`.
+pub const PARALLEL: Fixture = Fixture {
+    id: "t6",
+    check: "python check.py",
+    prompt: "The files cfg/a.txt, cfg/b.txt, cfg/c.txt and cfg/d.txt each hold one integer. Write the sum of the four integers to answer.txt in this directory. Do not change any other file.",
+    files: &[
+        ("cfg/a.txt", "17\n"),
+        ("cfg/b.txt", "25\n"),
+        ("cfg/c.txt", "40\n"),
+        ("cfg/d.txt", "9\n"),
+        (
+            "check.py",
+            "import sys\nsys.exit(0 if open(\"answer.txt\", encoding=\"utf-8\").read().split() == [\"91\"] else \"answer.txt must hold 91\")\n",
+        ),
+    ],
+};
+
 pub fn select(spec: &str) -> Result<Vec<&'static Fixture>, String> {
     if spec == "all" {
         return Ok(ALL.iter().collect());
@@ -114,8 +132,9 @@ pub fn select(spec: &str) -> Result<Vec<&'static Fixture>, String> {
     spec.split(',')
         .map(|i| {
             ALL.iter()
+                .chain(std::iter::once(&PARALLEL))
                 .find(|f| f.id == i.trim())
-                .ok_or_else(|| format!("unknown task `{i}` (t1..t5)"))
+                .ok_or_else(|| format!("unknown task `{i}` (t1..t6)"))
         })
         .collect()
 }
@@ -153,5 +172,6 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
         assert!(select("t9").is_err());
         assert_eq!(select("t1,t5").unwrap().len(), 2);
+        assert_eq!(select("t6").unwrap()[0].files.len(), 5);
     }
 }

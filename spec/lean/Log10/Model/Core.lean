@@ -1,215 +1,273 @@
-/-! Decisions, effects, policy, taint and entries of crates/log10-kernel.
+/-! The v2 kernel's decision (spec/v2/design.md §3.3, §3.5): crates/log10-proto and
+crates/log10-kernel/src/decide.rs.
 
 Model choices (shared by every file):
-* strings (hosts, paths, commands, digests, names, call ids, session ids) are `Nat` ids that are
-  already normalised; `Effect.key` is the effect without its Host-derived flags, i.e. blake3 is
-  assumed collision-free (policy.rs test `keys_collide_only_for_the_same_identity`);
-* integers are `Nat`: Rust's saturating u32/u64 adds are assumed never to saturate. -/
+* a name (tool, target) is a list of `Nat` segments, already normalised (`key::normal_name`). A
+  target's first segment is its namespace: `0` = `cell:` (inside), `1` = `config:` (the floor).
+  A prefix pattern covers a name when it is a segment prefix (`List.isPrefixOf`): this is the
+  boundary rule of `key::under`. The explicit `*.` host labels of `key::covers` are not modelled.
+* labels, roles and argument facts are `Nat` ids; label `0` is `private`. An argument condition
+  is a fact the subject's arguments satisfy: a rule's `args` hold when all are among `facts`.
+* hashes (instance keys, argument hashes) are injective: blake3 is assumed collision-free.
+* integers are `Nat`: Rust's saturating adds are assumed never to saturate. -/
 
 namespace Log10
 
--- mirrors crates/log10-proto/src/lib.rs:Mode
-inductive Mode
-  | readOnly | auto | fullAccess
+abbrev Name := List Nat
+abbrev Labels := List Nat
+
+-- `a ⊆ b` on id lists (`Labels::is_subset`, `BTreeSet::is_subset`)
+def subset (a b : List Nat) : Bool := a.all (b.contains ·)
+
+-- mirrors crates/log10-proto/src/lib.rs:Class (derived Ord)
+inductive Class
+  | read | change | commit
   deriving DecidableEq, Repr
 
--- mirrors crates/log10-kernel/src/policy.rs:strictness
+def Class.rank : Class → Nat
+  | .read => 0
+  | .change => 1
+  | .commit => 2
+
+-- mirrors crates/log10-proto/src/lib.rs:Mode
+inductive Mode
+  | readOnly | normal | full
+  deriving DecidableEq, Repr
+
+-- mirrors crates/log10-kernel/src/decide.rs:strictness
 def strictness : Mode → Nat
-  | .fullAccess => 0
-  | .auto => 1
+  | .full => 0
+  | .normal => 1
   | .readOnly => 2
 
--- mirrors crates/log10-kernel/src/policy.rs:Decision (derived Ord: Allow < Ask < Deny)
-inductive Decision
+-- mirrors crates/log10-proto/src/lib.rs:Permit (derived Ord; the join is `max`)
+inductive Permit
   | allow | ask | deny
   deriving DecidableEq, Repr
 
-namespace Decision
+def Permit.rank : Permit → Nat
+  | .allow => 0
+  | .ask => 1
+  | .deny => 2
 
--- mirrors crates/log10-kernel/src/policy.rs:Decision (discriminant order)
-def rank : Decision → Nat
-  | allow => 0
-  | ask => 1
-  | deny => 2
+def Permit.join (a b : Permit) : Permit := if a.rank ≤ b.rank then b else a
+
+-- mirrors crates/log10-kernel/src/decide.rs:Decision (derived Ord; the join is `max`)
+inductive Decision
+  | allow | ask | askHuman | deny
+  deriving DecidableEq, Repr
+
+def Decision.rank : Decision → Nat
+  | .allow => 0
+  | .ask => 1
+  | .askHuman => 2
+  | .deny => 3
 
 instance : LE Decision := ⟨fun a b => a.rank ≤ b.rank⟩
 
 instance (a b : Decision) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.rank ≤ b.rank))
 
--- mirrors crates/log10-kernel/src/policy.rs:decide (`Ord::max`, the join)
-def join (a b : Decision) : Decision := if a.rank ≤ b.rank then b else a
+def Decision.join (a b : Decision) : Decision := if a.rank ≤ b.rank then b else a
 
-end Decision
+-- mirrors crates/log10-kernel/src/decide.rs:From<Permit> for Decision
+def Permit.toDecision : Permit → Decision
+  | .allow => .allow
+  | .ask => .ask
+  | .deny => .deny
 
--- mirrors crates/log10-kernel/src/policy.rs:Class
-inductive Class
-  | read | reversible | irreversible | communicates
+-- mirrors crates/log10-proto/src/lib.rs:Target::domain (`cell:` is the only inside)
+def inside (t : Name) : Bool := t.head? == some 0
+
+-- mirrors crates/log10-kernel/src/decide.rs:floor (`config:`)
+def floor (t : Name) : Bool := t.head? == some 1
+
+-- the label id of `private` (crates/log10-proto/src/lib.rs:PRIVATE)
+def privateLabel : Nat := 0
+
+-- mirrors crates/log10-proto/src/lib.rs:Pattern
+inductive Pattern
+  | any
+  | pre (p : Name)
+  | exact (n : Name)
   deriving DecidableEq, Repr
 
--- mirrors crates/log10-kernel/src/policy.rs:Kind
-inductive Kind
-  | net | protectedWrite | escalate | spawn | connector | config
-  deriving DecidableEq, Repr
+-- mirrors crates/log10-kernel/src/decide.rs:name_matches (with key::under)
+def Pattern.covers : Pattern → Name → Bool
+  | .any, _ => true
+  | .pre p, s => p.isPrefixOf s
+  | .exact n, s => n == s
 
--- mirrors crates/log10-kernel/src/policy.rs:Effect
-inductive Effect
-  | net (host : Nat) (send listed : Bool)
-  | protectedWrite (path : Nat)
-  | escalate (command : Nat)
-  | spawn (mandate : Nat) (within : Bool)
-  | connector (name : Nat) (cls : Class)
-  | config (key : Nat)
-  deriving DecidableEq, Repr
+-- mirrors crates/log10-kernel/src/decide.rs:spec (one pattern)
+def Pattern.spec : Pattern → List Nat
+  | .any => [0, 0]
+  | .pre p => [1, p.length]
+  | .exact n => [2, n.length]
 
-namespace Effect
-
--- mirrors crates/log10-kernel/src/policy.rs:Effect::kind
-def kind : Effect → Kind
-  | .net .. => .net
-  | .protectedWrite _ => .protectedWrite
-  | .escalate _ => .escalate
-  | .spawn .. => .spawn
-  | .connector .. => .connector
-  | .config _ => .config
-
--- mirrors crates/log10-kernel/src/policy.rs:Effect::key (identity without `listed`/`within`)
-def key : Effect → Effect
-  | .net h s _ => .net h s false
-  | .spawn m _ => .spawn m false
-  | e => e
-
--- mirrors crates/log10-kernel/src/policy.rs:Effect::human_only
-def humanOnly : Effect → Bool
-  | .escalate _ => true
-  | .config _ => true
-  | _ => false
-
-end Effect
-
--- mirrors crates/log10-kernel/src/policy.rs:Origin
-inductive Origin
-  | human | other
-  deriving DecidableEq, Repr
-
--- mirrors crates/log10-kernel/src/policy.rs:Target
-inductive Target
-  | key (k : Effect)
-  | kind (k : Kind)
-  deriving DecidableEq, Repr
-
--- mirrors crates/log10-kernel/src/policy.rs:Rule
+-- mirrors crates/log10-proto/src/lib.rs:Rule (`cls` is the class ceiling)
 structure Rule where
-  origin : Origin
-  target : Target
-  decision : Decision
+  tool : Pattern
+  target : Pattern
+  cls : Class
+  args : List Nat
+  labels : Labels
+  roles : List Nat
+  value : Permit
   deriving DecidableEq, Repr
 
--- mirrors crates/log10-kernel/src/policy.rs:Policy
-structure Policy where
+-- mirrors crates/log10-kernel/src/key.rs:Subject (`facts`: the argument conditions the
+-- arguments satisfy; `hash`: the normalised argument hash)
+structure Subject where
+  tool : Name
+  target : Name
+  cls : Class
+  facts : List Nat
+  hash : Nat
+  deriving DecidableEq, Repr
+
+-- mirrors crates/log10-kernel/src/decide.rs:matches and covers_touch: an allow's class is a
+-- ceiling, an ask's or deny's a lower bound. (Ports, the `net:` form of a web origin and
+-- unjudged conditions are not modelled: names carry no port, facts are always judged.)
+def Rule.matches (r : Rule) (s : Subject) : Bool :=
+  r.tool.covers s.tool && r.target.covers s.target
+    && (if r.value == .allow then decide (s.cls.rank ≤ r.cls.rank)
+        else decide (r.cls.rank ≤ s.cls.rank))
+    && subset r.args s.facts
+
+-- mirrors crates/log10-kernel/src/decide.rs:spec (compared lexicographically)
+def Rule.spec (r : Rule) : List Nat := r.target.spec ++ r.tool.spec ++ [r.args.length]
+
+-- the derived lexicographic `Ord` of the Rust tuple
+def lexLe : List Nat → List Nat → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | a :: as, b :: bs => decide (a < b) || (a == b && lexLe as bs)
+
+-- mirrors crates/log10-kernel/src/decide.rs:Rules (the source is the slot)
+structure Rules where
+  developer : List Rule
+  operator : List Rule
+  answers : List Rule
+  project : List Rule
+  votes : List Rule
+  labelRules : List Rule
+  restricted : List (Nat × List Pattern)
+  deriving DecidableEq, Repr
+
+-- mirrors crates/log10-proto/src/lib.rs:View
+structure View where
+  workspace : Nat
+  hidden : List Nat
+  readonly : List Nat
+  labelled : List (Nat × Labels)
+  deriving DecidableEq, Repr
+
+-- mirrors crates/log10-proto/src/lib.rs:Budget (`cost` = cost_micros, `deadline` = deadline_ms)
+structure Budget where
+  tokens : Nat
+  cost : Nat
+  deadline : Option Nat
+  agents : Nat
+  concurrency : Nat
+  writers : Nat
+  questions : Nat
+  deriving DecidableEq, Repr
+
+-- mirrors crates/log10-proto/src/lib.rs:Mandate (`rules` only tighten)
+structure Mandate where
+  view : View
   mode : Mode
   rules : List Rule
+  budget : Budget
   deriving DecidableEq, Repr
 
--- mirrors crates/log10-kernel/src/taint.rs:Taint (`private` is a Lean keyword)
-structure Taint where
-  priv : Bool
-  external : Bool
-  deriving DecidableEq, Repr
-
--- mirrors crates/log10-kernel/src/taint.rs:Taint::default
-def Taint.clean : Taint := ⟨false, false⟩
-
--- mirrors crates/log10-kernel/src/taint.rs:Taint::join
-def Taint.join (a b : Taint) : Taint := ⟨a.priv || b.priv, a.external || b.external⟩
-
--- the order `join` is monotone in (no Rust counterpart; used by statements)
-def Taint.le (a b : Taint) : Prop :=
-  (a.priv = true → b.priv = true) ∧ (a.external = true → b.external = true)
-
--- mirrors crates/log10-kernel/src/policy.rs:mode_default
-def modeDefault (m : Mode) (e : Effect) : Decision :=
-  let writes : Decision := match m with
-    | .fullAccess => .allow
-    | .auto => .ask
-    | .readOnly => .deny
-  match e with
-  | .net _ send listed =>
-    if m = .fullAccess then .allow else if !send && listed then .allow else .ask
-  | .protectedWrite _ => writes
-  | .escalate _ => writes.join .ask
-  | .spawn _ within => if within then .allow else .ask
-  | .connector _ .read => .allow
-  | .connector _ _ => writes
-  | .config _ => .ask
-
--- mirrors crates/log10-kernel/src/policy.rs:decide (the `matching` filter)
-def Rule.matches (e : Effect) (r : Rule) : Bool :=
-  match r.target with
-  | .key k => k == e.key
-  | .kind k => k == e.kind
-
--- mirrors crates/log10-kernel/src/policy.rs:decide (`Iterator::max`)
-def maxDecision : List Decision → Option Decision
+-- mirrors crates/log10-kernel/src/decide.rs:layer
+def layer (rules : List Rule) (s : Subject) (ls : Labels) : Option (Permit × List Rule) :=
+  let hits := rules.filter fun r => r.matches s && (r.value != .allow || subset ls r.labels)
+  match hits with
   | [] => none
-  | d :: ds => some (match maxDecision ds with
-    | none => d
-    | some m => d.join m)
+  | h :: t =>
+    let top := t.foldl (fun m r => if lexLe m r.spec then r.spec else m) h.spec
+    let win := hits.filter (·.spec == top)
+    let v := win.foldl (fun v r => v.join r.value) .allow
+    some (v, win.filter (·.value == v))
 
--- mirrors crates/log10-kernel/src/policy.rs:decide (`tainted`)
-def tainted (e : Effect) (t : Taint) : Bool :=
-  match e with
-  | .net _ _ listed => t.priv && !listed
-  | .connector _ .irreversible => t.external
-  | .connector _ .communicates => t.external
-  | _ => false
+-- mirrors crates/log10-kernel/src/decide.rs:base (the mode table)
+def base (m : Mode) (s : Subject) : Permit :=
+  if inside s.target then .allow
+  else match m, s.cls with
+    | .full, _ => .allow
+    | _, .read => .ask
+    | .normal, _ => .ask
+    | .readOnly, _ => .deny
 
--- mirrors crates/log10-kernel/src/policy.rs:decide (renamed: `decide` is Lean's Decidable.decide)
-def decision (e : Effect) (p : Policy) (t : Taint) : Decision :=
-  let m := p.rules.filter (Rule.matches e)
-  let human := maxDecision ((m.filter (·.origin == .human)).map (·.decision))
-  let other := maxDecision ((m.filter (·.origin != .human)).map (·.decision))
-  let d := (human.getD (modeDefault p.mode e)).join (other.getD .allow)
-  if tainted e t || e.humanOnly then d.join .ask else d
+-- mirrors crates/log10-kernel/src/decide.rs:meet
+def meet : Option (List Nat) → Option (List Nat) → Option (List Nat)
+  | some a, some b => some (a.filter (b.contains ·))
+  | a, none => a
+  | none, b => b
 
--- mirrors crates/log10-kernel/src/entry.rs:Source
-inductive Source
-  | external | child | peer | host
+-- mirrors crates/log10-kernel/src/decide.rs:roles_of
+def rolesOf (r : Rule) : Option (List Nat) :=
+  if r.value == .ask && !r.roles.isEmpty then some r.roles else none
+
+-- mirrors crates/log10-kernel/src/decide.rs:Verdict (without `used`)
+structure Verdict where
+  decision : Decision
+  roles : Option (List Nat)
+  floor : Bool
   deriving DecidableEq, Repr
 
--- mirrors crates/log10-kernel/src/entry.rs:Outcome
-inductive Outcome
-  | ok | error | denied | cancelled
-  deriving DecidableEq, Repr
+-- mirrors crates/log10-kernel/src/decide.rs:finish
+def finish (d : Decision) (roles : Option (List Nat)) (fl : Bool) : Verdict :=
+  let asks := d == .ask || d == .askHuman
+  match (if asks then roles else none) with
+  | none => ⟨d, none, fl⟩
+  | some [] => ⟨.deny, none, fl⟩
+  | some rs => ⟨d.join .askHuman, some rs, fl⟩
 
--- mirrors crates/log10-kernel/src/entry.rs:Admin (Answer, Mode, Mandate, Rule, Spawn, End,
--- Control, Charge, Session and Loaded are folded into `other`: no modelled pure function reads
--- them; only catalog.rs reads Loaded, and the catalog is not modelled)
-inductive Admin
-  | taint (t : Taint)
-  | other
-  deriving DecidableEq, Repr
+-- mirrors crates/log10-kernel/src/decide.rs:restricted_hit
+def restrictedHit (rs : Rules) (ls : Labels) (t : Name) : Bool :=
+  ls.any fun l =>
+    let decl := rs.restricted.filter (·.1 == l)
+    (l == privateLabel || !decl.isEmpty) && !(decl.any fun d => d.2.any (·.covers t))
 
--- mirrors crates/log10-kernel/src/entry.rs:Entry (a Call is its id; usage and model id dropped;
--- `display` is what a screen shows, never projected)
-inductive Entry
-  | user (text : String)
-  | observation (source : Source) (text : String)
-  | assistant (text : String) (reasoning : List Nat) (calls : List Nat)
-  | result (call : Nat) (status : Outcome) (body : Nat) (display : Option Nat)
-  | summary (text : String)
-  | admin (a : Admin)
-  deriving DecidableEq, Repr
+-- mirrors crates/log10-kernel/src/decide.rs:decide (step 3: a later layer replaces an earlier)
+def replaceBy (acc : Option (Permit × List Rule)) : Option (Permit × List Rule) →
+    Option (Permit × List Rule)
+  | some x => some x
+  | none => acc
 
--- mirrors crates/log10-kernel/src/taint.rs:taint
-def taintOf (es : List Entry) : Taint :=
-  es.foldl (fun t e => match e with
-    | .observation .external _ => t.join ⟨false, true⟩
-    | .admin (.taint x) => t.join x
-    | _ => t) Taint.clean
+-- mirrors crates/log10-kernel/src/decide.rs:decide (steps 1 to 5)
+def decideLoose (s : Subject) (rs : Rules) (ls : Labels) (m : Mandate) :
+    Decision × Option (List Nat) :=
+  let dev := layer rs.developer s ls
+  let devDeny := match dev with
+    | some (.deny, _) => true
+    | _ => false
+  if floor s.target then (if devDeny then .deny else .askHuman, none)
+  else
+    let top := if devDeny then dev
+      else replaceBy (replaceBy dev (layer rs.operator s ls)) (layer rs.answers s ls)
+    let p := match top with
+      | some (v, _) => v
+      | none => base m.mode s
+    let roles := match top with
+      | some (_, w) => w.foldl (fun a r => meet a (rolesOf r)) none
+      | none => none
+    let p := if m.mode == .readOnly && s.cls != .read then .deny else p
+    let d := p.toDecision
+    (if restrictedHit rs ls s.target then d.join .askHuman else d, roles)
 
--- mirrors crates/log10-kernel/src/batch.rs:Access
-inductive Access
-  | read | write | exclusive | spawn
-  deriving DecidableEq, Repr
+-- mirrors crates/log10-kernel/src/decide.rs:decide (step 6: the tightening rules)
+def tight (s : Subject) (rs : Rules) (ls : Labels) (m : Mandate) : List Rule :=
+  (rs.project ++ rs.votes ++ rs.labelRules ++ m.rules).filter fun r =>
+    subset r.labels ls && r.matches s
+
+-- mirrors crates/log10-kernel/src/decide.rs:decide
+def decideTouch (s : Subject) (rs : Rules) (ls : Labels) (m : Mandate) : Verdict :=
+  let (d, roles) := decideLoose s rs ls m
+  let ts := tight s rs ls m
+  finish (ts.foldl (fun d r => d.join r.value.toDecision) d)
+    (ts.foldl (fun a r => meet a (rolesOf r)) roles) (floor s.target)
 
 end Log10

@@ -1,6 +1,7 @@
-//! The one owner of the terminal: raw mode, alternate screen, bracketed paste, cursor. A single
-//! `restore` undoes all of it; it runs from `Drop`, from the panic hook, and (through `Signals`
-//! ending the loop) on every termination signal. SIGKILL and power loss cannot be caught.
+//! The one owner of the terminal: raw mode, bracketed paste, cursor, and the alternate screen
+//! while the pager is open. The conversation itself stays on the main screen, in the terminal's
+//! scrollback. A single `restore` undoes all of it; it runs from `Drop`, from the panic hook, and
+//! (through `Signals` ending the loop) on every termination signal. SIGKILL cannot be caught.
 
 use crossterm::cursor::Show;
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static KEYS: AtomicBool = AtomicBool::new(false);
+static ALT: AtomicBool = AtomicBool::new(false);
 
 fn restore() {
     if !ACTIVE.swap(false, Ordering::SeqCst) {
@@ -22,7 +24,10 @@ fn restore() {
     if KEYS.swap(false, Ordering::SeqCst) {
         crossterm::execute!(o, crossterm::event::PopKeyboardEnhancementFlags).ok();
     }
-    crossterm::execute!(o, Show, DisableBracketedPaste, LeaveAlternateScreen).ok();
+    if ALT.swap(false, Ordering::SeqCst) {
+        crossterm::execute!(o, LeaveAlternateScreen).ok();
+    }
+    crossterm::execute!(o, Show, DisableBracketedPaste).ok();
     disable_raw_mode().ok();
 }
 
@@ -33,7 +38,7 @@ impl Guard {
         enable_raw_mode()?;
         ACTIVE.store(true, Ordering::SeqCst);
         let guard = Self;
-        crossterm::execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+        crossterm::execute!(stdout(), EnableBracketedPaste)?;
         // Shift+Enter is only distinguishable from Enter with the kitty keyboard protocol;
         // elsewhere Alt+Enter and Ctrl+J make newlines. The probe runs once, before input starts.
         #[cfg(unix)]
@@ -50,6 +55,27 @@ impl Guard {
             prev(info);
         }));
         Ok(guard)
+    }
+
+    /// The pager's screen; the main screen and its scrollback are untouched underneath.
+    pub fn alternate(&self, on: bool) -> io::Result<()> {
+        ALT.store(on, Ordering::SeqCst);
+        if on {
+            crossterm::execute!(stdout(), EnterAlternateScreen)
+        } else {
+            crossterm::execute!(stdout(), LeaveAlternateScreen)
+        }
+    }
+
+    /// Hands the terminal to another program (the external editor) and takes it back.
+    pub fn lend(&self, on: bool) -> io::Result<()> {
+        if on {
+            crossterm::execute!(stdout(), DisableBracketedPaste, Show)?;
+            disable_raw_mode()
+        } else {
+            enable_raw_mode()?;
+            crossterm::execute!(stdout(), EnableBracketedPaste)
+        }
     }
 }
 

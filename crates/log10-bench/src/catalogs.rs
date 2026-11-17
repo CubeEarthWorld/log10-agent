@@ -3,9 +3,10 @@
 //! the rest are generated per server from verb x object templates, interleaved round-robin so
 //! every server is present at every size.
 
-use log10_kernel::catalog::{Exposure, Tool};
-use log10_kernel::policy::Class;
+use log10_host::catalog::{Exposure, Tool};
+use log10_proto::Class;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 enum Ty {
@@ -80,7 +81,9 @@ const fn c(
     }
 }
 
-use Class::{Communicates as Comm, Irreversible as Irr, Read, Reversible as Rev};
+// The v2 Class is Read/Change/Commit: the old Reversible maps to Change, Irreversible and
+// Communicates to Commit. Scoring only distinguishes Read from writes, so this keeps its meaning.
+use Class::{Change as Rev, Commit as Comm, Commit as Irr, Read};
 
 /// The 30 hand-written tools.
 const CORE: &[Core] = &[
@@ -792,7 +795,7 @@ fn plural(s: &str) -> String {
     }
 }
 
-fn core_tool(k: &Core) -> Tool {
+fn core_tool(k: &Core) -> (Tool, Class) {
     let props = k
         .params
         .iter()
@@ -804,17 +807,19 @@ fn core_tool(k: &Core) -> Tool {
         .filter(|p| p.required)
         .map(|p| p.key)
         .collect();
-    Tool {
-        name: format!("mcp__{}__{}", k.group, k.name),
-        group: k.group.into(),
-        description: format!("{}\n{}", k.short, k.long),
-        schema: schema(props, req),
-        exposure: Exposure::Deferred,
-        class: k.class,
-    }
+    (
+        Tool {
+            name: format!("mcp__{}__{}", k.group, k.name),
+            group: k.group.into(),
+            description: format!("{}\n{}", k.short, k.long),
+            schema: schema(props, req),
+            exposure: Exposure::Deferred,
+        },
+        k.class,
+    )
 }
 
-fn fill_tool(group: &str, blurb: &str, flag: char, obj: &str, ja: &str, v: Verb) -> Tool {
+fn fill_tool(group: &str, blurb: &str, flag: char, obj: &str, ja: &str, v: Verb) -> (Tool, Class) {
     let (cv, dv, sv) = if flag == 'a' {
         ("add", "remove", "find")
     } else {
@@ -873,9 +878,9 @@ fn fill_tool(group: &str, blurb: &str, flag: char, obj: &str, ja: &str, v: Verb)
             vec![name_p, desc_p, ("labels", prop(List, "Labels to attach"))],
             vec!["name"],
             if ["message", "sms", "call", "conversation"].contains(&obj) {
-                Class::Communicates
+                Comm
             } else {
-                Class::Reversible
+                Rev
             },
         ),
         Verb::Update => (
@@ -886,12 +891,12 @@ fn fill_tool(group: &str, blurb: &str, flag: char, obj: &str, ja: &str, v: Verb)
                 ("status", prop(Enum(&["active", "archived"]), "New status")),
             ],
             vec!["id"],
-            Class::Reversible,
+            Rev,
         ),
         Verb::Delete => (
             vec![id, ("reason", prop(Str, "Why it is removed (audit log)"))],
             vec!["id"],
-            Class::Irreversible,
+            Irr,
         ),
         Verb::Search => (
             vec![
@@ -902,38 +907,49 @@ fn fill_tool(group: &str, blurb: &str, flag: char, obj: &str, ja: &str, v: Verb)
             Class::Read,
         ),
     };
-    Tool {
-        name: format!("mcp__{group}__{name}"),
-        group: group.into(),
-        description: format!("{short}\nPart of the {group} server ({blurb})."),
-        schema: schema(props, req),
-        exposure: Exposure::Deferred,
+    (
+        Tool {
+            name: format!("mcp__{group}__{name}"),
+            group: group.into(),
+            description: format!("{short}\nPart of the {group} server ({blurb})."),
+            schema: schema(props, req),
+            exposure: Exposure::Deferred,
+        },
         class,
-    }
+    )
 }
 
 pub struct Generated {
     pub groups: Vec<(String, String)>,
     pub tools: Vec<Tool>,
+    /// The bench's class per tool name: the v2 catalog Tool no longer carries one, but scoring
+    /// needs Read vs write.
+    pub classes: BTreeMap<String, Class>,
 }
 
 /// `size` tools (at least the first `size` core tools, at most core + all generated).
 pub fn generate(size: usize) -> Generated {
-    let mut tools: Vec<Tool> = CORE.iter().take(size).map(core_tool).collect();
+    let mut tools: Vec<Tool> = Vec::new();
+    let mut classes = BTreeMap::new();
+    for k in CORE.iter().take(size) {
+        let (t, c) = core_tool(k);
+        classes.insert(t.name.clone(), c);
+        tools.push(t);
+    }
     let taken: std::collections::BTreeSet<String> = CORE
         .iter()
         .map(|k| format!("mcp__{}__{}", k.group, k.name))
         .collect();
-    let mut queues: Vec<std::vec::IntoIter<Tool>> = FAMILIES
+    let mut queues: Vec<std::vec::IntoIter<(Tool, Class)>> = FAMILIES
         .iter()
         .map(|(g, blurb, flag, objs)| {
             let mut out = Vec::new();
             for item in objs.split(',') {
                 let (obj, ja) = item.split_once(':').unwrap_or((item, ""));
                 for v in VERBS {
-                    let t = fill_tool(g, blurb, *flag, obj, ja, v);
+                    let (t, c) = fill_tool(g, blurb, *flag, obj, ja, v);
                     if !taken.contains(&t.name) {
-                        out.push(t);
+                        out.push((t, c));
                     }
                 }
             }
@@ -946,7 +962,10 @@ pub fn generate(size: usize) -> Generated {
             if tools.len() >= size {
                 break 'fill;
             }
-            tools.extend(q.next());
+            if let Some((t, c)) = q.next() {
+                classes.insert(t.name.clone(), c);
+                tools.push(t);
+            }
         }
         if tools.len() == before {
             break;
@@ -958,7 +977,11 @@ pub fn generate(size: usize) -> Generated {
         .filter(|f| used.contains(f.0))
         .map(|f| (f.0.to_owned(), f.1.to_owned()))
         .collect();
-    Generated { groups, tools }
+    Generated {
+        groups,
+        tools,
+        classes,
+    }
 }
 
 #[cfg(test)]
@@ -1085,7 +1108,7 @@ pub fn canned(t: &Tool, args: &Value) -> String {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
     use super::*;
-    use log10_kernel::catalog::validate;
+    use log10_host::catalog::validate;
     use std::collections::BTreeSet;
 
     #[test]

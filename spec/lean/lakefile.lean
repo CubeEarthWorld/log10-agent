@@ -1,7 +1,7 @@
 import Lake
 open Lake DSL
 
-/-! Lean model of crates/log10-kernel (spec/design.md §5, spec/workplan.md W14).
+/-! Lean model of crates/log10-kernel (spec/v2/design.md §6, spec/v2/workplan.md L1).
 
 `Log10` holds the model and the frozen statements: warnings are errors there.
 `Log10Proofs` holds the proofs: `sorry` stays a warning so the proving loop can build while

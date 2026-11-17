@@ -1,0 +1,5 @@
+error[E0451]: field `model` of struct `Reviewer` is private
+ --> tests/ui/fail_reviewer_literal.rs:5:25
+  |
+5 |     let _r = Reviewer { model: "m".into() };
+  |                         ^^^^^ private field

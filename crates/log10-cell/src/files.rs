@@ -238,7 +238,7 @@ mod tests {
         std::fs::create_dir_all(d.path().join("sub")).expect("d");
         std::fs::write(d.path().join("a.txt"), "x").expect("w");
         let o = call(&t, "read", json!({"path": "."})).await.model;
-        assert_eq!(o, "a.txt\nsub/");
+        assert_eq!(o, ".log10/\na.txt\nsub/");
         let big = d.path().join("big");
         std::fs::create_dir_all(&big).expect("d");
         for i in 0..205 {

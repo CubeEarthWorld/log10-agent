@@ -1,0 +1,16 @@
+[package]
+name = "g0-web"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Variant A, the page: Dioxus compiled to wasm32-unknown-unknown, running inside the webview.
+[dependencies]
+g0-ui = { path = "../ui", features = ["view"] }
+dioxus = { workspace = true, features = ["web"] }
+serde_json.workspace = true
+serde.workspace = true
+futures-channel = "0.3"
+futures-util = { version = "0.3", default-features = false }
+# Pinned to the wasm-bindgen CLI already on this machine (~/.dx/tools/wasm-bindgen-0.2.129).
+wasm-bindgen = "=0.2.129"

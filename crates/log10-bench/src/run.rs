@@ -17,7 +17,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-pub const HELP: &str = "log10-bench run --size 30|300|1000|all --arm direct|deferred|groups|all --tasks all|single|two|none|ID,ID \\\n  --out DIR [--model ID] [--format chat|anthropic|responses] [--scripted [follow|confused|no-search]] \\\n  [--index-budget BYTES] [--price IN,CACHED,OUT] [--effort E] [--rounds N]\n\n\
+pub const HELP: &str = "log10-bench run --size 30|300|1000|all --arm direct|deferred|auto|all --tasks all|single|two|none|ID,ID \\\n  --out DIR [--model ID] [--format chat|anthropic|responses] [--scripted [follow|confused|no-search]] \\\n  [--price IN,CACHED,OUT] [--effort E] [--rounds N]\n\n\
 Provider: LOG10_PROVIDER, LOG10_BASE_URL, LOG10_MODEL, LOG10_API_KEY_ENV (as log10). The key is\nread from the variable that names, at send time, and is never printed or stored.\n";
 
 pub struct Opts {
@@ -27,7 +27,6 @@ pub struct Opts {
     pub model: Option<String>,
     pub out: PathBuf,
     pub scripted: Option<Variant>,
-    pub index_budget: usize,
     pub price: Price,
     pub formats: Vec<Format>,
     pub effort: Option<String>,
@@ -50,16 +49,7 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
         args,
         &[],
         &[
-            "size",
-            "arm",
-            "tasks",
-            "model",
-            "out",
-            "scripted",
-            "index-budget",
-            "price",
-            "format",
-            "effort",
+            "size", "arm", "tasks", "model", "out", "scripted", "price", "format", "effort",
             "rounds",
         ],
     )?;
@@ -78,8 +68,8 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
         model: a.get("model").map(Into::into),
         out: a.get("out").ok_or("--out DIR is required")?.into(),
         scripted: a.get("scripted").map(Variant::parse).transpose()?,
-        index_budget: a.num("index-budget", log10_kernel::catalog::INDEX_BUDGET)?,
-        price: Price::parse(a.or("price", "1.0,0.1,4.0"))?,
+        // meta/muse-ember's list price, the same as `coding`'s default.
+        price: Price::parse(a.or("price", "0.10,0.004,0.50"))?,
         formats: formats(a.or("format", "chat"))?,
         effort: a.get("effort").map(Into::into),
         rounds: a
@@ -142,7 +132,7 @@ fn row(f: Format, w: &World, t: &Task, tr: &Trace, model: &str, price: &Price) -
         cost: price.cost(unc, cached, written, out),
         first_request_bytes: tr.requests.first().map_or(0, |r| r.bytes),
         bytes_per_request: bytes / tr.requests.len().max(1),
-        tools_stable: tr.requests.iter().all(|r| r.tools_same),
+        tools_stable: tr.tools_stable,
         index_tier: w.tier.name().into(),
         tool_count: w.tools,
         error: tr.error.clone(),
@@ -173,6 +163,7 @@ async fn run_cell<M: Model>(
             model: c.name.into(),
             effort: c.o.effort.clone(),
             max_output: None,
+            provider: None,
         },
     };
     for t in tasks {
@@ -241,7 +232,7 @@ pub fn execute(o: &Opts) -> Result<(Vec<Row>, String), String> {
         }
         for &size in &o.sizes {
             for &arm in &o.arms {
-                let w = match World::build(size, arm, f, o.index_budget) {
+                let w = match World::build(size, arm, f) {
                     Ok(w) => w,
                     Err(e) => return Err(format!("size {size}: {e}")),
                 };
@@ -311,7 +302,6 @@ mod tests {
             out: std::env::temp_dir()
                 .join(format!("log10-bench-test-{dir}-{}", std::process::id())),
             scripted: Some(v),
-            index_budget: 2000,
             price: Price(1.0, 0.1, 4.0),
             formats: vec![f],
             effort: None,
@@ -323,7 +313,7 @@ mod tests {
     fn scripted_follow_solves_every_task_in_every_arm_and_format() {
         for f in [Format::Chat, Format::Anthropic] {
             for size in [30, 300, 1000] {
-                for arm in [Arm::Direct, Arm::Deferred, Arm::Groups, Arm::Auto] {
+                for arm in [Arm::Direct, Arm::Deferred, Arm::Auto] {
                     let o = opts(size, arm, f, Variant::Follow, "all", "all");
                     let (rows, _) = execute(&o).unwrap();
                     let bad: Vec<_> = rows
@@ -357,11 +347,7 @@ mod tests {
             "deferred prefix is far smaller"
         );
         assert!(s.input_cached > 0 && s.input_uncached > 0 && s.output > 0);
-        let g = get(Arm::Groups, Variant::Follow);
-        assert_eq!(
-            (g.rounds, g.searches, g.index_tier.as_str()),
-            (4, 2, "counts")
-        );
+        assert_eq!(s.index_tier, "described");
         let c = get(Arm::Deferred, Variant::BadSearch);
         assert!(!c.solved);
         assert_eq!(c.fail.as_deref(), Some("searched_wrong_words"));
@@ -403,5 +389,23 @@ mod tests {
         std::fs::remove_dir_all(&o.out).ok();
         assert_eq!(jsonl.lines().count(), 3, "meta + 2 results");
         assert!(summ == text && !jsonl.contains("sk-") && !summ.contains("sk-"));
+    }
+
+    #[test]
+    fn round_limit_keeps_tools_stable_true() {
+        let mut o = opts(
+            30,
+            Arm::Deferred,
+            Format::Chat,
+            Variant::Follow,
+            "s09",
+            "round-limit",
+        );
+        o.rounds = Some(2);
+        let (rows, _) = execute(&o).unwrap();
+        std::fs::remove_dir_all(&o.out).ok();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].fail.as_deref(), Some("round_limit"));
+        assert!(rows[0].tools_stable);
     }
 }

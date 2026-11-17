@@ -1,0 +1,26 @@
+error[E0624]: associated function `mint` is private
+ --> tests/ui/fail_grant_mint.rs:9:21
+  |
+9 |     let _g = Grant::mint(&s);
+  |                     ^^^^ private associated function
+  |
+ ::: src/grant.rs
+  |
+  |     pub(crate) fn mint(s: &Subject, v: &Verdict) -> Self {
+  |     ---------------------------------------------------- private associated function defined here
+
+error[E0061]: this function takes 2 arguments but 1 argument was supplied
+ --> tests/ui/fail_grant_mint.rs:9:14
+  |
+9 |     let _g = Grant::mint(&s);
+  |              ^^^^^^^^^^^---- argument #2 of type `&Verdict` is missing
+  |
+note: associated function defined here
+ --> src/grant.rs
+  |
+  |     pub(crate) fn mint(s: &Subject, v: &Verdict) -> Self {
+  |                   ^^^^
+help: provide the argument
+  |
+9 |     let _g = Grant::mint(&s, /* &Verdict */);
+  |                            ++++++++++++++++

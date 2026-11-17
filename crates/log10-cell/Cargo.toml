@@ -10,13 +10,17 @@ rust-version.workspace = true
 
 [dependencies]
 serde_json.workspace = true
-tokio = { version = "1", default-features = false, features = ["rt", "process", "time", "io-util", "fs", "sync", "macros"] }
+blake3.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt", "process", "time", "io-util", "io-std", "fs", "sync", "macros", "net"] }
 ignore = "0.4"
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 similar = { version = "3", default-features = false, features = ["text"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

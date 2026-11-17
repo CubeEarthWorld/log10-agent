@@ -6,9 +6,12 @@
 
 use crate::fixtures::{self, Fixture};
 use crate::util::{Args, Ran, Usage, append_line, provider_from_env, run, shell_ok, write_file};
+use log10_host::shape::CUT;
+use log10_host::store::{FsStore, Store};
+use log10_proto::{Entry, Seq, SessionId};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -50,20 +53,25 @@ pub struct Req {
     pub reasoning: Option<u64>,
     /// (tool name, first 150 chars of the arguments) per call of the response.
     pub calls: Vec<(String, String)>,
+    /// Results of this response's calls that carry a cut note ([`log10_host::shape::CUT`]);
+    /// only the log10 harness can say (its session store holds the result text); `None` when it
+    /// could not be counted.
+    pub cut: Option<usize>,
 }
 
 fn cut(v: &Value) -> String {
     v.to_string().chars().take(150).collect()
 }
 
-/// `log10 exec --json` stdout: one JSON event per line; assistant entries carry usage + calls.
+/// `log10 exec --json` stdout: one proto Event JSON per line; the Turn entries (inside
+/// `Delta`/`Item` changes) carry usage + calls. The closing `TurnDone` carries no usage.
 pub fn parse_log10(stdout: &str) -> Vec<Req> {
     let mut out = Vec::new();
     for line in stdout.lines() {
         let Ok(d) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let Some(a) = d.pointer("/delta/change/entry/assistant") else {
+        let Some(a) = d.pointer("/delta/change/item/entry/turn") else {
             continue;
         };
         let n = |k: &str| {
@@ -77,12 +85,16 @@ pub fn parse_log10(stdout: &str) -> Vec<Req> {
             .into_iter()
             .flatten()
             .map(|c| {
+                // `args` is a JSON string on the wire; render it as the old `input` value was.
+                let args = c.get("args").and_then(Value::as_str).unwrap_or_default();
+                let v = serde_json::from_str::<Value>(args)
+                    .unwrap_or_else(|_| Value::String(args.to_owned()));
                 (
-                    c.get("name")
+                    c.get("tool")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned(),
-                    cut(c.get("input").unwrap_or(&Value::Null)),
+                    cut(&v),
                 )
             });
         out.push(Req {
@@ -92,6 +104,7 @@ pub fn parse_log10(stdout: &str) -> Vec<Req> {
             output: n("output"),
             reasoning: Some(n("reasoning")),
             calls: calls.collect(),
+            cut: None,
         });
     }
     out
@@ -138,6 +151,7 @@ pub fn parse_pi(files: &[String]) -> Vec<Req> {
                 output: n("output"),
                 reasoning: None,
                 calls: calls.collect(),
+                cut: None,
             });
         }
     }
@@ -167,6 +181,8 @@ pub struct Run {
     pub first_request_tokens: u64,
     pub per_request_input: Vec<u64>,
     pub calls: Vec<Vec<(String, String)>>,
+    /// Results cut by a limit; `None` for pi, whose result text this bench does not read.
+    pub cut_results: Option<usize>,
     pub error: Option<String>,
 }
 
@@ -214,6 +230,11 @@ pub fn metrics(
         first_request_tokens: per.first().copied().unwrap_or(0),
         per_request_input: per,
         calls: reqs.iter().map(|r| r.calls.clone()).collect(),
+        cut_results: if harness == "pi" {
+            None
+        } else {
+            reqs.iter().map(|r| r.cut).sum()
+        },
         error,
     }
 }
@@ -343,6 +364,8 @@ pub fn summary(runs: &[Run], calls: bool) -> String {
         line(&mut s, "TOTAL", h, v);
     }
     s.push_str(&resources(runs));
+    s.push_str(&call_dist(runs));
+    s.push_str(&round_trips(runs));
     if calls {
         for r in runs {
             writeln!(
@@ -366,12 +389,232 @@ pub fn summary(runs: &[Run], calls: bool) -> String {
     s
 }
 
+pub fn cell_shell(log10: &Path) -> &'static str {
+    let brush = if cfg!(windows) { "brush.exe" } else { "brush" };
+    let has_brush = |dir: &Path| dir.join("tools").join(brush).is_file();
+    let found = if log10.components().count() > 1 {
+        log10.parent().is_some_and(has_brush)
+    } else {
+        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| has_brush(&d)))
+    };
+    if found {
+        "bash"
+    } else if cfg!(windows) {
+        "non-bash"
+    } else {
+        "sh"
+    }
+}
+
+pub fn shell_banner(log10: &Path, runs: usize) -> String {
+    let shell = cell_shell(log10);
+    let mut s = format!("cell_shell={shell} runs={runs}\n");
+    if cfg!(windows) && shell != "bash" {
+        s.push_str("WARNING: Windows cell shell is not bash (tools\\brush.exe missing next to log10); copy m0\\tools\\bin to target\\release\\tools\n");
+    }
+    s
+}
+
+/// B1: calls per response, per harness: counts of responses with 0, 1, 2 and 3+ calls, the share
+/// of responses with at least 2, and (on the `t6` fixture, which needs four independent reads)
+/// the share of runs where one response carried at least 3 calls.
+/// shortcut: parallel groups actually run are not in the event stream (the Host derives them from
+/// declared touches), so only the calls per response are reported; add a Host event for the groups.
+pub fn call_dist(runs: &[Run]) -> String {
+    let mut s = String::from("\ncalls per response (B1)\n");
+    writeln!(
+        s,
+        "{:<6} {:>6} {:>6} {:>6} {:>6} {:>8} {:>16}",
+        "harn.", "0", "1", "2", "3+", ">=2 %", "t6 one-resp >=3"
+    )
+    .ok();
+    let mut hs: BTreeMap<&str, Vec<&Run>> = BTreeMap::new();
+    for r in runs {
+        hs.entry(r.harness.as_str()).or_default().push(r);
+    }
+    for (h, v) in &hs {
+        let mut b = [0usize; 4];
+        for n in v.iter().flat_map(|r| r.calls.iter().map(Vec::len)) {
+            if let Some(c) = b.get_mut(n.min(3)) {
+                *c += 1;
+            }
+        }
+        let total: usize = b.iter().sum();
+        let t6: Vec<&&Run> = v.iter().filter(|r| r.task == "t6").collect();
+        let bundled = t6
+            .iter()
+            .filter(|r| r.calls.iter().any(|c| c.len() >= 3))
+            .count();
+        let t6s = if t6.is_empty() {
+            "n/a".to_owned()
+        } else {
+            format!("{bundled}/{}", t6.len())
+        };
+        writeln!(
+            s,
+            "{h:<6} {:>6} {:>6} {:>6} {:>6} {:>8.1} {t6s:>16}",
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            100.0 * (b[2] + b[3]) as f64 / total.max(1) as f64
+        )
+        .ok();
+    }
+    s
+}
+
+fn is_change(tool: &str) -> bool {
+    matches!(tool, "write" | "edit")
+}
+
+/// Q6, per harness: the mean number of requests before the first response that writes or edits
+/// (over the runs that did), the results cut by a limit (`n/a` for pi), and the share of
+/// write/edit calls with a `bash` call after them in the same response (a change sent together
+/// with the command that checks it).
+pub fn round_trips(runs: &[Run]) -> String {
+    let mut s = String::from(
+        "
+round trips (Q6)
+",
+    );
+    writeln!(
+        s,
+        "{:<6} {:>10} {:>5} {:>13}",
+        "harn.", "first_chg", "cut", "chg+bash %"
+    )
+    .ok();
+    let mut hs: BTreeMap<&str, Vec<&Run>> = BTreeMap::new();
+    for r in runs {
+        hs.entry(r.harness.as_str()).or_default().push(r);
+    }
+    for (h, v) in &hs {
+        let first: Vec<usize> = v
+            .iter()
+            .filter_map(|r| {
+                r.calls
+                    .iter()
+                    .position(|c| c.iter().any(|(n, _)| is_change(n)))
+            })
+            .collect();
+        let first = if first.is_empty() {
+            "n/a".to_owned()
+        } else {
+            format!(
+                "{:.1}",
+                first.iter().sum::<usize>() as f64 / first.len() as f64
+            )
+        };
+        let cut = if v.iter().all(|r| r.cut_results.is_none()) {
+            "n/a".to_owned()
+        } else {
+            v.iter()
+                .filter_map(|r| r.cut_results)
+                .sum::<usize>()
+                .to_string()
+        };
+        let (mut changes, mut checked) = (0usize, 0usize);
+        for c in v.iter().flat_map(|r| &r.calls) {
+            for (i, (n, _)) in c.iter().enumerate() {
+                if is_change(n) {
+                    changes += 1;
+                    checked += usize::from(c.iter().skip(i + 1).any(|(m, _)| m == "bash"));
+                }
+            }
+        }
+        let share = if changes == 0 {
+            "n/a".to_owned()
+        } else {
+            format!("{:.1}", 100.0 * checked as f64 / changes as f64)
+        };
+        writeln!(s, "{h:<6} {first:>10} {cut:>5} {share:>13}").ok();
+    }
+    s
+}
+
+/// The session a `log10 exec --json` stdout is about.
+fn session_of(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|l| {
+        let v: Value = serde_json::from_str(l).ok()?;
+        let s = v
+            .pointer("/delta/topic/session")
+            .or(v.pointer("/turn_done/session"))?;
+        s.as_str().map(str::to_owned)
+    })
+}
+
+/// Per response of the session in `home`'s store: how many of its results carry a cut note.
+fn cut_per_response(home: &Path, session: &str) -> Vec<usize> {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
+        return Vec::new();
+    };
+    rt.block_on(async {
+        let Ok(store) = FsStore::open(home.join("store")) else {
+            return Vec::new();
+        };
+        let Ok(entries) = store.read(&SessionId(session.into()), Seq(0)).await else {
+            return Vec::new();
+        };
+        let mut out: Vec<usize> = Vec::new();
+        let mut turn_of: HashMap<String, usize> = HashMap::new();
+        for e in &entries {
+            match e {
+                Entry::Turn { calls, .. } => {
+                    out.push(0);
+                    for c in calls {
+                        turn_of.insert(c.id.0.clone(), out.len() - 1);
+                    }
+                }
+                Entry::Result { call, body, .. } => {
+                    let cut = store
+                        .get_blob(body)
+                        .await
+                        .is_ok_and(|b| String::from_utf8_lossy(&b).contains(CUT));
+                    if let Some(n) = cut
+                        .then(|| turn_of.get(&call.0))
+                        .flatten()
+                        .and_then(|i| out.get_mut(*i))
+                    {
+                        *n += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    })
+}
+
 /// pi's custom-provider config. It holds the NAME of the key variable, never the key.
 pub fn pi_models_json(base_url: &str, model: &str, key_env: &str, price: &Price) -> String {
     let p = price.0;
-    json!({"providers": {"or": {"baseUrl": base_url, "api": "openai-completions", "apiKey": key_env,
-        "models": [{"id": model, "name": model, "reasoning": true, "input": ["text"], "contextWindow": 1048576, "maxTokens": 32000,
-        "cost": {"input": p[0], "output": p[3], "cacheRead": p[1], "cacheWrite": p[2]}}]}}})
+    let (api, url) = if base_url.contains("generativelanguage.googleapis.com") {
+        (
+            "google-generative-ai",
+            base_url
+                .trim_end_matches('/')
+                .strip_suffix("/openai")
+                .unwrap_or(base_url),
+        )
+    } else {
+        ("openai-completions", base_url)
+    };
+    let mut model_obj = json!({
+        "id": model, "name": model, "reasoning": true, "input": ["text"],
+        "contextWindow": 1048576, "maxTokens": 32000,
+        "cost": {"input": p[0], "output": p[3], "cacheRead": p[1], "cacheWrite": p[2]}
+    });
+    if let Ok(prov) = std::env::var("LOG10_OPENROUTER_PROVIDER")
+        && !prov.trim().is_empty()
+        && let Some(obj) = model_obj.as_object_mut()
+    {
+        obj.insert(
+            "compat".into(),
+            json!({"openRouterRouting": {"order": [prov.trim()], "allow_fallbacks": false}}),
+        );
+    }
+    json!({"providers": {"or": {"baseUrl": url, "api": api, "apiKey": key_env,
+        "models": [model_obj]}}})
     .to_string()
 }
 
@@ -391,6 +634,19 @@ pub struct Opts {
     pub calls: bool,
 }
 
+/// A bare command name as the first file of that name in `path`, so its location (the node
+/// script next to a `.cmd` shim) can be found; a name with a directory, or none found, stays.
+fn on_path(name: &str, path: Option<&std::ffi::OsStr>) -> PathBuf {
+    let bare = Path::new(name).components().count() == 1;
+    path.filter(|_| bare)
+        .and_then(|p| {
+            std::env::split_paths(p)
+                .map(|d| d.join(name))
+                .find(|f| f.is_file())
+        })
+        .unwrap_or_else(|| name.into())
+}
+
 pub fn parse(args: &[String]) -> Result<Opts, String> {
     let a = Args::parse(
         args,
@@ -405,9 +661,10 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
         out: std::path::absolute(a.get("out").ok_or("--out DIR is required")?)
             .map_err(|e| e.to_string())?,
         log10: a.or("log10", "log10").into(),
-        pi: a
-            .or("pi", if cfg!(windows) { "pi.cmd" } else { "pi" })
-            .into(),
+        pi: on_path(
+            a.or("pi", if cfg!(windows) { "pi.cmd" } else { "pi" }),
+            std::env::var_os("PATH").as_deref(),
+        ),
         harnesses: a
             .or("harness", "log10,pi")
             .split(',')
@@ -467,20 +724,40 @@ pub fn launch(
     prompt: &str,
 ) -> Result<(Ran, Vec<Req>), String> {
     std::fs::create_dir_all(aux).map_err(|e| e.to_string())?;
+    write_file(&aux.join("prompt.txt"), prompt, &o.key_env)?;
     match h {
         "log10" => {
             let home = aux.join("home");
             std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+            // The fixtures are throwaway copies: running them in mode full is the bench's
+            // consent, written as the operator's exec cap in this scratch home.
+            std::fs::write(
+                home.join("settings.json"),
+                r#"{"exec":{"mode":"full","approver":"none"}}"#,
+            )
+            .map_err(|e| e.to_string())?;
             let mut c = Command::new(&o.log10);
-            // The fixtures are throwaway copies: running them unconfined is the bench's consent.
-            c.args(["exec", "--json", "--no-sandbox", "--home"])
-                .arg(&home)
-                .arg("--workspace")
-                .arg(wd)
-                .args(["--model", &o.model, "--", prompt]);
+            c.args([
+                "exec", "--json", "--cell", "host", "--mode", "full", "--home",
+            ])
+            .arg(&home)
+            .arg("--workspace")
+            .arg(wd)
+            .args(["--model", &o.model])
+            .arg(prompt);
             offline(&mut c);
             let r = run(&mut c, o.timeout, &mut |_| {})?;
-            let reqs = parse_log10(&r.stdout);
+            write_file(&aux.join("stdout.jsonl"), &r.stdout, &o.key_env)?;
+            write_file(&aux.join("stderr.txt"), &r.stderr, &o.key_env)?;
+            let mut reqs = parse_log10(&r.stdout);
+            if let Some(id) = session_of(&r.stdout) {
+                let cuts = cut_per_response(&home, &id);
+                if cuts.len() == reqs.len() {
+                    for (q, c) in reqs.iter_mut().zip(cuts) {
+                        q.cut = Some(c);
+                    }
+                }
+            }
             Ok((r, reqs))
         }
         _ => {
@@ -609,11 +886,12 @@ pub fn execute(o: &Opts) -> Result<Vec<Run>, String> {
             }
         }
     }
-    write_file(
-        &o.out.join("summary.txt"),
-        &summary(&runs, o.calls),
-        &o.key_env,
-    )?;
+    let text = format!(
+        "{}{}",
+        shell_banner(&o.log10, o.runs),
+        summary(&runs, o.calls)
+    );
+    write_file(&o.out.join("summary.txt"), &text, &o.key_env)?;
     Ok(runs)
 }
 
@@ -621,7 +899,13 @@ pub fn main(args: &[String]) -> Result<i32, String> {
     let o = parse(args)?;
     let runs = execute(&o)?;
     let mut out = std::io::stdout().lock();
-    write!(out, "{}", summary(&runs, o.calls)).map_err(|e| e.to_string())?;
+    write!(
+        out,
+        "{}{}",
+        shell_banner(&o.log10, o.runs),
+        summary(&runs, o.calls)
+    )
+    .map_err(|e| e.to_string())?;
     Ok(0)
 }
 
@@ -630,9 +914,10 @@ pub fn main(args: &[String]) -> Result<i32, String> {
 mod tests {
     use super::*;
 
-    const L10: &str = r#"{"delta":{"change":{"entry":{"assistant":{"text":"","reasoning":[],"calls":[{"id":"1","name":"bash","input":{"command":"ls"}}],"usage":{"input":1087,"output":50,"cache_read":0,"cache_write":0,"reasoning":10},"model":"m"}}}}}
+    const L10: &str = r#"{"delta":{"topic":{"session":"s"},"seq":1,"change":{"item":{"seq":1,"entry":{"turn":{"text":"","reasoning":[],"calls":[{"id":"1","tool":"bash","args":"{\"command\":\"ls\"}"}],"usage":{"input":1087,"output":50,"cache_read":0,"cache_write":0,"reasoning":10},"model":"m"}}}}}}
 not json
-{"delta":{"change":{"entry":{"assistant":{"text":"done","reasoning":[],"calls":[],"usage":{"input":200,"output":30,"cache_read":1000,"cache_write":0,"reasoning":5},"model":"m"}}}}}"#;
+{"delta":{"topic":{"session":"s"},"seq":2,"change":{"item":{"seq":2,"entry":{"turn":{"text":"done","reasoning":[],"calls":[],"usage":{"input":200,"output":30,"cache_read":1000,"cache_write":0,"reasoning":5},"model":"m"}}}}}}
+{"turn_done":{"session":"s","outcome":"done"}}"#;
     const PI: &str = r#"{"type":"session"}
 {"type":"message","message":{"role":"user","content":[]}}
 {"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"x"},{"type":"toolCall","name":"edit","arguments":{"path":"a.py"}}],"usage":{"input":900,"cacheRead":100,"cacheWrite":0,"output":40,"cost":{"total":0.001}}}}"#;
@@ -679,6 +964,148 @@ not json
             metrics(("pi", "t1", 1), false, 1.0, &[], &Price::W8, None).reasoning,
             None
         );
+    }
+
+    #[test]
+    fn call_distribution() {
+        let c = |n: usize| Req {
+            calls: vec![("read".into(), String::new()); n],
+            ..Req::default()
+        };
+        let reqs = [c(1), c(3), c(0), c(2)];
+        let r = metrics(("log10", "t6", 1), true, 1.0, &reqs, &Price::W8, None);
+        let s = call_dist(&[r]);
+        let row = s.lines().find(|l| l.starts_with("log10")).unwrap();
+        let f: Vec<&str> = row.split_whitespace().collect();
+        assert_eq!(&f[1..6], ["1", "1", "1", "1", "50.0"], "{row}");
+        assert_eq!(f[6], "1/1");
+    }
+
+    #[test]
+    fn a_bare_pi_name_is_found_on_path_so_its_script_can_be_found() {
+        let d = std::env::temp_dir().join(format!("log10-pi-path-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("pi.cmd"), "").unwrap();
+        let path = std::env::join_paths([Path::new("nowhere"), d.as_path()]).unwrap();
+        assert_eq!(on_path("pi.cmd", Some(&path)), d.join("pi.cmd"));
+        assert_eq!(on_path("gone.cmd", Some(&path)), Path::new("gone.cmd"));
+        let given = d.join("x").join("pi.cmd");
+        assert_eq!(on_path(given.to_str().unwrap(), Some(&path)), given);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn round_trip_numbers_come_from_the_calls_and_the_session_store() {
+        let call = |names: &[&str], cut: usize| Req {
+            calls: names
+                .iter()
+                .map(|n| ((*n).to_owned(), String::new()))
+                .collect(),
+            cut: Some(cut),
+            ..Req::default()
+        };
+        // read | write+bash (checked) | edit, write, bash (both checked) | edit alone | done
+        let reqs = [
+            call(&["read"], 0),
+            call(&["write", "bash"], 1),
+            call(&["edit", "write", "bash"], 0),
+            call(&["edit"], 0),
+            call(&[], 0),
+        ];
+        let r = metrics(("log10", "t1", 1), true, 1.0, &reqs, &Price::W8, None);
+        assert_eq!(r.cut_results, Some(1));
+        let pi = metrics(("pi", "t1", 1), true, 1.0, &reqs, &Price::W8, None);
+        assert_eq!(pi.cut_results, None);
+        // A log10 run whose cut count was not determined is n/a, not 0.
+        let unknown = [Req::default()];
+        let u = metrics(("log10", "t1", 1), true, 1.0, &unknown, &Price::W8, None);
+        assert_eq!(u.cut_results, None);
+        let s = round_trips(&[r, pi]);
+        let row = |h: &str| -> Vec<String> {
+            let l = s.lines().find(|l| l.starts_with(h)).unwrap();
+            l.split_whitespace().skip(1).map(str::to_owned).collect()
+        };
+        // First change is the second response (one request before it); 3 of 4 changes checked.
+        assert_eq!(row("log10"), ["1.0", "1", "75.0"], "{s}");
+        assert_eq!(row("pi"), ["1.0", "n/a", "75.0"], "{s}");
+        assert_eq!(
+            round_trips(&[metrics(
+                ("log10", "t", 1),
+                false,
+                1.0,
+                &[],
+                &Price::W8,
+                None
+            )])
+            .lines()
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+            ["log10", "n/a", "0", "n/a"]
+        );
+    }
+
+    #[test]
+    fn cut_results_are_found_in_a_small_synthetic_session() {
+        use log10_proto::{Call, CallId, Json, Outcome, Usage};
+        let home = std::env::temp_dir().join(format!("log10-bench-cut-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let sid = SessionId("s".into());
+        rt.block_on(async {
+            let store = FsStore::open(home.join("store")).unwrap();
+            let turn = |ids: &[&str]| Entry::Turn {
+                text: String::new(),
+                reasoning: vec![],
+                calls: ids
+                    .iter()
+                    .map(|i| Call {
+                        id: CallId((*i).into()),
+                        tool: "bash".into(),
+                        args: Json("{}".into()),
+                    })
+                    .collect(),
+                usage: Usage::default(),
+                model: "m".into(),
+            };
+            let result = |id: &str, body| Entry::Result {
+                call: CallId(id.into()),
+                status: Outcome::Ok,
+                body,
+                display: None,
+                labels: Default::default(),
+                rules: vec![],
+            };
+            let cut = store
+                .put_blob(
+                    format!(
+                        "head
+[... 9{CUT}full output: x ...]
+tail"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let whole = store.put_blob(b"fine").await.unwrap();
+            for e in [
+                turn(&["a", "b"]),
+                result("a", cut),
+                result("b", whole),
+                turn(&["c"]),
+                result("c", cut),
+                turn(&[]),
+            ] {
+                store.append(&sid, &e).await.unwrap();
+            }
+        });
+        assert_eq!(cut_per_response(&home, "s"), [1, 1, 0]);
+        let out = r#"{"delta":{"topic":{"session":"s"},"seq":1}}"#;
+        assert_eq!(session_of(out).as_deref(), Some("s"));
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]

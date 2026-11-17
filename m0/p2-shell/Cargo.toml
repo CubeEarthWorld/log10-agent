@@ -1,0 +1,10 @@
+[package]
+name = "m0-shell"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "M0 prototype P2: runs a fixed set of agent-style shell commands inside the m0 AppContainer cell"
+
+[workspace]
+
+[dependencies]

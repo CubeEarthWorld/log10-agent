@@ -13,7 +13,6 @@ const WAIT_CAP: Duration = Duration::from_secs(120);
 pub type Sleep = Rc<dyn Fn(Duration) -> LocalBoxFuture<'static, ()>>;
 
 /// `Sleep` on tokio's timer (needs a tokio runtime with time enabled).
-#[cfg(feature = "native")]
 pub fn tokio_sleep() -> Sleep {
     Rc::new(|d| Box::pin(tokio::time::sleep(d)))
 }
@@ -28,7 +27,17 @@ pub async fn within<F: Future>(sleep: &Sleep, d: Duration, f: F) -> Option<F::Ou
 
 /// HTTP status -> retry class. `now` is only used for an HTTP-date `Retry-After`.
 pub fn classify(status: u16, retry_after: Option<&str>, now: SystemTime, body: &str) -> ModelError {
-    let snippet: String = body.chars().take(300).collect();
+    let mut snippet: String = body.chars().take(300).collect();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+        && let Some(raw) = v
+            .pointer("/error/metadata/raw")
+            .and_then(serde_json::Value::as_str)
+        && !raw.trim().is_empty()
+        && !snippet.contains(raw)
+    {
+        let cut: String = raw.chars().take(200).collect();
+        snippet.push_str(&format!(" [raw: {cut}]"));
+    }
     let after = retry_after.and_then(|v| parse_retry_after(v, now));
     match status {
         429 | 503 | 529 => ModelError::RateLimited { retry_after: after },

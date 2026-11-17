@@ -1,0 +1,34 @@
+[package]
+name = "log10-browser"
+version = "0.1.0"
+description = "log10 browser extension: the `browser` tool, the engine port, and the CDP engine"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+# The engine is its own executable: `log10` links only the tool and the port (design §3.2).
+[[bin]]
+name = "log10-browser-cdp"
+path = "src/bin/cdp/main.rs"
+
+[dependencies]
+log10-proto = { path = "../log10-proto" }
+log10-kernel = { path = "../log10-kernel" }
+log10-host = { path = "../log10-host" }
+log10-cell = { path = "../log10-cell" }
+futures-util = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["sync", "rt", "macros", "time", "io-util", "fs", "net"] }
+# Engine only (the bin): a blocking WebSocket client for the browser's DevTools endpoint.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync", "time", "net", "io-util"] }
+log10-kernel = { path = "../log10-kernel", features = ["test-seal"] }
+tempfile = "3"
+
+[lints]
+workspace = true

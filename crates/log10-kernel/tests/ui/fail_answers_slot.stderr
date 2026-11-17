@@ -1,0 +1,10 @@
+error[E0616]: field `answers` of struct `Rules` is private
+ --> tests/ui/fail_answers_slot.rs:7:11
+  |
+7 |     rules.answers.push(Rule {
+  |           ^^^^^^^ private field
+  |
+help: a method `answers` also exists, call it with parentheses
+  |
+7 |     rules.answers().push(Rule {
+  |                  ++

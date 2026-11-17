@@ -1,7 +1,7 @@
 [package]
 name = "log10-proto"
 version = "0.1.0"
-description = "log10 protocol: commands and events between Front and Host"
+description = "log10 protocol: entries, rules, tool specs, commands and events. Types only"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -10,6 +10,8 @@ rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true
 
 [lints]

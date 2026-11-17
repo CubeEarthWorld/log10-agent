@@ -2,7 +2,7 @@
 
 use super::{Event, Format, Stop};
 use crate::error::ModelError;
-use log10_kernel::entry::{Call, Usage};
+use log10_proto::{Call, CallId, Json, Usage};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -18,10 +18,17 @@ fn retry(m: impl Into<String>) -> ModelError {
     ModelError::Retryable(m.into())
 }
 
-/// A provider error object (`type`/`code` + `message`) classified like an HTTP status.
+/// A provider error object (`type`/`code` + `message` + optional OpenRouter `metadata.raw`)
+/// classified like an HTTP status.
 fn api_error(e: &Value) -> ModelError {
     let code = format!("{}{}", str_of(e, "type"), str_of(e, "code"));
-    let msg = str_of(e, "message").chars().take(200).collect::<String>();
+    let mut msg = str_of(e, "message").chars().take(200).collect::<String>();
+    if let Some(raw) = e.pointer("/metadata/raw").and_then(Value::as_str)
+        && !raw.trim().is_empty()
+    {
+        let cut: String = raw.chars().take(200).collect();
+        msg.push_str(&format!(" [raw: {cut}]"));
+    }
     if super::retry::is_context_length(&format!("{code} {msg}")) {
         ModelError::ContextLength(msg)
     } else if code.contains("rate_limit") {
@@ -38,6 +45,28 @@ fn arguments(raw: &str) -> Result<Value, ModelError> {
         return Ok(json!({}));
     }
     serde_json::from_str(raw).map_err(|_| retry("tool call arguments are not valid JSON"))
+}
+
+/// A call's arguments as sent on. Arguments that are not JSON are kept as they came only when
+/// the answer may have been cut at the output limit (`cut`, or not yet known): the Host tells
+/// the model so instead of asking again for the same cut answer. `bad` marks such a call.
+fn args_of(raw: &str, cut: bool, bad: &mut bool) -> Result<Json, ModelError> {
+    match arguments(raw) {
+        Ok(v) => Ok(Json(v.to_string())),
+        Err(_) if cut => {
+            *bad = true;
+            Ok(Json(raw.to_owned()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// A call that was kept with broken arguments is an error unless the answer did stop at the limit.
+fn check_cut(bad: bool, stop: Stop) -> Result<(), ModelError> {
+    if bad && stop != Stop::MaxTokens {
+        return Err(retry("tool call arguments are not valid JSON"));
+    }
+    Ok(())
 }
 
 fn done(usage: Usage, stop: Stop, out: &mut Vec<Event>) {
@@ -65,6 +94,7 @@ struct Anth {
     usage: Usage,
     stop: Option<Stop>,
     finished: bool,
+    bad: bool,
 }
 
 impl Anth {
@@ -79,6 +109,7 @@ impl Anth {
                     cache_read: num(u, "cache_read_input_tokens"),
                     cache_write: num(u, "cache_creation_input_tokens"),
                     reasoning: 0,
+                    cost_micros: 0,
                 };
             }
             "content_block_start" => {
@@ -124,10 +155,11 @@ impl Anth {
                     json!({"type": "thinking", "thinking": text, "signature": sig}).to_string(),
                 )),
                 Some(Blk::Redacted(b)) => out.push(Event::Reasoning(b.to_string())),
+                // The stop reason comes after the block: keep it, judge at `message_stop`.
                 Some(Blk::Tool { id, name, json }) => out.push(Event::Call(Call {
-                    id,
-                    name,
-                    input: arguments(&json)?,
+                    id: CallId(id),
+                    tool: name,
+                    args: args_of(&json, true, &mut self.bad)?,
                 })),
                 _ => {}
             },
@@ -145,7 +177,9 @@ impl Anth {
             }
             "message_stop" => {
                 self.finished = true;
-                done(self.usage, self.stop.unwrap_or(Stop::EndTurn), out);
+                let stop = self.stop.unwrap_or(Stop::EndTurn);
+                check_cut(self.bad, stop)?;
+                done(self.usage, stop, out);
             }
             "error" => return Err(api_error(v.get("error").unwrap_or(v))),
             _ => {}
@@ -157,7 +191,7 @@ impl Anth {
 #[derive(Default)]
 struct Chat {
     reasoning: String,
-    calls: BTreeMap<u64, (String, String, String)>,
+    calls: BTreeMap<u64, (String, String, String, Option<Value>)>,
     usage: Option<Usage>,
     stop: Option<Stop>,
     flushed: bool,
@@ -200,6 +234,7 @@ impl Chat {
                 cache_read: hit,
                 cache_write: 0,
                 reasoning: reasoned,
+                cost_micros: 0,
             };
             self.usage = Some(usage);
         }
@@ -227,6 +262,11 @@ impl Chat {
             }
             e.1.push_str(str_of(f, "name"));
             e.2.push_str(str_of(f, "arguments"));
+            if let Some(ec) = tc.get("extra_content")
+                && !ec.is_null()
+            {
+                e.3 = Some(ec.clone());
+            }
         }
         if let Some(r) = ch.get("finish_reason").and_then(Value::as_str) {
             self.stop = Some(match r {
@@ -241,11 +281,18 @@ impl Chat {
     }
 
     fn flush_calls(&mut self, out: &mut Vec<Event>) -> Result<(), ModelError> {
-        for (id, name, raw) in std::mem::take(&mut self.calls).into_values() {
+        let cut = self.stop == Some(Stop::MaxTokens);
+        let mut bad = false;
+        for (id, name, raw, extra) in std::mem::take(&mut self.calls).into_values() {
+            if let Some(ec) = extra {
+                out.push(Event::Reasoning(
+                    json!({"tool_call_id": id, "extra_content": ec}).to_string(),
+                ));
+            }
             out.push(Event::Call(Call {
-                id,
-                name,
-                input: arguments(&raw)?,
+                id: CallId(id),
+                tool: name,
+                args: args_of(&raw, cut, &mut bad)?,
             }));
         }
         Ok(())
@@ -272,6 +319,7 @@ impl Chat {
 struct Resp {
     saw_call: bool,
     finished: bool,
+    bad: bool,
 }
 
 impl Resp {
@@ -285,9 +333,9 @@ impl Resp {
                     "function_call" => {
                         self.saw_call = true;
                         out.push(Event::Call(Call {
-                            id: str_of(it, "call_id").into(),
-                            name: str_of(it, "name").into(),
-                            input: arguments(str_of(it, "arguments"))?,
+                            id: CallId(str_of(it, "call_id").into()),
+                            tool: str_of(it, "name").into(),
+                            args: args_of(str_of(it, "arguments"), true, &mut self.bad)?,
                         }));
                     }
                     _ => {}
@@ -308,6 +356,7 @@ impl Resp {
                     reasoning: u
                         .get("output_tokens_details")
                         .map_or(0, |d| num(d, "reasoning_tokens")),
+                    cost_micros: 0,
                 };
                 let stop = if t == "response.incomplete" {
                     Stop::MaxTokens
@@ -316,6 +365,7 @@ impl Resp {
                 } else {
                     Stop::EndTurn
                 };
+                check_cut(self.bad, stop)?;
                 done(usage, stop, out);
             }
             "response.failed" => {

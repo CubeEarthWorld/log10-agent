@@ -1,0 +1,5 @@
+error[E0599]: no associated function or constant named `default` found for struct `Grant` in the current scope
+ --> tests/ui/fail_grant_default.rs:5:21
+  |
+5 |     let _a = Grant::default();
+  |                     ^^^^^^^ associated function or constant not found in `Grant`

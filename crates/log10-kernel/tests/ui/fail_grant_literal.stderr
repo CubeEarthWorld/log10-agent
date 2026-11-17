@@ -1,0 +1,15 @@
+error: cannot construct `Grant` with struct literal syntax due to private fields
+ --> tests/ui/fail_grant_literal.rs:7:14
+  |
+7 |     let _g = Grant { tool: "fetch".into(), touch, args: [0; 32] };
+  |              ^^^^^   --------------------  -----  ------------- private field
+  |                      |                     |
+  |                      |                     private field
+  |                      private field
+  |
+  = note: ...and other private field `rules` that was not provided
+help: you might have meant to use the `mint` associated function
+  |
+7 -     let _g = Grant { tool: "fetch".into(), touch, args: [0; 32] };
+7 +     let _g = Grant::mint(_, _);
+  |

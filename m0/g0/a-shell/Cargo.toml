@@ -1,0 +1,12 @@
+[package]
+name = "g0-a"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Variant A, the shell: window, assets, CSP, and a JSON pipe. No Dioxus, no VirtualDom.
+[dependencies]
+g0-ui = { path = "../ui" }
+serde_json.workspace = true
+tao = { version = "0.37", default-features = false, features = ["rwh_06"] }
+wry = "0.57"

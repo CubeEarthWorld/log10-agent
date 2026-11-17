@@ -1,0 +1,18 @@
+### [[ ]] pattern + arrays
++ m 3 b
+[[ abc == a* ]] && printf 'm '; a=(a b c); echo ${#a[@]} ${a[1]}
+### set -euo pipefail
++ rc=1
+(set -euo pipefail; false | true; echo notreached); echo rc=$?
+### /tmp path
++ hi
+echo hi > /tmp/m0x.txt && cat /tmp/m0x.txt
+### pwd style
++ pwd=
+echo pwd=$(pwd)
+### unix path to file
++ [package]
+head -n 1 ./Cargo.toml && cat "$PWD/Cargo.toml" | head -n 1
+### rm -rf with glob + ls -la
++ total
+mkdir -p tmpd && touch tmpd/a.log tmpd/b.log && rm -f tmpd/*.log && ls -la tmpd && rmdir tmpd

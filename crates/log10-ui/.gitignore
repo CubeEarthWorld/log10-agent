@@ -1,0 +1,2 @@
+# scripts/build-ui.ps1 output; the shell embeds it.
+/dist/

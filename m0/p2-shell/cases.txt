@@ -1,0 +1,100 @@
+### pipe + tr
++ HELLO
+echo hello | tr a-z A-Z
+### && ||
++ yes
++ no
+true && echo yes || echo bad; false && echo bad || echo no
+### exit code $?
++ code=3
+(exit 3); echo code=$?
+### glob src/*.rs
++ src/main.rs
+ls src/*.rs
+### glob in echo
++ Cargo.toml
+echo *.toml
+### heredoc cat > file, wc -l <
++ 3
+cat <<EOF > f.txt
+line1
+line2
+line3
+EOF
+wc -l < f.txt
+### grep -rn
++ src/main.rs:1:
+grep -rn "itoa" src
+### sed -n 2p
++ line2
+- line1
+printf 'line1\nline2\nline3\n' > f.txt && sed -n '2p' f.txt
+### sed -i
++ LINE1
+printf 'line1\nline2\n' > f.txt && sed -i 's/line1/LINE1/' f.txt && head -n 1 f.txt
+### find -name
++ ./src/main.rs
+- target
+find . -name "*.rs" -not -path "./target/*" -not -path "./.cell/*"
+### wc -l file
++ 7 Cargo.toml
+wc -l Cargo.toml
+### head / tail
++ first=a
++ last=c
+printf 'a\nb\nc\n' > f.txt; echo first=$(head -n 1 f.txt) last=$(tail -n 1 f.txt)
+### $(...) and $((..))
++ nested 3
+echo "$(echo nested) $((1+2))"
+### quoting
++ [a b] [$x] [it's]
+x='a b'; echo "[$x]" '[$x]' "[it's]"
+### for loop
++ 123
+for i in 1 2 3; do printf %s $i; done; echo
+### if [ -f ]
++ file dir
+if [ -f Cargo.toml ]; then printf 'file '; fi; [ -d src ] && echo dir
+### sort | uniq -c
++ 2 b
+printf 'b\na\nb\n' | sort | uniq -c
+### mkdir -p, touch, rm -rf
++ x
+- No such file
+mkdir -p d/e && touch d/e/x && ls d/e && rm -rf d && ls d 2>/dev/null || true
+### xargs
++ a b
+printf 'a\nb\n' | xargs echo
+### xargs external wc
++ 7 Cargo.toml
+echo Cargo.toml | xargs wc -l
+### find -exec
++ [package]
+find . -name Cargo.toml -maxdepth 1 -exec head -n 1 {} \;
+### stderr redirect 2>&1
++ nonexist
+ls nonexist 2>&1 | head -n 1
+### export + env
++ FOO=bar
+export FOO=bar; env | grep '^FOO='
+### cd and pwd
++ src
+cd src && pwd
+### function + local
++ hi bob
+greet() { local n=$1; echo "hi $n"; }; greet bob
+### python -c
++ 42
+python -c "print(6*7)"
+### node -e
++ 2
+node -e "console.log(1+1)"
+### git status
++ ?? f.txt
+git status --short
+### cargo test
++ test result: ok. 1 passed
+cargo test 2>&1 | tail -n 3
+### cargo build error exit code
++ status=101
+cargo build --bin nope >/dev/null 2>&1; echo status=$?

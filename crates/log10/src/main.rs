@@ -1,27 +1,29 @@
-//! log10 command line (redesign). See spec/design.md §3.8 and spec/workplan.md W7.
+//! log10 command line (redesign). See spec/v2/design.md §3.2, §3.5, §3.8: `exec`, the resident
+//! `serve`, `doctor`, `ext`, and the `--role cell-exec` executor entry.
 #![forbid(unsafe_code)]
 
 mod args;
 mod exec;
+mod ext_cmd;
+mod mcp;
+mod notify;
 mod tui;
 
-use args::{Cmd, Exec};
-use log10_host::actor::{HostCfg, start_tools};
+use args::{Cmd, Serve};
+use log10_host::Host;
 use log10_host::config::{self, ConfiguredModel, ProviderConfig};
-use log10_host::local_cell::LocalCell;
-use log10_host::model::Format;
-use log10_host::store::FsStore;
-use log10_host::transport::serve_stdio;
-use std::io::{IsTerminal, Write};
+use log10_host::roles::Loaded;
+use log10_host::store::{FsStore, Store};
+use log10_host::tool::{Extension, FsHome};
+use log10_kernel::seal::Seal;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use tokio::sync::mpsc::unbounded_channel;
 
 /// Provider settings: environment variables over `home/config.json`. The key itself is read at
 /// send time (from `cfg.api_key_env`, or the key file `key` names) and is never stored or printed.
 struct Provider {
-    format: Format,
     cfg: ProviderConfig,
     effort: Option<String>,
     home: Option<PathBuf>,
@@ -34,17 +36,14 @@ fn var(name: &str) -> Option<String> {
 
 impl Provider {
     fn model(self) -> Result<ConfiguredModel, String> {
-        let m = ConfiguredModel::new(self.cfg);
+        let mut m = ConfiguredModel::new(self.cfg);
+        if let Some(h) = &self.home {
+            m = m.with_providers(h)?;
+        }
         match (self.home, self.key) {
             (Some(h), Some(id)) => m.with_key_file(&h, &id),
             _ => Ok(m),
         }
-    }
-
-    fn params(&self) -> log10_host::session::Params {
-        let mut p = exec::params(&self.cfg.model, window());
-        p.settings.effort.clone_from(&self.effort);
-        p
     }
 }
 
@@ -63,15 +62,14 @@ fn provider_in(
         "set LOG10_PROVIDER (or \"provider\" in config.json) to anthropic, openai-chat or openai-responses",
     )?;
     let openai = "https://api.openai.com/v1";
-    let (format, name, base, key) = match kind.as_str() {
+    let (name, base, key) = match kind.as_str() {
         "anthropic" => (
-            Format::Anthropic,
             "anthropic",
             "https://api.anthropic.com/v1",
             "ANTHROPIC_API_KEY",
         ),
-        "openai-chat" => (Format::Chat, "chat", openai, "OPENAI_API_KEY"),
-        "openai-responses" => (Format::Responses, "responses", openai, "OPENAI_API_KEY"),
+        "openai-chat" => ("chat", openai, "OPENAI_API_KEY"),
+        "openai-responses" => ("responses", openai, "OPENAI_API_KEY"),
         k => return Err(format!("unknown provider `{k}`")),
     };
     let model = model
@@ -91,7 +89,6 @@ fn provider_in(
         api_key_env: env_key.or(file.api_key_env).unwrap_or_else(|| key.into()),
     };
     Ok(Provider {
-        format,
         cfg,
         effort: var("LOG10_EFFORT").or(file.effort),
         home: home.map(Path::to_path_buf),
@@ -121,10 +118,144 @@ fn default_home(windows: bool, env: &dyn Fn(&str) -> Option<String>) -> Option<P
     base.map(|b| b.join("log10-agent"))
 }
 
-fn window() -> u64 {
-    var("LOG10_WINDOW")
-        .and_then(|w| w.parse().ok())
-        .unwrap_or(200_000)
+/// The session logs live under `home/store`; the home itself holds the settings files.
+fn store(home: &Path) -> Result<FsStore, String> {
+    FsStore::open(home.join("store")).map_err(|e| e.to_string())
+}
+
+/// Bound extensions that need the `Host` after construction (`agents`, `schedule`, `recall`,
+/// `lead`) and background tasks for the resident `serve`.
+pub(crate) struct Wiring<S: Store + 'static, M: log10_host::model::Model + 'static> {
+    agents: log10_ext::agents::Agents<S, M>,
+    schedules: log10_ext::schedule::Schedules<S, M>,
+    recall: log10_ext::recall::Recall<S, M>,
+    lead: log10_ext::lead::Lead<S, M>,
+    browser: Option<Rc<log10_browser::Browser>>,
+}
+
+impl<S: Store + 'static, M: log10_host::model::Model + 'static> Wiring<S, M> {
+    pub(crate) fn bind(&self, host: &Rc<Host<S, M>>) {
+        self.agents.bind(host);
+        self.schedules.bind(host);
+        self.recall.bind(host);
+        self.lead.bind(host);
+        if let Some(b) = &self.browser {
+            b.bind(Rc::new(log10_browser::HostGate(Rc::downgrade(host))));
+        }
+    }
+
+    pub(crate) fn spawn_resident(&self) {
+        let s = self.schedules.clone();
+        tokio::task::spawn_local(async move { s.serve().await });
+        let l = self.lead.clone();
+        tokio::task::spawn_local(async move {
+            drop(l.resume().await);
+            drop(l.serve().await);
+        });
+    }
+}
+
+/// The extensions this build registers and the roles (data in the home, with `general`, `code`
+/// and `lead` built in) that choose among them.
+async fn setup<S: Store + 'static, M: log10_host::model::Model + 'static>(
+    home: &Path,
+    cell: mcp::CellPlatform,
+    cells: log10_ext::agents::Cells,
+) -> Result<(Vec<Rc<dyn Extension>>, Loaded, Wiring<S, M>), String> {
+    setup_with_mcp(home, cell, cells, true).await
+}
+
+async fn setup_with_mcp<S: Store + 'static, M: log10_host::model::Model + 'static>(
+    home: &Path,
+    cell: mcp::CellPlatform,
+    cells: log10_ext::agents::Cells,
+    with_mcp: bool,
+) -> Result<(Vec<Rc<dyn Extension>>, Loaded, Wiring<S, M>), String> {
+    let h: Rc<dyn log10_host::tool::Home> = Rc::new(FsHome(home.to_path_buf()));
+    let fetch = Rc::new(log10_host::fetch::HttpFetch::new().map_err(|e| e.to_string())?);
+    let agents =
+        log10_ext::agents::Agents::new(Rc::clone(&cells), log10_proto::RoleName("general".into()));
+    agents.with_home(Rc::clone(&h));
+    if with_mcp && home.join("peers.toml").is_file() {
+        let peers = log10_ext::a2a::Peers::load(home).map_err(|e| e.to_string())?;
+        agents.with_remote(Rc::new(peers));
+    }
+    let schedules = log10_ext::schedule::Schedules::default();
+    let recall = log10_ext::recall::Recall::default();
+    let sched_up = schedules.clone();
+    let lead = log10_ext::lead::Lead::new(&agents, cells, log10_proto::SessionId("lead".into()))
+        .with_schedules(Rc::new(move |id| {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            sched_up.upcoming(id, now_ms)
+        }));
+    let lead_fire = lead.clone();
+    schedules.on_fire(Rc::new(move |owner, text, labels| {
+        lead_fire.fired(owner, text, labels)
+    }));
+    let mut ext: Vec<Rc<dyn Extension>> = vec![
+        log10_ext::files::extension(cell.kind == "os"),
+        log10_ext::instructions::extension(),
+        log10_ext::front::extension(),
+        log10_ext::media::extension(),
+        log10_ext::memory::extension(Rc::clone(&h)),
+        log10_ext::skills::extension(Rc::clone(&h)),
+        log10_ext::commands::extension_for_cell(
+            h.as_ref(),
+            log10_cell::Shell::for_cell(cell.kind == "os").name() == "cmd",
+        )?,
+        log10_ext::web::extension(
+            Rc::clone(&h),
+            Rc::clone(&fetch) as Rc<dyn log10_ext::web::Fetch>,
+        ),
+        Rc::new(agents.clone()),
+        Rc::new(schedules.clone()),
+        Rc::new(recall.clone()),
+        Rc::new(log10_ext::lead::Proposals::new(home.to_path_buf())),
+    ];
+    // The MCP servers a person approved start now, each root in a cell of its own.
+    if with_mcp {
+        let http: Rc<dyn log10_ext::mcp::Http> = fetch;
+        ext.push(log10_ext::mcp::load(h, Rc::new(cell), Some(http)).await?);
+    }
+    #[cfg(windows)]
+    let browser = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("log10-browser-cdp.exe")))
+        .filter(|engine| engine.is_file())
+        .map(|engine| {
+            let b = log10_browser::extension(Rc::new(log10_browser::cell::CdpLaunch {
+                home: home.to_path_buf(),
+                engine,
+                browser: None,
+                refuse: log10_host::egress::internal,
+            }));
+            ext.push(Rc::clone(&b) as Rc<dyn Extension>);
+            b
+        });
+    #[cfg(not(windows))]
+    let browser: Option<Rc<log10_browser::Browser>> = None;
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        ext.push(log10_desktop::extension(Rc::new(
+            log10_desktop::windows::ProcessHelper { exe },
+        )));
+    }
+    let wiring = Wiring {
+        agents,
+        schedules,
+        recall,
+        lead,
+        browser,
+    };
+    Ok((ext, log10_host::roles::load(home)?, wiring))
+}
+
+/// The process's one Seal, taken at entry and leaked so the Host holds it for the whole run.
+fn seal() -> Result<&'static Seal, String> {
+    let s = Seal::take().ok_or("the seal is already taken in this process")?;
+    Ok(Box::leak(Box::new(s)))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -132,106 +263,437 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
     b.enable_all().build().map_err(|e| e.to_string())
 }
 
-/// The lines a human who chose `--no-sandbox` sees at start.
-fn warn(unconfined: bool, exec: bool) {
-    if unconfined {
-        writeln!(std::io::stderr(), "{}", exec::WARNING).ok();
-        writeln!(std::io::stderr(), "{}", args::deprecation(exec)).ok();
+/// Model wrapper for `log10 serve` so the resident Host starts even before `config.json` is
+/// configured, and picks up provider/key changes saved from the GUI Settings without a restart.
+struct ServeModel {
+    home: PathBuf,
+    model_flag: Option<String>,
+    cached: std::cell::RefCell<Option<(String, Rc<ConfiguredModel>)>>,
+}
+
+impl log10_host::model::Model for ServeModel {
+    async fn send(
+        &self,
+        req: &log10_kernel::project::Request,
+        settings: &log10_host::model::Settings,
+        resolve: log10_host::model::Resolve<'_>,
+    ) -> Result<tokio::sync::mpsc::Receiver<log10_host::model::Item>, log10_host::error::Error>
+    {
+        let p = provider(self.model_flag.as_deref(), Some(&self.home))
+            .map_err(log10_host::error::Error::Config)?;
+        let sig = format!(
+            "{}|{}|{}|{}|{:?}",
+            p.cfg.format, p.cfg.base_url, p.cfg.model, p.cfg.api_key_env, p.key
+        );
+        let m = {
+            let mut slot = self.cached.borrow_mut();
+            if let Some((prev, m)) = slot.as_ref()
+                && *prev == sig
+            {
+                Rc::clone(m)
+            } else {
+                let m = Rc::new(p.model().map_err(log10_host::error::Error::Config)?);
+                *slot = Some((sig, Rc::clone(&m)));
+                m
+            }
+        };
+        m.send(req, settings, resolve).await
     }
 }
 
-fn exec(o: &Exec, out: &mut impl Write) -> Result<i32, String> {
-    let home = home(o.home.as_deref());
-    let p = provider(o.model.as_deref(), home.as_deref().ok())?;
-    let dir = o.workspace.as_deref().unwrap_or(Path::new("."));
-    let ws = std::path::absolute(dir).map_err(|e| e.to_string())?;
-    if !ws.is_dir() {
-        return Err(format!("not a directory: {}", ws.display()));
+/// The resident Host: one user-only socket, the discovery file in the home, Ctrl-C to end.
+fn serve(o: &Serve, seal: &'static Seal) -> Result<i32, String> {
+    let home = home(o.home.as_deref())?;
+    let effort = provider(o.model.as_deref(), Some(&home))
+        .ok()
+        .and_then(|p| p.effort);
+    let model = Rc::new(ServeModel {
+        home: home.clone(),
+        model_flag: o.model.clone(),
+        cached: std::cell::RefCell::new(None),
+    });
+    let store = Rc::new(store(&home)?);
+    let resident =
+        mcp::CellPlatform::resident(&home, std::env::current_dir().map_err(|e| e.to_string())?);
+    // One runtime and one local set from the MCP servers' start to the end: the servers' tasks
+    // live in them.
+    let rt = runtime()?;
+    let local = tokio::task::LocalSet::new();
+    let child_home = home.clone();
+    let child_seq = std::cell::Cell::new(0_u64);
+    let cells: log10_ext::agents::Cells = Rc::new(move |ws: &Path| {
+        let seq = child_seq.get();
+        child_seq.set(seq + 1);
+        log10_host::cell::launch_os(
+            &child_home,
+            ws,
+            &format!("resident-{}-{seq}", std::process::id()),
+        )
+        .map_or_else(
+            |_| Rc::new(log10_host::cell::NoCell) as Rc<dyn log10_host::cell::Cell>,
+            |l| l.cell,
+        )
+    });
+    let (ext, roles, wiring) = local.block_on(&rt, setup(&home, resident, cells))?;
+    let host = Rc::new(
+        Host::new(store, model, seal, home.clone(), ext, roles.roles)
+            .map_err(|e| e.to_string())?
+            .with_role_data(roles.data)
+            .with_effort(effort),
+    );
+    wiring.bind(&host);
+    local.block_on(&rt, async {
+        wiring.spawn_resident();
+        if notify::enabled() {
+            tokio::task::spawn_local(log10_ext::notify::watch(
+                host.subscribe(),
+                Rc::new(notify::Toast),
+            ));
+        }
+        let (h, dir) = (Rc::clone(&host), home.clone());
+        let server =
+            tokio::task::spawn_local(async move { log10_host::transport::serve(h, dir).await });
+        let _a2a = if o.a2a {
+            Some(serve_a2a(&host, &home, seal).await?)
+        } else {
+            None
+        };
+        // Announce the discovery file once the socket exists.
+        for _ in 0..500 {
+            if server.is_finished() || log10_host::transport::discover(&home).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if log10_host::transport::discover(&home).is_some() {
+            writeln!(
+                std::io::stdout(),
+                "{}",
+                home.join(log10_host::transport::DISCOVERY).display()
+            )
+            .ok();
+        }
+        if !server.is_finished() {
+            tokio::signal::ctrl_c().await.ok();
+            server.abort();
+            // Let the aborted task drop its guard (the discovery file).
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        match server.await {
+            Ok(Ok(())) => Ok(0),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) if e.is_cancelled() => Ok(0),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
+/// `serve --a2a`: the endpoints the person wrote in `home/a2a.toml`, a fresh token in
+/// `home/a2a.token`, each session in a cell executor of its endpoint's workspace.
+async fn serve_a2a<S: Store + 'static, M: log10_host::model::Model + 'static>(
+    host: &Rc<Host<S, M>>,
+    home: &Path,
+    seal: &'static Seal,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let cfg = log10_ext::a2a::Config::load(home)?;
+    let token = log10_host::transport::token().map_err(|e| e.to_string())?;
+    let file = home.join("a2a.token");
+    std::fs::write(&file, &token).map_err(|e| format!("{}: {e}", file.display()))?;
+    let op = seal.operator(
+        log10_proto::OperatorId("owner".into()),
+        log10_proto::RoleName("owner".into()),
+    );
+    let cells: log10_ext::a2a::Cells =
+        Rc::new(|ws: &Path| exec::launch_executor(ws).map(|l| l.cell));
+    let (addr, jobs) = log10_ext::a2a::serve(Rc::clone(host), op, cfg, token, cells)
+        .await
+        .map_err(|e| e.to_string())?;
+    writeln!(
+        std::io::stdout(),
+        "a2a: http://{addr}/ (token in {})",
+        file.display()
+    )
+    .ok();
+    Ok(jobs)
+}
+
+/// Reports the home's and the cell's state; changes nothing unless asked to revoke or uninstall.
+fn doctor(flag: Option<&Path>, revoke: Option<&Path>, uninstall: bool) -> Result<i32, String> {
+    let home = home(flag)?;
+    let mut out = std::io::stdout().lock();
+    let fail = |e: std::io::Error| e.to_string();
+    cell_doctor(&home, revoke, uninstall, &mut out)?;
+    writeln!(out, "home: {}", home.display()).map_err(fail)?;
+    for f in ["config.json", "settings.json"] {
+        writeln!(out, "{f}: {}", yes_no(home.join(f).exists())).map_err(fail)?;
     }
-    if o.dump {
-        let body = exec::dump(o, p.format, &p.cfg.base_url, &p.cfg.model, &ws);
-        writeln!(out, "{body}").map_err(|e| e.to_string())?;
+    writeln!(out, "keys: {}", yes_no(home.join("keys").is_dir())).map_err(fail)?;
+    // Read the store only if it exists: doctor creates nothing.
+    let n = if home.join("store").join("sessions").is_dir() {
+        let s = store(&home)?;
+        let rt = runtime()?;
+        rt.block_on(Store::list(&s))
+            .map_err(|e| e.to_string())?
+            .len()
+    } else {
+        0
+    };
+    writeln!(out, "store: {n} sessions").map_err(fail)?;
+    match log10_host::transport::discover(&home) {
+        Some(d) => writeln!(
+            out,
+            "resident host: {} (pid {}, version {})",
+            d.name, d.pid, d.version
+        )
+        .map_err(fail)?,
+        None => writeln!(out, "resident host: none").map_err(fail)?,
+    }
+    Ok(0)
+}
+
+/// The cell part of `doctor`: support, trusted folders with their origin, granted folders;
+/// `revoke` undoes one folder's trust, `uninstall` every trust and grant (from the records).
+#[cfg(windows)]
+fn cell_doctor(
+    home: &Path,
+    revoke: Option<&Path>,
+    uninstall: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    use log10_cell::windows;
+    let fail = |e: std::io::Error| e.to_string();
+    if let Some(f) = revoke {
+        let f = std::path::absolute(f).map_err(fail)?;
+        windows::revoke(home, &f).map_err(fail)?;
+        writeln!(out, "revoked: {}", f.display()).map_err(fail)?;
+    }
+    if uninstall {
+        for f in windows::trusted_folders(home).map_err(fail)? {
+            windows::revoke(home, &f).map_err(fail)?;
+            writeln!(out, "revoked: {}", f.display()).map_err(fail)?;
+        }
+        windows::uninstall(home).map_err(fail)?;
+        writeln!(out, "uninstalled: every grant log10 recorded").map_err(fail)?;
+    }
+    let support = match windows::capability_sid(windows::TOOLCHAIN_CAPABILITY) {
+        Ok(_) => "Windows AppContainer + Job",
+        Err(_) => "unavailable (capability SIDs cannot be derived)",
+    };
+    writeln!(out, "cell: {support}").map_err(fail)?;
+    let shell = log10_cell::Shell::for_cell(true);
+    let tools = log10_cell::shipped_tools();
+    writeln!(
+        out,
+        "cell shell: {} ({})",
+        shell.name(),
+        tools.map_or_else(
+            || format!(
+                "no tools\\ beside log10: {} in cell, {} on host",
+                shell.name(),
+                log10_cell::Shell::for_cell(false).name()
+            ),
+            |d| d.display().to_string()
+        )
+    )
+    .map_err(fail)?;
+    for f in windows::trusted_folders(home).map_err(fail)? {
+        let origin = match windows::origin(home, &f).map_err(fail)? {
+            Some(false) => "own files",
+            Some(true) => "from outside: sessions start external",
+            None => "origin not recorded: treated as outside",
+        };
+        writeln!(out, "trusted: {} ({origin})", f.display()).map_err(fail)?;
+    }
+    for d in windows::installed(home).map_err(fail)? {
+        writeln!(out, "cell may run: {}", d.display()).map_err(fail)?;
+    }
+    // The PATH a session gives the cell (as `exec` builds it), read from the ACLs (S9).
+    let host = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = log10_cell::shipped_tools()
+        .into_iter()
+        .chain(std::env::split_paths(&host));
+    let path = std::env::join_paths(dirs).map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "cell PATH (a folder closed to apps and not yours is copied, up to {} MB and {} files):",
+        windows::MAX_COPY_BYTES >> 20,
+        windows::MAX_COPY_FILES
+    )
+    .map_err(fail)?;
+    for t in windows::survey(home, &path) {
+        writeln!(out, "  {}: {}", t.dir.display(), t.access).map_err(fail)?;
+    }
+    let missing = windows::unavailable_commands(home, &path);
+    writeln!(
+        out,
+        "commands the cell cannot run: {}",
+        if missing.is_empty() {
+            "none".to_owned()
+        } else {
+            missing.join(", ")
+        }
+    )
+    .map_err(fail)?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn cell_doctor(
+    _: &Path,
+    revoke: Option<&Path>,
+    uninstall: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    if revoke.is_some() || uninstall {
+        return Err("there is nothing to revoke: the Linux cell keeps no grants".into());
+    }
+    writeln!(
+        out,
+        "cell: not wired on this platform yet (unit C2); exec needs --cell host"
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// "Your own files, or from outside?" (design §3.4), asked once at trust time.
+#[cfg(windows)]
+fn ask_origin(folder: &Path) -> Result<bool, String> {
+    use std::io::{BufRead, IsTerminal};
+    if !std::io::stdin().is_terminal() {
+        return Err(
+            "say whether the files are your own (--own) or came from outside (--external)".into(),
+        );
+    }
+    let mut err = std::io::stderr();
+    loop {
+        write!(
+            err,
+            "Are the files in {} your own [o], or from outside, e.g. someone else's repository [x]? ",
+            folder.display()
+        )
+        .map_err(|e| e.to_string())?;
+        err.flush().ok();
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        match line.trim() {
+            "o" | "O" => return Ok(false),
+            "x" | "X" => return Ok(true),
+            "" if line.is_empty() => return Err("no answer".into()),
+            _ => {}
+        }
+    }
+}
+
+/// The one-time grants of the Windows cell (design §3.4): read+execute on log10's own folder
+/// (it holds `tools\`) and on each toolchain, then Modify for the cell on `folder`. A floor action:
+/// only the person at the command line gives it, never a tool. `--revoke` undoes the folder's.
+#[cfg(windows)]
+fn trust(
+    flag: Option<&Path>,
+    folder: &Path,
+    toolchains: &[PathBuf],
+    revoke: bool,
+    external: Option<bool>,
+) -> Result<i32, String> {
+    use log10_cell::windows;
+    let home = home(flag)?;
+    let abs = |p: &Path| std::path::absolute(p).map_err(|e| e.to_string());
+    let folder = abs(folder)?;
+    let mut out = std::io::stdout().lock();
+    let fail = |e: std::io::Error| e.to_string();
+    if revoke {
+        windows::revoke(&home, &folder).map_err(fail)?;
+        writeln!(out, "revoked: {}", folder.display()).map_err(fail)?;
         return Ok(0);
     }
-    let store = FsStore::open(home?).map_err(|e| e.to_string())?;
-    warn(o.no_sandbox, true);
-    let rt = runtime()?;
-    let (tx, rx) = unbounded_channel();
-    let job = exec::Job {
-        o,
-        store: Rc::new(store),
-        params: p.params(),
-        model: Rc::new(p.model()?),
-        workspace: &ws,
-        tty: std::io::stdout().is_terminal(),
+    let external = match external {
+        Some(x) => x,
+        None => ask_origin(&folder)?,
     };
-    Ok(tokio::task::LocalSet::new().block_on(&rt, async {
-        tokio::task::spawn_local(async move {
-            while tokio::signal::ctrl_c().await.is_ok() && tx.send(()).is_ok() {}
-        });
-        exec::run(job, out, rx).await
-    }))
-}
-
-fn tui(o: &args::Tui) -> Result<i32, String> {
-    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
-        return Err("the terminal UI needs a terminal (use `exec` in scripts)".into());
+    let exe = std::env::current_exe().map_err(fail)?;
+    let mut dirs = vec![exe.parent().ok_or("log10 has no folder")?.to_path_buf()];
+    for t in toolchains {
+        dirs.push(abs(t)?);
     }
-    let home = home(o.home.as_deref())?;
-    let p = provider(o.model.as_deref(), Some(&home))?;
-    let dir = o.workspace.as_deref().unwrap_or(Path::new("."));
-    let ws = std::path::absolute(dir).map_err(|e| e.to_string())?;
-    if !ws.is_dir() {
-        return Err(format!("not a directory: {}", ws.display()));
+    let i = windows::install(&home, &dirs).map_err(|e| format!("install: {e}"))?;
+    for (d, t) in &i.granted {
+        writeln!(out, "cell may run: {} ({t:?})", d.display()).map_err(fail)?;
     }
-    let store = FsStore::open(&home).map_err(|e| e.to_string())?;
-    warn(o.no_sandbox, false);
-    let rt = runtime()?;
-    let job = tui::Job {
-        store: Rc::new(store),
-        params: p.params(),
-        model_name: p.cfg.model.clone(),
-        model: Rc::new(p.model()?),
-        workspace: ws,
-        home,
-        no_sandbox: o.no_sandbox,
-        mode: o.extra.resolve(o.no_sandbox, false),
-        tools: o.extra.tools.clone(),
-    };
-    tokio::task::LocalSet::new().block_on(&rt, tui::run(job))
-}
-
-/// `host --stdio`. A conductor always holds the approval cards, which the client answers over the
-/// protocol (with `--no-sandbox` every write and command waits for one).
-fn host(flag: Option<&Path>, unconfined: bool, extra: &args::Extra) -> Result<i32, String> {
-    let home = home(flag)?;
-    let p = provider(None, Some(&home))?;
-    let store = FsStore::open(&home).map_err(|e| e.to_string())?;
-    warn(unconfined, false);
-    let rt = runtime()?;
-    let params = p.params();
-    let model = Rc::new(p.model()?);
-    tokio::task::LocalSet::new().block_on(&rt, async {
-        let approver = Some(exec::approver(&home, &params));
-        let sandbox = if unconfined {
-            exec::SANDBOX_ASK
+    let r = windows::trust(&home, &folder).map_err(|e| format!("trust: {e}"))?;
+    windows::set_origin(&home, &folder, external).map_err(fail)?;
+    writeln!(
+        out,
+        "trusted: {} ({}; walk {:?}, low label {}, {} secret files hidden)",
+        folder.display(),
+        if external {
+            "from outside: sessions start external"
         } else {
-            exec::SANDBOX_OFF
-        };
-        let cfg = HostCfg {
-            store: Rc::new(store),
-            model,
-            make_cell: Box::new(|w: &Path| LocalCell::new(w)),
-            builder: exec::with_tools(exec::builder(unconfined), &extra.tools),
-            params,
-            net: exec::NET.into(),
-            sandbox: sandbox.into(),
-            home: Some(home.clone()),
-            mode: extra.resolve(unconfined, false),
-        };
-        serve_stdio(&start_tools(cfg, approver, exec::tooling(None)), 256).await;
-    });
+            "own files"
+        },
+        r.granted,
+        r.labeled,
+        r.hidden.len()
+    )
+    .map_err(fail)?;
     Ok(0)
+}
+
+#[cfg(not(windows))]
+fn trust(
+    _: Option<&Path>,
+    _: &Path,
+    _: &[PathBuf],
+    _: bool,
+    _: Option<bool>,
+) -> Result<i32, String> {
+    Err("trust is for the Windows cell; the Linux cell needs none (unit C2)".into())
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+/// `--role cell-exec`: the executor inside a cell, serving the tools on stdin/stdout, with the
+/// shell shipped in `tools/` next to this binary (design §3.4).
+fn cell_exec() -> Result<i32, String> {
+    let root = std::env::current_dir().map_err(|e| e.to_string())?;
+    let tools = log10_cell::Tools::for_executor(root);
+    let rt = runtime()?;
+    rt.block_on(log10_cell::exec::serve_stdio(tools))
+        .map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+#[cfg(windows)]
+fn desktop_role() -> Result<i32, String> {
+    let rt = runtime()?;
+    rt.block_on(log10_desktop::windows::serve_stdio())
+        .map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+#[cfg(not(windows))]
+fn desktop_role() -> Result<i32, String> {
+    Err("desktop role is only supported on Windows so far".into())
+}
+
+/// `log10 ext ...` (the MCP servers and bundles of the user's home).
+fn ext(args: &[String]) -> Result<i32, String> {
+    let (mut rest, mut flag, mut it) = (Vec::new(), None, args.iter());
+    while let Some(a) = it.next() {
+        if a == "--home" {
+            flag = it.next().map(PathBuf::from);
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let home = home(flag.as_deref())?;
+    let p = mcp::CellPlatform::resident(&home, home.clone());
+    let fs = FsHome(home.clone());
+    let check = |n: &str| log10_ext::mcp::approval(&fs, &p, n);
+    ext_cmd::run(&rest, &home, &mut std::io::stdout().lock(), &check)
 }
 
 fn say(out: &mut impl Write, s: String) -> Result<i32, String> {
@@ -239,17 +701,32 @@ fn say(out: &mut impl Write, s: String) -> Result<i32, String> {
 }
 
 fn main() -> ExitCode {
-    let mut out = std::io::stdout().lock();
+    // The stdout lock is taken per command, never held across a runtime: the executor's tokio
+    // writes stdout from blocking threads, which need that lock.
     let ran = match args::parse(std::env::args().skip(1)) {
-        Ok(Cmd::Help) => say(&mut out, args::HELP.into()),
-        Ok(Cmd::Version) => say(&mut out, format!("log10 {}", env!("CARGO_PKG_VERSION"))),
-        Ok(Cmd::Tui(o)) => tui(&o),
-        Ok(Cmd::Exec(o)) => exec(&o, &mut out),
-        Ok(Cmd::Host {
+        Ok(Cmd::Help) => say(&mut std::io::stdout().lock(), args::HELP.into()),
+        Ok(Cmd::Version) => say(
+            &mut std::io::stdout().lock(),
+            format!("log10 {}", env!("CARGO_PKG_VERSION")),
+        ),
+        Ok(Cmd::Tui) => seal().and_then(tui::run),
+        Ok(Cmd::Exec(o)) => seal().and_then(|s| exec::run(&o, s, &mut std::io::stdout().lock())),
+        Ok(Cmd::Serve(o)) => seal().and_then(|s| serve(&o, s)),
+        Ok(Cmd::Doctor {
             home,
-            no_sandbox,
-            extra,
-        }) => host(home.as_deref(), no_sandbox, &extra),
+            revoke,
+            uninstall,
+        }) => doctor(home.as_deref(), revoke.as_deref(), uninstall),
+        Ok(Cmd::Trust {
+            home,
+            folder,
+            toolchains,
+            revoke,
+            external,
+        }) => trust(home.as_deref(), &folder, &toolchains, revoke, external),
+        Ok(Cmd::Ext(a)) => ext(&a),
+        Ok(Cmd::CellExec) => cell_exec(),
+        Ok(Cmd::Desktop) => desktop_role(),
         Err(e) => {
             writeln!(std::io::stderr(), "log10: {e}").ok();
             return ExitCode::from(2);
@@ -305,7 +782,7 @@ mod tests {
         let base = scratch("old");
         let b = base.display().to_string();
         let h = default_home(true, &env(&[("LOCALAPPDATA", &b)])).unwrap();
-        FsStore::open(&h).unwrap();
+        FsStore::open(h.join("store")).unwrap();
         config::write_key(&h, "main", "sk-test").unwrap();
         std::fs::write(h.join("config.json"), "{}").unwrap();
         assert!(!base.join("log10").exists(), "old app folder was created");
@@ -338,7 +815,6 @@ mod tests {
             (p.key.as_deref(), p.effort.as_deref()),
             (Some("main"), Some("low"))
         );
-        assert_eq!(p.params().settings.effort.as_deref(), Some("low"));
         // Environment beats the file, field by field; a key env name beats the key file.
         let e = env(&[
             ("LOG10_PROVIDER", "anthropic"),

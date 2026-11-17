@@ -16,7 +16,7 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-    GetLastError, INVALID_HANDLE_VALUE, LocalFree,
+    GENERIC_ALL, GENERIC_READ, GetLastError, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ACCESS_MODE, ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
@@ -29,23 +29,29 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation, AddAccessAllowedAceEx,
-    AddAce, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, DeriveCapabilitySidsFromName,
-    EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
-    GetSecurityDescriptorDacl, INHERITED_ACE, InitializeAcl, InitializeSecurityDescriptor,
-    NO_INHERITANCE, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
-    SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR,
+    ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation, AddAce,
+    DACL_SECURITY_INFORMATION, DeriveCapabilitySidsFromName, EqualSid, FreeSid, GetAce,
+    GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorSacl, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeAcl,
+    InitializeSecurityDescriptor, LABEL_SECURITY_INFORMATION, NO_INHERITANCE,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_AUTO_INHERITED,
+    SE_DACL_PROTECTED, SE_SACL_AUTO_INHERITED, SE_SACL_PROTECTED, SECURITY_DESCRIPTOR,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetKernelObjectSecurity, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    SetSecurityDescriptorDacl, SetSecurityDescriptorSacl, TOKEN_USER,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// Capability every session container carries; `install` grants it read on the toolchains.
 pub const TOOLCHAIN_CAPABILITY: &str = "log10.toolchain";
-const RX: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+pub(crate) const RX: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+/// The well-known SID of ALL APPLICATION PACKAGES: every AppContainer carries it.
+pub(crate) const ALL_APP_PACKAGES: &str = "S-1-15-2-1";
 
 pub(crate) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
@@ -205,12 +211,14 @@ pub fn capability_sid(name: &str) -> io::Result<Sid> {
 }
 
 /// `Tree`: inheritable, propagated to the existing subtree. `Here`: this object only, no walk.
-/// `Protect`: the DACL was replaced by `protect`; `Entry::saved` holds the original.
+/// `Hide`: the DACL was replaced by `hide`; `Entry::saved` holds the original.
+/// `Label`: the integrity label was replaced; `Entry::saved` holds the original label SDDL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
     Tree,
     Here,
-    Protect,
+    Hide,
+    Label,
 }
 
 fn get_dacl(p: &[u16]) -> io::Result<(*mut ACL, Local)> {
@@ -243,16 +251,15 @@ fn check(ok: i32) -> io::Result<()> {
     }
 }
 
-/// Leaves `sid` read+execute only on `path` and below it: the DACL stops inheriting, keeps
-/// every other ACE as an explicit copy, drops `sid`'s ACEs and adds RX. Measured in W10b: a
-/// deny ACE or a Medium label does not stop an AppContainer from writing a file it inherits
-/// Modify on (directory add-file and delete are stopped); having no allow ACE does. The
+/// Cuts `sid` off `path` entirely: the DACL stops inheriting, keeps every other ACE as an
+/// explicit copy and drops all of `sid`'s ACEs. Measured in W10b: a deny ACE does not stop an
+/// AppContainer from using a file it inherits Modify on; having no allow ACE does. The
 /// original DACL is recorded as SDDL first; `revoke_all` puts it back.
-pub(crate) fn protect(m: &Path, path: &Path, sid: &Sid) -> io::Result<()> {
+pub(crate) fn hide(m: &Path, path: &Path, sid: &Sid) -> io::Result<()> {
     let sid_s = sid.string()?;
-    let done = |e: &Entry| e.scope == Scope::Protect && e.path == path && e.sid == sid_s;
+    let done = |e: &Entry| e.scope == Scope::Hide && e.path == path && e.sid == sid_s;
     if read_manifest(m)?.iter().any(done) {
-        return Ok(()); // reused session: already protected
+        return Ok(()); // already hidden
     }
     let p = wide(path);
     let (dacl, sd) = get_dacl(&p)?;
@@ -270,14 +277,14 @@ pub(crate) fn protect(m: &Path, path: &Path, sid: &Sid) -> io::Result<()> {
     })?;
     let _s = Local(s.cast());
     let entry = Entry {
-        scope: Scope::Protect,
+        scope: Scope::Hide,
         sid: sid_s,
         path: path.into(),
         // SAFETY: `s` is the NUL-terminated string just returned.
         saved: unsafe { from_wide(s) },
     };
     append(m, &entry)?;
-    let mut new = without(dacl, sid, Some(path.is_dir()))?;
+    let mut new = without(dacl, sid, true)?;
     // SAFETY: `p` NUL-terminated; `new` holds a valid ACL built by `without`.
     win32(unsafe {
         SetNamedSecurityInfoW(
@@ -292,10 +299,10 @@ pub(crate) fn protect(m: &Path, path: &Path, sid: &Sid) -> io::Result<()> {
     })
 }
 
-/// A copy of `dacl` without `sid`'s allow/deny ACEs. `protect: Some(is_dir)`: every ACE
-/// made explicit and RX for `sid` added. `None`: only `sid`'s explicit ACEs are dropped
-/// (REVOKE_ACCESS would keep its deny ACEs), inherited ones stay for the next propagation.
-fn without(dacl: *mut ACL, sid: &Sid, protect: Option<bool>) -> io::Result<Vec<u32>> {
+/// A copy of `dacl` without `sid`'s allow/deny ACEs. `explicit`: every remaining ACE is made
+/// explicit and `sid`'s inherited ACEs are dropped too (a replaced DACL must not re-inherit).
+/// Otherwise only `sid`'s explicit ACEs are dropped; inherited ones stay for the next propagation.
+fn without(dacl: *mut ACL, sid: &Sid, explicit: bool) -> io::Result<Vec<u32>> {
     let mut info = ACL_SIZE_INFORMATION {
         AceCount: 0,
         AclBytesInUse: 0,
@@ -327,14 +334,14 @@ fn without(dacl: *mut ACL, sid: &Sid, protect: Option<bool>) -> io::Result<Vec<u
         let mine =
             hdr.AceType <= 1 && unsafe { EqualSid(ace.cast::<u8>().add(8).cast(), sid.ptr()) } != 0;
         let inherited = u32::from(hdr.AceFlags) & INHERITED_ACE != 0;
-        if mine && (protect.is_some() || !inherited) {
+        if mine && (explicit || !inherited) {
             continue;
         }
         // SAFETY: the ACE is `AceSize` readable bytes.
         let mut copy =
             unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), usize::from(hdr.AceSize)) }
                 .to_vec();
-        if let (Some(flags), Some(_)) = (copy.get_mut(1), protect) {
+        if explicit && let Some(flags) = copy.get_mut(1) {
             *flags &= !(INHERITED_ACE as u8);
         }
         // SAFETY: `copy` is one complete ACE; `new` has room for it (sized from the original).
@@ -348,15 +355,6 @@ fn without(dacl: *mut ACL, sid: &Sid, protect: Option<bool>) -> io::Result<Vec<u
             )
         })?;
     }
-    if let Some(dir) = protect {
-        let inherit = if dir {
-            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-        } else {
-            0
-        };
-        // SAFETY: `new` has room for one more allowed ACE (16 spare bytes plus the SID length).
-        check(unsafe { AddAccessAllowedAceEx(new, ACL_REVISION, inherit, RX, sid.ptr()) })?;
-    }
     Ok(buf)
 }
 
@@ -365,11 +363,11 @@ fn revoke_here(e: &Entry) -> io::Result<()> {
     let sid = Sid::parse(&e.sid)?;
     let p = wide(&e.path);
     let (dacl, sd) = get_dacl(&p)?;
-    let mut new = without(dacl, &sid, None)?;
+    let mut new = without(dacl, &sid, false)?;
     set_dacl_here(&p, sd.0, new.as_mut_ptr().cast())
 }
 
-/// Puts back the DACL `protect` replaced, with its original inheritance setting.
+/// Puts back the DACL `hide` replaced, with its original inheritance setting.
 fn restore(e: &Entry) -> io::Result<()> {
     let w = wide(&e.saved);
     let mut sd = null_mut();
@@ -408,6 +406,201 @@ fn restore(e: &Entry) -> io::Result<()> {
     })
 }
 
+/// The object's integrity label as SDDL (`S:(ML;…)`), empty when it carries none.
+pub(crate) fn label_sddl(path: &Path) -> io::Result<String> {
+    let p = wide(path);
+    let mut sd = null_mut();
+    // SAFETY: `p` is NUL-terminated; `sd` receives a LocalAlloc'd descriptor freed by the guard.
+    win32(unsafe {
+        GetNamedSecurityInfoW(
+            p.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    })?;
+    let sd = Local(sd);
+    let mut s = null_mut();
+    // SAFETY: `sd.0` is the valid descriptor just returned; `s` receives a LocalAlloc'd string.
+    check(unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd.0,
+            SDDL_REVISION_1,
+            LABEL_SECURITY_INFORMATION,
+            &mut s,
+            null_mut(),
+        )
+    })?;
+    let _s = Local(s.cast());
+    // SAFETY: `s` is the NUL-terminated string just returned.
+    Ok(unsafe { from_wide(s) })
+}
+
+/// True when `sddl` holds a Medium-or-higher label that inherits into children.
+fn medium_inherits(sddl: &str) -> bool {
+    sddl.split("(ML;").skip(1).any(|ace| {
+        let flags = ace.split(';').next().unwrap_or_default();
+        let level = ace.split(';').nth(4).unwrap_or_default();
+        let inherits = flags.contains("OI") || flags.contains("CI");
+        inherits && matches!(level.trim_end_matches(')'), "ME" | "HI" | "SI")
+    })
+}
+
+/// True when `folder` needs a Low label for the cell to create files in it: an ancestor
+/// carries an inherited Medium+ label, or the folder's own label is above Low (design §3.4).
+pub(crate) fn needs_low_label(folder: &Path) -> io::Result<bool> {
+    let own = label_sddl(folder)?;
+    if own.contains(";;;LW)") {
+        return Ok(false); // already Low
+    }
+    if own.contains("(ML;") {
+        return Ok(true);
+    }
+    for a in folder.ancestors().skip(1) {
+        if medium_inherits(&label_sddl(a)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Records the current label, then sets `sddl` (empty removes it), propagating to the subtree
+/// so existing files become writable by the Low cell. `revoke_all` puts the original back.
+pub(crate) fn set_label(m: &Path, folder: &Path, sid: &str, sddl: &str) -> io::Result<()> {
+    // Idempotent by scope+path: a second call must not record the new label as the original.
+    let listed = read_manifest(m)?
+        .iter()
+        .any(|e| e.scope == Scope::Label && e.path == folder && e.sid == sid);
+    if !listed {
+        append(
+            m,
+            &Entry {
+                scope: Scope::Label,
+                sid: sid.into(),
+                path: folder.into(),
+                saved: label_sddl(folder)?,
+            },
+        )?;
+    }
+    apply_label(folder, sddl)
+}
+
+/// Writes the label SDDL (empty: a null SACL, which removes the label and propagates the
+/// removal to the subtree's inherited label ACEs).
+fn apply_label(folder: &Path, sddl: &str) -> io::Result<()> {
+    let p = wide(folder);
+    let mut sacl = null_mut();
+    let _sd = if sddl.is_empty() {
+        None // a null SACL removes the label
+    } else {
+        let w = wide(sddl);
+        let mut sd = null_mut();
+        // SAFETY: `w` is NUL-terminated; `sd` receives a LocalAlloc'd descriptor.
+        check(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        })?;
+        let sd = Local(sd);
+        let (mut present, mut defaulted) = (0, 0);
+        // SAFETY: `sd` is valid; the out-pointers are valid; `sacl` points into `sd`.
+        check(unsafe { GetSecurityDescriptorSacl(sd.0, &mut present, &mut sacl, &mut defaulted) })?;
+        Some(sd)
+    };
+    // SAFETY: `p` NUL-terminated; `sacl` is null or valid while `_sd` lives.
+    win32(unsafe {
+        SetNamedSecurityInfoW(
+            p.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            sacl,
+        )
+    })
+}
+
+/// Puts back the label `set_label` replaced. A null SACL removes the label and propagates
+/// the removal to the subtree, but leaves the protected/auto-inherited control bits behind;
+/// those are reset per object (no privilege needed for label-only changes). Objects that
+/// carry a label of their own are left alone.
+fn restore_label(e: &Entry) -> io::Result<()> {
+    apply_label(&e.path, "")?;
+    if !e.saved.is_empty() {
+        apply_label(&e.path, &e.saved)?;
+    }
+    reset_label_bits(&e.path)
+}
+
+/// Depth-first walk over real objects (links never followed), `f` applied to each.
+fn walk(dir: &Path, f: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+    f(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        let md = fs::symlink_metadata(&p)?;
+        if md.file_type().is_symlink() {
+            continue;
+        }
+        if md.is_dir() {
+            walk(&p, f)?;
+        } else {
+            f(&p)?;
+        }
+    }
+    Ok(())
+}
+
+/// Clears the SACL control bits on every unlabeled object of the subtree, so a removed
+/// label leaves exactly the original state (an empty SDDL, not `S:AI…NO_ACCESS_CONTROL`).
+fn reset_label_bits(root: &Path) -> io::Result<()> {
+    walk(root, &mut |p| {
+        if label_sddl(p)?.contains("(ML;") {
+            return Ok(()); // a label of its own: not ours to touch
+        }
+        let w = wide(p);
+        // SAFETY: `w` is NUL-terminated; the handle is opened only to read and write the label.
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                READ_CONTROL | WRITE_OWNER,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: an all-zero SECURITY_DESCRIPTOR is valid input to InitializeSecurityDescriptor.
+        let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let psd = (&raw mut sd).cast::<c_void>();
+        // SAFETY: `psd` is a local absolute SD alive across the calls; a present=FALSE SACL
+        // removes it; `h` is our open handle.
+        let ok = unsafe {
+            InitializeSecurityDescriptor(psd, 1) != 0
+                && SetSecurityDescriptorSacl(psd, 0, null_mut(), 0) != 0
+                && SetSecurityDescriptorControl(psd, SE_SACL_PROTECTED | SE_SACL_AUTO_INHERITED, 0)
+                    != 0
+                && SetKernelObjectSecurity(h, LABEL_SECURITY_INFORMATION, psd) != 0
+        };
+        // SAFETY: plain call, read before CloseHandle can overwrite it.
+        let e = unsafe { GetLastError() };
+        // SAFETY: `h` is our handle, closed once.
+        unsafe { CloseHandle(h) };
+        if ok { Ok(()) } else { win32(e) }
+    })
+}
+
 /// # Safety
 /// `s` must be a valid NUL-terminated UTF-16 string.
 unsafe fn from_wide(s: *const u16) -> String {
@@ -420,22 +613,23 @@ unsafe fn from_wide(s: *const u16) -> String {
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(s, len) })
 }
 
-/// Adds (`GRANT_ACCESS`/`DENY_ACCESS`) or removes (`REVOKE_ACCESS`: every explicit ACE of `sid`) an ACE.
+/// Adds (`GRANT_ACCESS`/`DENY_ACCESS`) or removes (`REVOKE_ACCESS`: every explicit ACE of `sid`)
+/// an ACE. `tree`: inheritable and propagated to the subtree; otherwise this object only.
 pub(crate) fn set_ace(
     path: &Path,
     sid: &Sid,
     mask: u32,
     mode: ACCESS_MODE,
-    scope: Scope,
+    tree: bool,
 ) -> io::Result<()> {
     let p = wide(path);
     let (dacl, sd) = get_dacl(&p)?;
     let ea = EXPLICIT_ACCESS_W {
         grfAccessPermissions: mask,
         grfAccessMode: mode,
-        grfInheritance: match scope {
-            Scope::Here => NO_INHERITANCE,
-            Scope::Tree | Scope::Protect => SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        grfInheritance: match tree {
+            false => NO_INHERITANCE,
+            true => SUB_CONTAINERS_AND_OBJECTS_INHERIT,
         },
         Trustee: TRUSTEE_W {
             pMultipleTrustee: null_mut(),
@@ -449,10 +643,10 @@ pub(crate) fn set_ace(
     // SAFETY: `ea` is one valid entry; `dacl` points into `sd`, alive until the end of this function.
     win32(unsafe { SetEntriesInAclW(1, &ea, dacl, &mut new) })?;
     let _new = Local(new.cast());
-    match scope {
-        Scope::Here => set_dacl_here(&p, sd.0, new),
+    match tree {
+        false => set_dacl_here(&p, sd.0, new),
         // SAFETY: `p` NUL-terminated; `new` is a valid ACL from SetEntriesInAclW.
-        Scope::Tree | Scope::Protect => win32(unsafe {
+        true => win32(unsafe {
             SetNamedSecurityInfoW(
                 p.as_ptr(),
                 SE_FILE_OBJECT,
@@ -505,13 +699,13 @@ fn set_dacl_here(p: &[u16], old: *mut c_void, dacl: *mut ACL) -> io::Result<()> 
     if ok { Ok(()) } else { win32(e) }
 }
 
-/// One manifest line: `tree|here|protect=<original DACL SDDL> <TAB> SID <TAB> path`.
+/// One manifest line: `tree|here|hide=<DACL SDDL>|label=<label SDDL> <TAB> SID <TAB> path`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub scope: Scope,
     pub sid: String,
     pub path: PathBuf,
-    /// The replaced DACL (`Protect` only), else empty.
+    /// The replaced DACL (`Hide`) or label (`Label`), else empty.
     pub saved: String,
 }
 
@@ -529,7 +723,8 @@ impl Entry {
         let s = match self.scope {
             Scope::Tree => "tree".into(),
             Scope::Here => "here".into(),
-            Scope::Protect => format!("protect={}", self.saved),
+            Scope::Hide => format!("hide={}", self.saved),
+            Scope::Label => format!("label={}", self.saved),
         };
         format!("{s}\t{}\t{}\n", self.sid, self.path.display())
     }
@@ -546,10 +741,16 @@ pub(crate) fn read_manifest(m: &Path) -> io::Result<Vec<Entry>> {
             let (scope, saved) = match f.next() {
                 Some("tree") => (Scope::Tree, ""),
                 Some("here") => (Scope::Here, ""),
-                Some(k) if k.starts_with("protect=") => {
-                    (Scope::Protect, k.trim_start_matches("protect="))
-                }
-                _ => return Err(io::Error::other(format!("bad manifest line: {l}"))),
+                Some(k) => match k.strip_prefix("hide=") {
+                    Some(s) => (Scope::Hide, s),
+                    None => match k.strip_prefix("label=") {
+                        Some(s) => (Scope::Label, s),
+                        None => {
+                            return Err(io::Error::other(format!("bad manifest line: {l}")));
+                        }
+                    },
+                },
+                None => return Err(io::Error::other(format!("bad manifest line: {l}"))),
             };
             match (f.next(), f.next()) {
                 (Some(sid), Some(path)) => Ok(Entry {
@@ -595,7 +796,7 @@ pub(crate) fn grant(
     if !read_manifest(m)?.contains(e) {
         append(m, e)?;
     }
-    set_ace(&e.path, sid, mask, mode, e.scope)
+    set_ace(&e.path, sid, mask, mode, e.scope == Scope::Tree)
 }
 
 fn append(m: &Path, e: &Entry) -> io::Result<()> {
@@ -625,29 +826,44 @@ pub(crate) fn grant_if_allowed(
     }
 }
 
+/// The inverse of one recorded entry. A gone object counts as removed.
+fn undo(e: &Entry) -> io::Result<()> {
+    let r = match e.scope {
+        Scope::Hide => restore(e),
+        Scope::Label => restore_label(e),
+        Scope::Here => revoke_here(e),
+        // Tree entries only ever hold allow ACEs (workspace M, toolchain RX).
+        Scope::Tree => {
+            Sid::parse(&e.sid).and_then(|sid| set_ace(&e.path, &sid, 0, REVOKE_ACCESS, true))
+        }
+    };
+    match r {
+        Err(err)
+            if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
+                .iter()
+                .any(|&c| err.raw_os_error() == Some(c as i32)) =>
+        {
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+/// Removes one recorded entry and its line. Used when a hidden file stops being a secret.
+pub(crate) fn revoke_entry(m: &Path, e: &Entry) -> io::Result<()> {
+    undo(e)?;
+    let rest: Vec<Entry> = read_manifest(m)?.into_iter().filter(|x| x != e).collect();
+    write_manifest(m, &rest)
+}
+
 /// Removes every ACE the manifest lists (newest first). Lines that fail stay in the manifest.
 pub(crate) fn revoke_all(m: &Path) -> io::Result<()> {
     let mut left = Vec::new();
     let mut errors = Vec::new();
     for e in read_manifest(m)?.into_iter().rev() {
-        let r = match e.scope {
-            Scope::Protect => restore(&e),
-            Scope::Here => revoke_here(&e),
-            // Tree entries only ever hold allow ACEs (workspace M, toolchain RX).
-            Scope::Tree => {
-                Sid::parse(&e.sid).and_then(|sid| set_ace(&e.path, &sid, 0, REVOKE_ACCESS, e.scope))
-            }
-        };
-        match r {
-            Err(err)
-                if ![ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
-                    .iter()
-                    .any(|&c| err.raw_os_error() == Some(c as i32)) =>
-            {
-                errors.push(format!("{}: {err}", e.path.display()));
-                left.insert(0, e);
-            }
-            _ => {}
+        if let Err(err) = undo(&e) {
+            errors.push(format!("{}: {err}", e.path.display()));
+            left.insert(0, e);
         }
     }
     write_manifest(m, &left)?;
@@ -695,8 +911,94 @@ pub struct InstallReport {
     pub already: Vec<PathBuf>,
 }
 
+/// Whether `path`'s DACL (inherited ACEs included) has an allow ACE for `sid` that applies to
+/// the object itself and includes read. Reads only; deny ACEs are not weighed.
+pub(crate) fn allows_read(path: &Path, sid: &Sid) -> io::Result<bool> {
+    let (dacl, _sd) = get_dacl(&wide(path))?;
+    let mut info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    // SAFETY: `dacl` is valid while `_sd` lives; `info` is the struct AclSizeInformation expects.
+    check(unsafe {
+        GetAclInformation(
+            dacl,
+            (&raw mut info).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    })?;
+    let read = FILE_READ_DATA | GENERIC_READ | GENERIC_ALL;
+    for i in 0..info.AceCount {
+        let mut ace = null_mut();
+        // SAFETY: `i < AceCount`; `ace` receives a pointer into `dacl`.
+        check(unsafe { GetAce(dacl, i, &mut ace) })?;
+        // SAFETY: GetAce returned a valid ACE, which starts with an ACE_HEADER.
+        let hdr = unsafe { *ace.cast::<ACE_HEADER>() };
+        // ACCESS_ALLOWED_ACE_TYPE = 0; an inherit-only ACE does not apply to the object itself.
+        if hdr.AceType != 0 || u32::from(hdr.AceFlags) & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
+        // SAFETY: an allowed ACE holds its mask after the 4-byte header and its SID after the mask.
+        let (mask, same) = unsafe {
+            (
+                ace.cast::<u8>().add(4).cast::<u32>().read_unaligned(),
+                EqualSid(ace.cast::<u8>().add(8).cast(), sid.ptr()) != 0,
+            )
+        };
+        if same && mask & read != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the current user owns `path` (an installer running as admin leaves Administrators,
+/// SYSTEM or TrustedInstaller as owner instead).
+pub(crate) fn owned_by_me(path: &Path) -> io::Result<bool> {
+    let p = wide(path);
+    let (mut owner, mut sd) = (null_mut(), null_mut());
+    // SAFETY: `p` is NUL-terminated; out-pointers are valid; `sd` owns `owner` and is freed by the guard.
+    win32(unsafe {
+        GetNamedSecurityInfoW(
+            p.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    })?;
+    let _sd = Local(sd);
+    // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
+    let me = crate::ipc::token_user(unsafe { GetCurrentProcess() })?;
+    // SAFETY: `me` was filled by GetTokenInformation(TokenUser) and is aligned; `owner` points
+    // into `sd`, alive until the end of this function.
+    Ok(unsafe { EqualSid((*me.as_ptr().cast::<TOKEN_USER>()).User.Sid, owner) } != 0)
+}
+
 pub(crate) fn install_manifest(home: &Path) -> PathBuf {
     home.join("cell").join("install.acl")
+}
+
+/// The per-folder capability name: FNV-1a 64 of the lower-cased path (case-insensitive, as
+/// Windows treats paths). One capability per folder, so a session in A cannot read B.
+pub fn folder_capability(folder: &Path) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in folder.to_string_lossy().to_lowercase().bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    format!("log10.folder.{h:016x}")
+}
+
+/// The trust record of one folder: every ACE and label `trust` added, under `<home>\cell\trust`.
+pub(crate) fn trust_manifest(home: &Path, folder: &Path) -> PathBuf {
+    let name = folder_capability(folder);
+    let hash = name.rsplit('.').next().unwrap_or_default();
+    home.join("cell").join("trust").join(format!("{hash}.acl"))
 }
 
 /// One-time setup: grants the toolchain capability inheritable read+execute on `toolchains`
@@ -732,9 +1034,24 @@ pub fn install(home: &Path, toolchains: &[PathBuf]) -> io::Result<InstallReport>
     Ok(report)
 }
 
-/// Removes exactly the ACEs `install` recorded.
+/// The directories `install` granted, from its record (for `doctor`).
+pub fn installed(home: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut v: Vec<PathBuf> = read_manifest(&install_manifest(home))?
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    v.sort();
+    v.dedup();
+    Ok(v)
+}
+
+/// Removes exactly the ACEs `install` recorded, and the toolchain copies (log10's own data).
 pub fn uninstall(home: &Path) -> io::Result<()> {
-    revoke_all(&install_manifest(home))
+    revoke_all(&install_manifest(home))?;
+    match fs::remove_dir_all(super::toolchain::copies_root(home)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
 }
 
 #[cfg(test)]
@@ -765,9 +1082,10 @@ mod tests {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
         let m = dir.path().join("x.acl");
         assert!(read_manifest(&m).expect("missing is empty").is_empty());
-        let mut e = [Scope::Tree, Scope::Here, Scope::Protect]
+        let mut e = [Scope::Tree, Scope::Here, Scope::Hide, Scope::Label]
             .map(|scope| Entry::new(scope, "S-1-15-3-1", r"C:\w s\x".into()));
         e[2].saved = "D:PAI(A;OICI;FA;;;SY)".into();
+        e[3].saved = "S:(ML;OICI;NW;;;ME)".into();
         write_manifest(&m, &e).expect("write");
         assert_eq!(read_manifest(&m).expect("read"), e);
         write_manifest(&m, &[]).expect("empty removes");
@@ -781,5 +1099,26 @@ mod tests {
         let c = container_sid("log10.cell.unit").expect("sid");
         assert!(c.string().expect("s").starts_with("S-1-15-2-"));
         assert_eq!(Sid::parse(&c.string().expect("s")).expect("parse"), c);
+    }
+
+    #[test]
+    fn folder_capability_is_stable_and_case_insensitive() {
+        let a = folder_capability(Path::new(r"C:\X\ws"));
+        assert_eq!(a, folder_capability(Path::new(r"c:\x\WS")));
+        assert_ne!(a, folder_capability(Path::new(r"C:\X\ws2")));
+        assert!(a.starts_with("log10.folder."));
+        let sid = capability_sid(&a).expect("cap").string().expect("s");
+        assert!(sid.starts_with("S-1-15-3-1024-"), "{sid}");
+    }
+
+    #[test]
+    fn medium_label_detection() {
+        assert!(medium_inherits("S:(ML;OICI;NW;;;ME)"));
+        assert!(medium_inherits("S:(ML;CI;NW;;;HI)"));
+        assert!(medium_inherits("S:(ML;OICI;NW;;;SI)"));
+        assert!(!medium_inherits("S:(ML;OICI;NW;;;LW)"));
+        assert!(!medium_inherits("S:(ML;;NW;;;ME)")); // not inheritable
+        assert!(!medium_inherits("S:"));
+        assert!(!medium_inherits(""));
     }
 }

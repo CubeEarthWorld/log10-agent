@@ -12,6 +12,23 @@ fn line_of(text: &str, idx: usize) -> usize {
         + 1
 }
 
+/// A replacement may match at most this often, and may not grow the file past `MAX_FILE`.
+const MAX_MATCHES: usize = 10_000;
+const MAX_FILE: usize = 64 << 20;
+
+/// Line numbers of the sorted byte offsets `idx`, in one pass over `text`.
+fn line_numbers(text: &str, idx: &[usize]) -> Vec<usize> {
+    let (mut line, mut pos) = (1, 0);
+    idx.iter()
+        .map(|&i| {
+            let seg = text.as_bytes().get(pos..i).unwrap_or_default();
+            line += seg.iter().filter(|&&c| c == b'\n').count();
+            pos = i;
+            line
+        })
+        .collect()
+}
+
 fn collapse(l: &str) -> String {
     l.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -65,20 +82,22 @@ fn diagnose(content: &str, old: &str) -> String {
 }
 
 impl Tools {
+    /// `edits` are applied in order to the text left by the previous one; any failure leaves the file untouched.
     pub(crate) async fn edit(&self, a: &Value) -> Res {
         let shown = s(a, "path")?;
-        let (old, new) = (s(a, "old_string")?, s(a, "new_string")?);
-        let all = a
-            .get("replace_all")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let edits = a
+            .get("edits")
+            .and_then(Value::as_array)
+            .filter(|e| !e.is_empty())
+            .ok_or("missing non-empty array argument `edits`")?;
         let p = self.resolve(shown)?;
-        if old.is_empty() || old == new {
-            return Err("old_string must be non-empty and differ from new_string".into());
-        }
-        let bytes = tokio::fs::read(&p)
-            .await
-            .map_err(|e| format!("{shown}: {e}"))?;
+        let bytes = tokio::fs::read(&p).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("{shown} does not exist; create it with `write`")
+            } else {
+                format!("{shown}: {e}")
+            }
+        })?;
         let content =
             String::from_utf8(bytes).map_err(|_| format!("{shown} is not valid UTF-8"))?;
         let crlf = content.contains("\r\n");
@@ -89,32 +108,62 @@ impl Tools {
                 t.to_owned()
             }
         };
-        let (old, new) = (fix(old), fix(new));
-        let lines: Vec<usize> = content
-            .match_indices(&old)
-            .map(|(i, _)| line_of(&content, i))
-            .collect();
-        if lines.is_empty() {
-            return Err(diagnose(&content, &old));
+        let mut updated = content.clone();
+        let mut count = 0;
+        for (i, e) in edits.iter().enumerate() {
+            let at = format!("edit {} of {}: ", i + 1, edits.len());
+            let arg = |k| s(e, k).map_err(|m| format!("{at}{m}"));
+            let (old, new) = (arg("old_string")?, arg("new_string")?);
+            let all = e
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if old.is_empty() || old == new {
+                return Err(format!(
+                    "{at}old_string must be non-empty and differ from new_string"
+                ));
+            }
+            let (old, new) = (fix(old), fix(new));
+            let hits: Vec<usize> = updated
+                .match_indices(&old)
+                .map(|(i, _)| i)
+                .take(MAX_MATCHES + 1)
+                .collect();
+            if hits.is_empty() {
+                return Err(format!("{at}{}", diagnose(&updated, &old)));
+            }
+            if hits.len() > MAX_MATCHES {
+                return Err(format!(
+                    "{at}old_string matches more than {MAX_MATCHES} times; add context"
+                ));
+            }
+            if hits.len() > 1 && !all {
+                let list = line_numbers(&updated, &hits)
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "{at}old_string matches {} times (lines {list}); add context or set replace_all",
+                    hits.len()
+                ));
+            }
+            let n = if all { hits.len() } else { 1 };
+            let grown = (updated.len() - n * old.len()).saturating_add(n.saturating_mul(new.len()));
+            if grown > MAX_FILE {
+                return Err(format!(
+                    "{at}the file would grow past {} MiB",
+                    MAX_FILE >> 20
+                ));
+            }
+            updated = if all {
+                updated.replace(&old, &new)
+            } else {
+                updated.replacen(&old, &new, 1)
+            };
+            count += n;
         }
-        if lines.len() > 1 && !all {
-            let at = lines
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!(
-                "old_string matches {} times (lines {at}); add context or set replace_all",
-                lines.len()
-            ));
-        }
-        let updated = if all {
-            content.replace(&old, &new)
-        } else {
-            content.replacen(&old, &new, 1)
-        };
         write_atomic(&p, updated.as_bytes()).await?;
-        let n = if all { lines.len() } else { 1 };
         let diff = TextDiff::from_lines(&content, &updated)
             .unified_diff()
             .context_radius(3)
@@ -122,8 +171,8 @@ impl Tools {
             .to_string();
         Ok(Output {
             model: format!(
-                "edited {shown} ({n} replacement{})",
-                if n == 1 { "" } else { "s" }
+                "edited {shown} ({count} replacement{})",
+                if count == 1 { "" } else { "s" }
             ),
             display: Some(diff),
             exit: None,
@@ -142,7 +191,7 @@ mod tests {
         let o = call(
             &t,
             "edit",
-            json!({"path": "f.txt", "old_string": old, "new_string": new, "replace_all": all}),
+            json!({"path": "f.txt", "edits": [{"old_string": old, "new_string": new, "replace_all": all}]}),
         )
         .await;
         (
@@ -199,5 +248,107 @@ mod tests {
         // mixed endings: file has CRLF only on some lines, old uses plain LF across them
         let (_, o) = edit("a\nb\r\nc\n", "a\nb\nc", "q", false).await;
         assert!(o.model.contains("line endings differ"), "{}", o.model);
+    }
+
+    #[tokio::test]
+    async fn multi_edit_applies_in_order_and_is_atomic() {
+        let (d, t) = tools();
+        let f = d.path().join("f.txt");
+        std::fs::write(&f, "a\nb\nc\n").expect("w");
+        // The second edit sees the result of the first.
+        let o = call(
+            &t,
+            "edit",
+            json!({"path": "f.txt", "edits": [
+                {"old_string": "a", "new_string": "b"},
+                {"old_string": "b", "new_string": "X", "replace_all": true}]}),
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(&f).expect("r"), "X\nX\nc\n");
+        assert_eq!(o.model, "edited f.txt (3 replacements)");
+        // A failing edit names itself, shows the near miss, and leaves the file as it was.
+        let o = call(
+            &t,
+            "edit",
+            json!({"path": "f.txt", "edits": [
+                {"old_string": "c", "new_string": "C"},
+                {"old_string": "C!", "new_string": "q"}]}),
+        )
+        .await;
+        assert!(
+            o.model.starts_with("error: edit 2 of 2: not found")
+                && o.model.contains("closest is line 3"),
+            "{}",
+            o.model
+        );
+        assert_eq!(std::fs::read_to_string(&f).expect("r"), "X\nX\nc\n");
+        let o = call(&t, "edit", json!({"path": "f.txt", "edits": []})).await;
+        assert!(o.model.starts_with("error:"), "{}", o.model);
+    }
+
+    #[tokio::test]
+    async fn edit_errors_name_the_edit_and_point_a_missing_file_to_write() {
+        let (_, o) = edit("a\n", "zz", "q", false).await;
+        assert!(
+            o.model.starts_with("error: edit 1 of 1: not found"),
+            "{}",
+            o.model
+        );
+        let (_d, t) = tools();
+        let o = call(
+            &t,
+            "edit",
+            json!({"path": "new.txt", "edits": [{"old_string": "a", "new_string": "b"}]}),
+        )
+        .await;
+        assert_eq!(
+            o.model,
+            "error: new.txt does not exist; create it with `write`"
+        );
+        let (d, t) = tools();
+        std::fs::write(d.path().join("f.txt"), "a\n").expect("w");
+        let o = call(
+            &t,
+            "edit",
+            json!({"path": "f.txt", "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "b"}]}),
+        )
+        .await;
+        assert_eq!(
+            o.model,
+            "error: edit 2 of 2: missing string argument `new_string`"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_bounds_matches_and_growth() {
+        let (d, t) = tools();
+        let f = d.path().join("f.txt");
+        std::fs::write(&f, "x\n".repeat(10_001)).expect("w");
+        let o = call(
+            &t,
+            "edit",
+            json!({"path": "f.txt", "edits": [{"old_string": "x", "new_string": "y", "replace_all": true}]}),
+        )
+        .await;
+        assert!(o.model.contains("more than 10000 times"), "{}", o.model);
+        std::fs::write(&f, "a ".repeat(11)).expect("w");
+        let big = "b".repeat(7 << 20);
+        let o = call(
+            &t,
+            "edit",
+            json!({"path": "f.txt", "edits": [{"old_string": "a", "new_string": big, "replace_all": true}]}),
+        )
+        .await;
+        assert!(o.model.contains("grow past 64 MiB"), "{}", o.model);
+        assert_eq!(std::fs::read_to_string(&f).expect("r"), "a ".repeat(11));
+        // Line numbers of many matches come out right in one pass.
+        std::fs::write(&f, "x\ny\nx\n\nx").expect("w");
+        let o = call(
+            &t,
+            "edit",
+            json!({"path": "f.txt", "edits": [{"old_string": "x", "new_string": "z"}]}),
+        )
+        .await;
+        assert!(o.model.contains("(lines 1, 3, 5)"), "{}", o.model);
     }
 }

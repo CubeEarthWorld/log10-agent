@@ -1,37 +1,30 @@
 //! Scheduler of one run as a pure state machine (§3.9). The state is never stored: the Host
-//! rebuilds it by folding the same events (derived from the logs), so resume is idempotent.
+//! rebuilds it by folding the logged events, so resuming is idempotent. It keeps no counter it can
+//! derive from the tasks (running, reserved, started) and has no Started event: `Start` is the
+//! decision, and the Host carries it out idempotently (a task whose session exists is reattached).
 
 use crate::mandate::Budget;
 use log10_proto::Status;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-
-/// Which kind of model runs the task (§3.9); the Host maps it to a model.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Tier {
-    Lead,
-    #[default]
-    Work,
-    Scout,
-}
+pub use log10_proto::Tier;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub name: String,
     pub tier: Tier,
     pub after: Vec<String>,
-    /// Reserved at start; the Host caps the child at this (its mandate's `budget.tokens`).
+    /// Reserved at start; the Host caps the child at these (its mandate's budget).
     pub tokens: u64,
+    pub cost_micros: u64,
+    /// Counts against `Budget::writers`.
+    pub write: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slot {
-    pub name: String,
-    pub tier: Tier,
-    /// Indices of `after` tasks; always smaller than this slot's index (tasks are kept in topological order).
-    pub after: Vec<usize>,
-    pub tokens: u64,
+    pub task: Task,
+    /// Indices of `after` tasks; always smaller than this slot's (tasks stay topologically sorted).
+    pub deps: Vec<usize>,
     pub phase: u32,
     pub status: Status,
 }
@@ -42,14 +35,15 @@ pub struct State {
     tasks: Vec<Slot>,
     limit: u32,
     spent: u64,
-    /// Sum of `tokens` over Running tasks.
-    reserved: u64,
-    running: u32,
-    started: u32,
+    spent_cost: u64,
     streak: u32,
+    /// The Operator paused the run (the `course` of the root log's Config).
     paused: bool,
+    /// Rebuilding from the log: nothing starts, finishes of unstarted tasks are facts.
+    replaying: bool,
     stopped: bool,
     human: bool,
+    /// Edge flags: each wake is sent once.
     warned: bool,
     starved: bool,
 }
@@ -57,16 +51,22 @@ pub struct State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     PlanAdded(Vec<Task>),
-    /// A fact: the task is running (its session exists). Never refused for capacity or budget.
-    Started(String),
+    /// A fact, also for a task a replay has not started. The spend is recorded as it was.
     Finished {
         name: String,
         ok: bool,
         tokens: u64,
+        cost_micros: u64,
     },
-    /// Tokens the Host spent for the run outside its tasks (the leader's episodes). Charged at
-    /// most up to what the budget has left, so `spent + reserved <= tokens` still holds.
-    Charged(u64),
+    /// Spent outside the tasks (the leader's turns), recorded as it was.
+    Charged {
+        tokens: u64,
+        cost_micros: u64,
+    },
+    /// The end of a replay: from here on the run is live.
+    Replayed,
+    /// The Host's clock, in milliseconds since the Unix epoch.
+    Clock(u64),
     RateLimited,
     Succeeded,
     Paused,
@@ -80,6 +80,7 @@ pub enum Wake {
     Finished,
     Failed,
     BudgetThreshold,
+    Deadline,
     /// Runnable work exists but capacity is 0 and nothing runs, so nothing would ever start.
     NoCapacity,
 }
@@ -90,7 +91,6 @@ pub enum Refusal {
     Unknown(String),
     Cycle,
     Stopped,
-    NotReady(String),
     NotRunning(String),
 }
 
@@ -102,35 +102,34 @@ pub enum Action {
 }
 
 fn terminal(s: Status) -> bool {
-    matches!(s, Status::Done | Status::Failed | Status::Cancelled)
+    matches!(s, Status::Completed | Status::Failed | Status::Canceled)
 }
 
 impl State {
     /// A live run.
     pub fn new(budget: Budget) -> Self {
-        Self::with_paused(budget, false)
-    }
-
-    /// A replay: starts paused, so only `Started` marks a task Running; `Resumed` ends it (§3.3).
-    pub fn resuming(budget: Budget) -> Self {
-        Self::with_paused(budget, true)
-    }
-
-    fn with_paused(budget: Budget, paused: bool) -> Self {
         Self {
             budget,
             tasks: Vec::new(),
             limit: budget.concurrency,
             spent: 0,
-            reserved: 0,
-            running: 0,
-            started: 0,
+            spent_cost: 0,
             streak: 0,
-            paused,
+            paused: false,
+            replaying: false,
             stopped: false,
             human: false,
             warned: false,
             starved: false,
+        }
+    }
+
+    /// A replay: nothing starts until `Replayed`, so the logged events only rebuild the state.
+    /// The Operator's pause is a separate flag and survives the replay.
+    pub fn resuming(budget: Budget) -> Self {
+        Self {
+            replaying: true,
+            ..Self::new(budget)
         }
     }
 
@@ -143,16 +142,37 @@ impl State {
         self.limit
     }
 
-    pub fn spent(&self) -> u64 {
-        self.spent
+    pub fn spent(&self) -> (u64, u64) {
+        (self.spent, self.spent_cost)
     }
 
-    pub fn reserved(&self) -> u64 {
-        self.reserved
+    fn running(&self) -> impl Iterator<Item = &Task> {
+        self.tasks
+            .iter()
+            .filter(|t| t.status == Status::Working)
+            .map(|t| &t.task)
     }
 
-    pub fn running(&self) -> u32 {
-        self.running
+    /// Reserved by running tasks: (tokens, cost).
+    pub fn reserved(&self) -> (u64, u64) {
+        self.running().fold((0, 0), |(a, b), t| {
+            (a.saturating_add(t.tokens), b.saturating_add(t.cost_micros))
+        })
+    }
+
+    pub fn running_count(&self) -> u32 {
+        u32::try_from(self.running().count()).unwrap_or(u32::MAX)
+    }
+
+    /// Started in all: every task that left Pending other than by cancellation.
+    pub fn started(&self) -> u32 {
+        let n = self.tasks.iter().filter(|t| {
+            matches!(
+                t.status,
+                Status::Working | Status::Completed | Status::Failed
+            )
+        });
+        u32::try_from(n.count()).unwrap_or(u32::MAX)
     }
 
     /// One slot is held back while a human-interactive session is active.
@@ -165,36 +185,31 @@ impl State {
     }
 
     fn find(&self, name: &str) -> Option<usize> {
-        self.tasks.iter().position(|t| t.name == name)
+        self.tasks.iter().position(|t| t.task.name == name)
     }
 
     fn deps_done(&self, t: &Slot) -> bool {
-        t.after
+        t.deps
             .iter()
-            .all(|&j| self.status(j) == Some(Status::Done))
+            .all(|&j| self.status(j) == Some(Status::Completed))
     }
 
-    fn affordable(&self, t: &Slot) -> bool {
-        let need = u128::from(self.spent) + u128::from(self.reserved) + u128::from(t.tokens);
-        need <= u128::from(self.budget.tokens) && self.started < self.budget.agents
+    fn affordable(&self, t: &Task) -> bool {
+        let (r, rc) = self.reserved();
+        let b = &self.budget;
+        let sum = |a: u64, b: u64, c: u64| u128::from(a) + u128::from(b) + u128::from(c);
+        sum(self.spent, r, t.tokens) <= u128::from(b.tokens)
+            && sum(self.spent_cost, rc, t.cost_micros) <= u128::from(b.cost_micros)
+            && self.started() < b.agents
     }
 
-    fn ready(&self, i: usize) -> bool {
-        self.tasks.get(i).is_some_and(|t| {
-            t.status == Status::Pending
-                && self.deps_done(t)
-                && self.affordable(t)
-                && self.running < self.capacity()
-        })
-    }
-
-    fn start(&mut self, i: usize) {
-        if let Some(t) = self.tasks.get_mut(i) {
-            t.status = Status::Running;
-            self.started = self.started.saturating_add(1);
-            self.running = self.running.saturating_add(1);
-            self.reserved = self.reserved.saturating_add(t.tokens);
-        }
+    fn ready(&self, t: &Slot) -> bool {
+        let writers = self.running().filter(|t| t.write).count();
+        t.status == Status::Submitted
+            && self.deps_done(t)
+            && self.affordable(&t.task)
+            && self.running_count() < self.capacity()
+            && (!t.task.write || writers < self.budget.writers as usize)
     }
 
     fn add(&mut self, tasks: Vec<Task>) -> Result<(), Refusal> {
@@ -205,9 +220,9 @@ impl State {
             .tasks
             .iter()
             .enumerate()
-            .map(|(i, t)| (t.name.clone(), (i, t.phase)))
+            .map(|(i, t)| (t.task.name.clone(), (i, t.phase)))
             .collect();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for t in &tasks {
             if index.contains_key(&t.name) || !seen.insert(t.name.as_str()) {
                 return Err(Refusal::Duplicate(t.name.clone()));
@@ -229,26 +244,20 @@ impl State {
             if now.is_empty() {
                 return Err(Refusal::Cycle);
             }
-            for t in now {
-                let deps: Vec<(usize, u32)> = t
+            for task in now {
+                let deps: Vec<(usize, u32)> = task
                     .after
                     .iter()
                     .filter_map(|a| index.get(a).copied())
                     .collect();
-                let phase = deps
-                    .iter()
-                    .map(|&(_, p)| p.saturating_add(1))
-                    .max()
-                    .unwrap_or(0);
-                index.insert(t.name.clone(), (self.tasks.len() + new.len(), phase));
-                let after = deps.into_iter().map(|(i, _)| i).collect();
+                let phase = deps.iter().map(|&(_, p)| p.saturating_add(1)).max();
+                let phase = phase.unwrap_or(0);
+                index.insert(task.name.clone(), (self.tasks.len() + new.len(), phase));
                 new.push(Slot {
-                    name: t.name,
-                    tier: t.tier,
-                    after,
-                    tokens: t.tokens,
+                    deps: deps.into_iter().map(|(i, _)| i).collect(),
+                    task,
                     phase,
-                    status: Status::Pending,
+                    status: Status::Submitted,
                 });
             }
             rest = later;
@@ -258,22 +267,33 @@ impl State {
         Ok(())
     }
 
-    /// Pending tasks that depend on a failed or cancelled task can never run. Returns whether any was cancelled.
-    fn cancel_orphans(&mut self) -> bool {
-        let mut any = false;
+    /// Pending tasks that depend on a failed or cancelled task can never run.
+    fn cancel_orphans(&mut self) {
         for i in 0..self.tasks.len() {
             let dead = self.tasks.get(i).is_some_and(|t| {
-                t.status == Status::Pending
-                    && t.after.iter().any(|&j| {
-                        matches!(self.status(j), Some(Status::Failed | Status::Cancelled))
-                    })
+                t.status == Status::Submitted
+                    && t.deps
+                        .iter()
+                        .any(|&j| matches!(self.status(j), Some(Status::Failed | Status::Canceled)))
             });
             if let (true, Some(t)) = (dead, self.tasks.get_mut(i)) {
-                t.status = Status::Cancelled;
-                any = true;
+                t.status = Status::Canceled;
             }
         }
-        any
+    }
+
+    fn stop(&mut self) {
+        self.stopped = true;
+        for t in &mut self.tasks {
+            if t.status == Status::Submitted {
+                t.status = Status::Canceled;
+            }
+        }
+    }
+
+    fn cancelled(&self) -> usize {
+        let c = self.tasks.iter().filter(|t| t.status == Status::Canceled);
+        c.count()
     }
 }
 
@@ -281,61 +301,60 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
     let mut out = Vec::new();
     match ev {
         Event::PlanAdded(tasks) => {
-            let before = s
-                .tasks
-                .iter()
-                .filter(|t| t.status == Status::Cancelled)
-                .count();
-            match s.add(tasks) {
-                Ok(()) => {
-                    let after = s
-                        .tasks
-                        .iter()
-                        .filter(|t| t.status == Status::Cancelled)
-                        .count();
-                    if after > before {
-                        out.push(Action::WakeLeader(Wake::Failed));
-                    }
-                }
-                Err(r) => out.push(Action::Refuse(r)),
+            let before = s.cancelled();
+            if let Err(r) = s.add(tasks) {
+                out.push(Action::Refuse(r));
+            } else if s.cancelled() > before {
+                out.push(Action::WakeLeader(Wake::Failed));
             }
         }
-        Event::Started(name) => match s.find(&name) {
-            None => out.push(Action::Refuse(Refusal::Unknown(name))),
-            Some(i) => match s.status(i) {
-                Some(Status::Running) => {}
-                Some(Status::Pending) => s.start(i),
-                _ => out.push(Action::Refuse(Refusal::NotReady(name))),
-            },
-        },
-        Event::Finished { name, ok, tokens } => {
-            let found = s.find(&name);
-            match found.filter(|&i| s.status(i) == Some(Status::Running)) {
-                None if found.is_none() => out.push(Action::Refuse(Refusal::Unknown(name))),
-                Some(i) => {
+        Event::Finished {
+            name,
+            ok,
+            tokens,
+            cost_micros,
+        } => {
+            let i = s.find(&name);
+            let st = i.and_then(|i| s.status(i));
+            // A replay also takes finishes of tasks it has not started: they are facts.
+            let fact =
+                st == Some(Status::Working) || (s.replaying && st == Some(Status::Submitted));
+            match (i, fact) {
+                (None, _) => out.push(Action::Refuse(Refusal::Unknown(name))),
+                (Some(i), true) => {
                     if let Some(t) = s.tasks.get_mut(i) {
-                        // Charged at most the reservation, so spent + reserved never exceeds the budget.
-                        s.spent = s.spent.saturating_add(tokens.min(t.tokens));
-                        s.reserved = s.reserved.saturating_sub(t.tokens);
-                        s.running = s.running.saturating_sub(1);
-                        t.status = if ok { Status::Done } else { Status::Failed };
+                        t.status = if ok {
+                            Status::Completed
+                        } else {
+                            Status::Failed
+                        };
                     }
+                    s.spent = s.spent.saturating_add(tokens);
+                    s.spent_cost = s.spent_cost.saturating_add(cost_micros);
                     if !ok {
-                        s.cancel_orphans();
                         out.push(Action::WakeLeader(Wake::Failed));
                     }
+                    s.cancel_orphans();
                     if s.tasks.iter().all(|t| terminal(t.status)) {
                         out.push(Action::WakeLeader(Wake::Finished));
                     }
                 }
-                None => out.push(Action::Refuse(Refusal::NotRunning(name))),
+                _ => out.push(Action::Refuse(Refusal::NotRunning(name))),
             }
         }
-        Event::Charged(n) => {
-            let left = s.budget.tokens.saturating_sub(s.spent);
-            s.spent = s
-                .spent
-                .saturating_add(n.min(left.saturating_sub(s.reserved)));
+        Event::Charged {
+            tokens,
+            cost_micros,
+        } => {
+            s.spent = s.spent.saturating_add(tokens);
+            s.spent_cost = s.spent_cost.saturating_add(cost_micros);
+        }
+        Event::Replayed => s.replaying = false,
+        Event::Clock(now) => {
+            if !s.stopped && s.budget.deadline_ms.is_some_and(|d| now >= d) {
+                s.stop();
+                out.push(Action::WakeLeader(Wake::Deadline));
+            }
         }
         Event::RateLimited => {
             s.limit = (s.limit / 2).max(1).min(s.budget.concurrency);
@@ -351,39 +370,34 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
         }
         Event::Paused => s.paused = true,
         Event::Resumed => s.paused = false,
-        Event::Stopped => {
-            s.stopped = true;
-            for t in &mut s.tasks {
-                if t.status == Status::Pending {
-                    t.status = Status::Cancelled;
-                }
-            }
-        }
+        Event::Stopped => s.stop(),
         Event::HumanActive(on) => s.human = on,
     }
-    if !s.paused && !s.stopped {
+    // A true spend beyond the budget stops the run: nothing more starts or is reserved.
+    if !s.stopped && (s.spent > s.budget.tokens || s.spent_cost > s.budget.cost_micros) {
+        s.stop();
+        out.push(Action::WakeLeader(Wake::BudgetThreshold));
+    }
+    let live = !s.paused && !s.replaying && !s.stopped;
+    if live {
         for i in 0..s.tasks.len() {
-            if s.running >= s.capacity() {
-                break;
-            }
-            if s.ready(i) {
-                s.start(i);
-                if let Some(t) = s.tasks.get(i) {
-                    out.push(Action::Start(t.name.clone()));
-                }
+            if s.tasks.get(i).is_some_and(|t| s.ready(t))
+                && let Some(t) = s.tasks.get_mut(i)
+            {
+                t.status = Status::Working;
+                out.push(Action::Start(t.task.name.clone()));
             }
         }
     }
-    // While paused (replay) nothing is decided, so a warning is not spent on a discarded action.
-    let live = !s.paused && !s.stopped;
     let over = s.spent > 0 && u128::from(s.spent) * 5 >= u128::from(s.budget.tokens) * 4;
-    let runnable = |t: &Slot| t.status == Status::Pending && s.deps_done(t);
-    let stalled =
-        live && s.running() == 0 && s.tasks.iter().any(|t| runnable(t) && !s.affordable(t));
-    let starved = live
-        && s.running() == 0
-        && s.capacity() == 0
-        && s.tasks.iter().any(|t| runnable(t) && s.affordable(t));
+    let runnable = |t: &Slot| t.status == Status::Submitted && s.deps_done(t);
+    let idle = live && s.running_count() == 0;
+    let stalled = idle
+        && s.tasks
+            .iter()
+            .any(|t| runnable(t) && !s.affordable(&t.task));
+    let starved =
+        idle && s.capacity() == 0 && s.tasks.iter().any(|t| runnable(t) && s.affordable(&t.task));
     if live && !s.warned && (over || stalled) {
         s.warned = true;
         out.push(Action::WakeLeader(Wake::BudgetThreshold));
@@ -411,66 +425,88 @@ mod tests {
             arb_name(),
             prop::collection::vec(arb_name(), 0..3),
             0..40u64,
+            0..40u64,
+            any::<bool>(),
         )
-            .prop_map(|(name, after, tokens)| Task {
+            .prop_map(|(name, after, tokens, cost_micros, write)| Task {
                 name,
                 tier: Tier::default(),
                 after,
                 tokens,
+                cost_micros,
+                write,
             })
     }
 
     fn arb_event() -> impl Strategy<Value = Event> {
         prop_oneof![
             3 => prop::collection::vec(arb_task(), 1..4).prop_map(Event::PlanAdded),
-            // Started is a fact that may exceed capacity, so it is tested separately.
-            6 => (arb_name(), prop::bool::weighted(0.8), 0..60u64).prop_map(|(name, ok, tokens)| Event::Finished { name, ok, tokens }),
-            2 => (0..60u64).prop_map(Event::Charged),
+            6 => (arb_name(), prop::bool::weighted(0.8), 0..60u64, 0..60u64)
+                .prop_map(|(name, ok, tokens, cost_micros)| Event::Finished { name, ok, tokens, cost_micros }),
+            2 => (0..60u64, 0..60u64).prop_map(|(tokens, cost_micros)| Event::Charged { tokens, cost_micros }),
+            1 => (0..400u64).prop_map(Event::Clock),
             1 => Just(Event::RateLimited),
             3 => Just(Event::Succeeded),
             1 => Just(Event::Paused),
             1 => Just(Event::Resumed),
+            1 => Just(Event::Replayed),
             1 => Just(Event::Stopped),
             1 => any::<bool>().prop_map(Event::HumanActive),
         ]
     }
 
     fn arb_budget() -> impl Strategy<Value = Budget> {
-        (0..200u64, 0..6u32, 0..4u32).prop_map(|(tokens, agents, concurrency)| Budget {
-            tokens,
-            agents,
-            concurrency,
-        })
+        (
+            0..200u64,
+            0..200u64,
+            prop::option::of(0..400u64),
+            0..6u32,
+            0..4u32,
+            0..3u32,
+        )
+            .prop_map(
+                |(tokens, cost_micros, deadline_ms, agents, concurrency, writers)| Budget {
+                    tokens,
+                    cost_micros,
+                    deadline_ms,
+                    agents,
+                    concurrency,
+                    writers,
+                    questions: 0,
+                },
+            )
     }
 
-    fn fold(b: Budget, events: &[Event]) -> State {
-        events
-            .iter()
-            .cloned()
-            .fold(State::new(b), |s, e| step(s, e).0)
+    fn fold(s: State, events: &[Event]) -> State {
+        events.iter().cloned().fold(s, |s, e| step(s, e).0)
     }
 
     proptest! {
+        /// Budget bounds hold in every reachable state; a task starts once; a terminal task stays.
         #[test]
-        fn invariants_hold(b in arb_budget(), events in prop::collection::vec(arb_event(), 0..40)) {
+        fn budget_and_capacity_bounds(b in arb_budget(), events in prop::collection::vec(arb_event(), 0..40)) {
             let mut s = State::new(b);
             let mut starts: HashMap<String, u32> = HashMap::new();
-            for e in events.iter().cloned() {
+            for e in &events {
                 let before = s.clone();
-                let (next, actions) = step(s, e);
+                let (next, actions) = step(s, e.clone());
                 s = next;
-                let running: Vec<_> = s.tasks.iter().filter(|t| t.status == Status::Running).collect();
-                prop_assert_eq!(s.running as usize, running.len());
-                prop_assert_eq!(s.reserved, running.iter().map(|t| t.tokens).sum::<u64>());
-                prop_assert!(s.running() <= b.concurrency);
+                let (r, rc) = s.reserved();
                 prop_assert!(s.limit <= b.concurrency);
-                prop_assert!(u128::from(s.spent) + u128::from(s.reserved()) <= u128::from(b.tokens));
-                prop_assert!(s.started <= b.agents);
+                prop_assert!(s.running().filter(|t| t.write).count() <= b.writers as usize);
+                // An overspend (true spend beyond the budget) stops the run.
+                prop_assert!((s.spent <= b.tokens && s.spent_cost <= b.cost_micros) || s.stopped);
+                let started = actions.iter().any(|a| matches!(a, Action::Start(_)));
+                if started {
+                    // Nothing starts or is reserved beyond the budget.
+                    prop_assert!(u128::from(s.spent) + u128::from(r) <= u128::from(b.tokens));
+                    prop_assert!(u128::from(s.spent_cost) + u128::from(rc) <= u128::from(b.cost_micros));
+                }
                 for a in &actions {
                     if let Action::Start(n) = a {
-                        prop_assert!(s.running() <= s.capacity());
-                        let i = s.find(n).unwrap();
-                        prop_assert!(s.deps_done(&s.tasks[i]));
+                        prop_assert!(s.running_count() <= s.capacity());
+                        prop_assert!(s.started() <= b.agents);
+                        prop_assert!(!s.stopped && !s.paused && !s.replaying);
                         *starts.entry(n.clone()).or_default() += 1;
                         prop_assert_eq!(starts[n], 1, "task started twice");
                     }
@@ -479,79 +515,23 @@ mod tests {
                     prop_assert!(!terminal(old.status) || old.status == new.status, "terminal task changed");
                 }
             }
-            prop_assert_eq!(fold(b, &events), s);
+            prop_assert_eq!(fold(State::new(b), &events), s);
         }
-    }
 
-    #[test]
-    fn plan_runs_in_dependency_order_and_wakes_leader() {
-        let b = Budget {
-            tokens: 100,
-            agents: 10,
-            concurrency: 2,
-        };
-        let t = |n: &str, after: &[&str]| Task {
-            name: n.into(),
-            tier: Tier::default(),
-            after: after.iter().map(|s| s.to_string()).collect(),
-            tokens: 10,
-        };
-        let (s, a) = step(
-            State::new(b),
-            Event::PlanAdded(vec![t("sum", &["x", "y"]), t("x", &[]), t("y", &[])]),
-        );
-        assert_eq!(
-            a,
-            vec![Action::Start("x".into()), Action::Start("y".into())]
-        );
-        assert_eq!(
-            s.tasks().iter().map(|t| t.phase).collect::<Vec<_>>(),
-            [0, 0, 1]
-        );
-        let (s, a) = step(
-            s,
-            Event::Finished {
-                name: "x".into(),
-                ok: true,
-                tokens: 5,
-            },
-        );
-        assert!(a.is_empty());
-        let (s, a) = step(
-            s,
-            Event::Finished {
-                name: "y".into(),
-                ok: true,
-                tokens: 5,
-            },
-        );
-        assert_eq!(a, vec![Action::Start("sum".into())]);
-        let (s, a) = step(
-            s,
-            Event::Finished {
-                name: "sum".into(),
-                ok: true,
-                tokens: 5,
-            },
-        );
-        assert_eq!(a, vec![Action::WakeLeader(Wake::Finished)]);
-        let (_, a) = step(s, Event::PlanAdded(vec![t("p", &["q"]), t("q", &["p"])]));
-        assert_eq!(a, vec![Action::Refuse(Refusal::Cycle)]);
-    }
-
-    #[test]
-    fn aimd_and_human_slot() {
-        let b = Budget {
-            tokens: 1000,
-            agents: 100,
-            concurrency: 4,
-        };
-        let (s, _) = step(State::new(b), Event::RateLimited);
-        assert_eq!(s.limit(), 2);
-        let s = (0..2).fold(s, |s, _| step(s, Event::Succeeded).0);
-        assert_eq!(s.limit(), 3);
-        let (s, _) = step(s, Event::HumanActive(true));
-        assert_eq!(s.capacity(), 2);
+        /// Resuming is idempotent: replaying the logged events (plans, finishes, charges) twice
+        /// gives the same state, starts nothing, and ending the replay twice starts nothing more.
+        #[test]
+        fn resume_is_idempotent(b in arb_budget(), events in prop::collection::vec(arb_event(), 0..30)) {
+            let logged: Vec<Event> = events.into_iter().filter(|e| matches!(e,
+                Event::PlanAdded(_) | Event::Finished { .. } | Event::Charged { .. } | Event::Stopped)).collect();
+            let once = fold(State::resuming(b), &logged);
+            prop_assert_eq!(&once, &fold(State::resuming(b), &logged));
+            prop_assert!(once.tasks.iter().all(|t| t.status != Status::Working));
+            let (resumed, _) = step(once.clone(), Event::Replayed);
+            let (again, acts) = step(resumed.clone(), Event::Replayed);
+            prop_assert_eq!(&again, &resumed);
+            prop_assert!(!acts.iter().any(|a| matches!(a, Action::Start(_))));
+        }
     }
 
     fn task(n: &str, after: &[&str]) -> Task {
@@ -560,14 +540,20 @@ mod tests {
             tier: Tier::default(),
             after: after.iter().map(|s| s.to_string()).collect(),
             tokens: 10,
+            cost_micros: 10,
+            write: false,
         }
     }
 
     fn big(concurrency: u32) -> Budget {
         Budget {
             tokens: 10_000,
+            cost_micros: 10_000,
+            deadline_ms: Some(1_000),
             agents: 100,
             concurrency,
+            writers: 1,
+            questions: 0,
         }
     }
 
@@ -580,7 +566,80 @@ mod tests {
             name: name.into(),
             ok,
             tokens: 1,
+            cost_micros: 1,
         }
+    }
+
+    #[test]
+    fn plan_runs_in_dependency_order_and_wakes_leader() {
+        let plan = vec![task("sum", &["x", "y"]), task("x", &[]), task("y", &[])];
+        let (s, a) = step(State::new(big(2)), Event::PlanAdded(plan));
+        assert_eq!(
+            a,
+            vec![Action::Start("x".into()), Action::Start("y".into())]
+        );
+        assert_eq!(
+            s.tasks().iter().map(|t| t.phase).collect::<Vec<_>>(),
+            [0, 0, 1]
+        );
+        let (s, a) = step(s, fin("x", true));
+        assert!(a.is_empty());
+        let (s, a) = step(s, fin("y", true));
+        assert_eq!(a, vec![Action::Start("sum".into())]);
+        let (s, a) = step(s, fin("sum", true));
+        assert_eq!(a, vec![Action::WakeLeader(Wake::Finished)]);
+        let (_, a) = step(
+            s,
+            Event::PlanAdded(vec![task("p", &["q"]), task("q", &["p"])]),
+        );
+        assert_eq!(a, vec![Action::Refuse(Refusal::Cycle)]);
+    }
+
+    #[test]
+    fn writers_deadline_and_cost() {
+        let w = |n: &str| Task {
+            write: true,
+            ..task(n, &[])
+        };
+        let (s, a) = step(
+            State::new(big(3)),
+            Event::PlanAdded(vec![w("a"), w("b"), task("r", &[])]),
+        );
+        assert_eq!(
+            a,
+            vec![Action::Start("a".into()), Action::Start("r".into())]
+        );
+        let (s, a) = step(s, Event::Clock(999));
+        assert!(a.is_empty());
+        let (s, a) = step(s, Event::Clock(1_000));
+        assert_eq!(a, vec![Action::WakeLeader(Wake::Deadline)]);
+        assert_eq!(status(&s, "b"), Status::Canceled);
+        let (_, a) = step(s, Event::PlanAdded(vec![task("late", &[])]));
+        assert_eq!(a, vec![Action::Refuse(Refusal::Stopped)]);
+        let poor = Budget {
+            cost_micros: 15,
+            ..big(3)
+        };
+        let (s, a) = step(
+            State::new(poor),
+            Event::PlanAdded(vec![task("a", &[]), task("b", &[])]),
+        );
+        assert_eq!(a[0], Action::Start("a".into()));
+        assert_eq!(
+            status(&s, "b"),
+            Status::Submitted,
+            "the cost budget holds b back"
+        );
+    }
+
+    #[test]
+    fn aimd_and_human_slot() {
+        let (s, _) = step(State::new(big(4)), Event::RateLimited);
+        assert_eq!(s.limit(), 2);
+        let s = (0..2).fold(s, |s, _| step(s, Event::Succeeded).0);
+        assert_eq!(s.limit(), 3);
+        let (s, _) = step(s, Event::HumanActive(true));
+        assert_eq!(s.capacity(), 2);
     }
 
     #[test]
@@ -591,48 +650,55 @@ mod tests {
             s,
             Event::PlanAdded(vec![task("y", &["x"]), task("z", &["y"])]),
         );
-        assert_eq!(status(&s, "y"), Status::Cancelled);
-        assert_eq!(status(&s, "z"), Status::Cancelled);
+        assert_eq!(status(&s, "y"), Status::Canceled);
+        assert_eq!(status(&s, "z"), Status::Canceled);
         assert!(a.contains(&Action::WakeLeader(Wake::Failed)));
     }
 
     #[test]
-    fn started_is_a_fact_and_unknown_is_unknown() {
-        let (s, _) = step(
+    fn a_replay_rebuilds_without_starting_and_finishes_are_facts() {
+        let (s, a) = step(
             State::resuming(big(1)),
             Event::PlanAdded(vec![task("a", &[]), task("b", &[])]),
         );
-        let (s, a) = step(s, Event::Started("a".into()));
-        let (s, b) = step(s, Event::Started("b".into())); // over capacity 1: still a fact
-        assert!(a.is_empty() && b.is_empty());
-        assert_eq!(
-            (status(&s, "a"), status(&s, "b")),
-            (Status::Running, Status::Running)
-        );
+        assert!(a.is_empty() && status(&s, "a") == Status::Submitted);
         let (s, a) = step(s, fin("b", true));
         assert!(a.is_empty());
-        assert_eq!(status(&s, "b"), Status::Done);
-        let (_, a) = step(s, Event::Started("nope".into()));
-        assert_eq!(a, vec![Action::Refuse(Refusal::Unknown("nope".into()))]);
+        assert_eq!((status(&s, "b"), s.started()), (Status::Completed, 1));
+        // The Operator's pause is not the replay: it survives `Replayed`.
+        let (s, _) = step(s, Event::Paused);
+        let (s, a) = step(s, Event::Replayed);
+        assert!(a.is_empty());
+        let (s, a) = step(s, Event::Resumed);
+        assert_eq!(a, vec![Action::Start("a".into())]);
+        let (_, a) = step(s, fin("b", true));
+        assert_eq!(a, vec![Action::Refuse(Refusal::NotRunning("b".into()))]);
         let (_, a) = step(State::new(big(1)), fin("nope", true));
         assert_eq!(a, vec![Action::Refuse(Refusal::Unknown("nope".into()))]);
     }
 
+    /// Spend is recorded as it was; going over the budget stops the run.
     #[test]
-    fn a_charge_stops_at_what_the_budget_has_left() {
+    fn an_overspend_is_recorded_and_stops_the_run() {
         let b = Budget {
             tokens: 100,
-            agents: 10,
-            concurrency: 2,
+            ..big(2)
         };
-        let (s, _) = step(State::new(b), Event::PlanAdded(vec![task("a", &[])]));
-        // `a` reserves 10 of the 100.
-        let (s, _) = step(s, Event::Charged(50));
-        assert_eq!((s.spent(), s.reserved()), (50, 10));
-        let (s, _) = step(s, Event::Charged(1_000));
-        assert_eq!(s.spent() + s.reserved(), 100);
-        let (s, _) = step(s, fin("a", true));
-        assert_eq!(s.spent(), 91, "the reservation is given back, `a` used 1");
+        let plan = vec![task("a", &[]), task("b", &["a"])];
+        let (s, _) = step(State::new(b), Event::PlanAdded(plan));
+        let charge = |tokens| Event::Charged {
+            tokens,
+            cost_micros: 0,
+        };
+        let (s, _) = step(s, charge(50));
+        assert_eq!((s.spent().0, s.reserved().0), (50, 10));
+        let (s, a) = step(s, charge(60));
+        assert_eq!(s.spent().0, 110);
+        assert_eq!(a, vec![Action::WakeLeader(Wake::BudgetThreshold)]);
+        assert_eq!(status(&s, "b"), Status::Canceled);
+        let (s, a) = step(s, fin("a", true));
+        assert_eq!(s.spent().0, 111);
+        assert!(!a.iter().any(|a| matches!(a, Action::Start(_))));
     }
 
     #[test]
@@ -641,73 +707,5 @@ mod tests {
         assert_eq!(a, vec![Action::WakeLeader(Wake::NoCapacity)]);
         let (_, a) = step(s, Event::Succeeded);
         assert!(a.is_empty());
-    }
-
-    #[test]
-    fn replay_starts_paused() {
-        let (s, a) = step(
-            State::resuming(big(2)),
-            Event::PlanAdded(vec![task("a", &[])]),
-        );
-        assert!(a.is_empty() && status(&s, "a") == Status::Pending);
-        let (s, a) = step(s, Event::Resumed);
-        assert_eq!(a, vec![Action::Start("a".into())]);
-        assert_eq!(status(&s, "a"), Status::Running);
-    }
-
-    /// A random live run, logged as only PlanAdded/Started/Finished (what the logs hold), cut at a
-    /// step boundary and replayed: the run must resume exactly where it was and still finish.
-    #[test]
-    fn replay_then_resume_continues_the_live_run() {
-        let plan = prop::collection::vec((any::<u8>(), 1..20u64), 1..7);
-        let picks = prop::collection::vec((any::<usize>(), prop::bool::weighted(0.85)), 0..20);
-        proptest!(|(plan in plan, picks in picks, cut in any::<prop::sample::Index>(), c in 1..4u32)| {
-            let b = big(c);
-            let tasks: Vec<Task> = plan.iter().enumerate().map(|(i, &(mask, tokens))| {
-                let after: Vec<String> = (0..i).filter(|j| mask >> j & 1 == 1).map(|j| format!("t{j}")).collect();
-                Task { name: format!("t{i}"), tier: Tier::default(), after, tokens }
-            }).collect();
-            let mut rec: Vec<Event> = Vec::new();
-            let apply = |s: State, ev: Event, rec: &mut Vec<Event>| {
-                rec.push(ev.clone());
-                let (n, acts) = step(s, ev);
-                for a in acts {
-                    if let Action::Start(x) = a {
-                        rec.push(Event::Started(x));
-                    }
-                }
-                n
-            };
-            let mut live = apply(State::new(b), Event::PlanAdded(tasks), &mut rec);
-            let mut snaps = vec![(State::new(b), 0), (live.clone(), rec.len())];
-            for (k, ok) in picks {
-                let running: Vec<String> = live.tasks().iter().filter(|t| t.status == Status::Running).map(|t| t.name.clone()).collect();
-                if running.is_empty() {
-                    break;
-                }
-                live = apply(live, fin(&running[k % running.len()], ok), &mut rec);
-                snaps.push((live.clone(), rec.len()));
-            }
-            let (at, n) = &snaps[cut.index(snaps.len())];
-            let mut s = State::resuming(b);
-            for ev in &rec[..*n] {
-                let (next, acts) = step(s, ev.clone());
-                s = next;
-                prop_assert!(!acts.iter().any(|a| matches!(a, Action::Start(_) | Action::Refuse(_))), "replay produced {:?}", acts);
-            }
-            for t in s.tasks() {
-                let started = rec[..*n].contains(&Event::Started(t.name.clone()));
-                prop_assert!(t.status != Status::Running || started, "{} Running without Started", t.name);
-            }
-            for t in at.tasks().iter().filter(|t| t.status == Status::Running) {
-                prop_assert_eq!(status(&s, &t.name), Status::Running);
-            }
-            let (mut s, _) = step(s, Event::Resumed);
-            for _ in 0..100 {
-                let Some(t) = s.tasks().iter().find(|t| t.status == Status::Running) else { break };
-                s = step(s.clone(), fin(&t.name.clone(), true)).0;
-            }
-            prop_assert!(s.tasks().iter().all(|t| terminal(t.status)), "run did not finish: {:?}", s.tasks());
-        });
     }
 }

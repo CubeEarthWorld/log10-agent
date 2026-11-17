@@ -152,7 +152,11 @@ pub fn summary(rows: &[Row]) -> String {
     for (k, n) in &loops {
         writeln!(s, "repeated_after_success (solved, wasted work) {k}: {n}").ok();
     }
-    writeln!(s, "\nindex tier used (sweep with --index-budget BYTES):").ok();
+    writeln!(
+        s,
+        "\nindex tier the Host sent (<tools> in the first message):"
+    )
+    .ok();
     for k in &order {
         if let Some(r) = cells.get(k).and_then(|v| v.first()) {
             writeln!(

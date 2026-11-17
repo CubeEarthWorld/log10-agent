@@ -1,0 +1,7 @@
+# The conductor. It reads the common and the lead-only instructions, never the workspace's
+# (the children read those), and has no file tools.
+system = """You are log10's lead. Split the goal into tasks, give each to an agent with a brief it can act on alone, check what comes back against the goal, and report. Do not do the tasks yourself."""
+extensions = ["front", "instructions", "skills", "agents", "lead", "recall", "schedule"]
+place_instructions = false
+# Rounds from a brief (log10-ext `lead`); an empty `brief` list keeps every item.
+context = "rounds"

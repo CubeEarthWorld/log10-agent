@@ -1,24 +1,25 @@
-//! THE ADAPTER: runs one task through log10's own session (`Session::open_with` + `run`) with the
-//! benchmark's tools in a `Toolbox`, then reads the result back out of the log: usage from
-//! `Entry::Assistant`, loads from the `tool_search` results (and `Admin::Loaded`), rejections from
-//! error `Result`s, wire bytes from `Measured`. Nothing here re-implements the bridge.
+//! THE ADAPTER: runs one task through log10's own Host (`start` + `run`) with the benchmark's
+//! tools in one extension, then reads the result back out of the log: usage from `Entry::Turn`,
+//! loads from the `tool_search` results, rejections from error `Result`s, wire bytes from the
+//! `Shared` model wrapper. Nothing here re-implements the bridge.
 
 use crate::score::{Rejected, Req, Search, Trace};
 use crate::world::World;
+use log10_host::catalog;
+use log10_host::cell::NoCell;
 use log10_host::error::Error;
-use log10_host::model::{Item, Model, Provider, Resolve, Settings, encode};
-use log10_host::session::{Cancel, Params, Ports, Published, Session, Sink};
+use log10_host::host::{Front, Host, Input, Role, Start};
+use log10_host::model::{Event, Item, Model, Provider, Resolve, Settings, Stop, encode};
 use log10_host::store::{FsStore, Store};
-use log10_host::tools::{Measured, NoCell};
-use log10_kernel::catalog;
-use log10_kernel::entry::{Entry, Outcome};
 use log10_kernel::project::Request;
-use log10_proto::{SessionId, TurnEnd};
+use log10_kernel::seal::Seal;
+use log10_proto::{Approver, Entry, Mode, OperatorId, Outcome, Part, RoleName, SessionId, TurnEnd};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use tokio::sync::mpsc::Receiver;
+use std::sync::OnceLock;
+use tokio::sync::mpsc::{Receiver, channel};
 
 /// What a run needs besides the world.
 pub struct Rig<M> {
@@ -28,12 +29,34 @@ pub struct Rig<M> {
     pub settings: Settings,
 }
 
-/// Lets `Measured` (which owns its inner model) share one model between sessions.
+/// The process's one Seal, reused by every Host. Tests mint theirs with `Seal::test` (the
+/// `test-seal` dev-feature); the binary takes the real one once.
+fn seal() -> Result<&'static Seal, String> {
+    #[cfg(test)]
+    {
+        static S: OnceLock<Seal> = OnceLock::new();
+        Ok(S.get_or_init(Seal::test))
+    }
+    #[cfg(not(test))]
+    {
+        static S: OnceLock<Result<Seal, String>> = OnceLock::new();
+        S.get_or_init(|| {
+            Seal::take().ok_or_else(|| "the process Seal was already taken".to_owned())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+}
+
+/// Shares one model between the Hosts, records each request's wire bytes and tools-array hash,
+/// and ends the run at `max_rounds` sends.
 struct Shared<M> {
     inner: Rc<M>,
     provider: Provider,
-    /// Hash of the exact bytes of the tools array, per request.
-    tools: Rc<RefCell<Vec<u64>>>,
+    /// Per request: (wire bytes, hash of the exact bytes of the tools array).
+    sent: Rc<RefCell<Vec<(usize, u64)>>>,
+    rounds: Rc<Cell<usize>>,
+    max_rounds: usize,
 }
 
 fn tools_hash(body: &[u8]) -> u64 {
@@ -54,8 +77,16 @@ impl<M: Model> Model for Shared<M> {
         settings: &Settings,
         resolve: Resolve<'_>,
     ) -> Result<Receiver<Item>, Error> {
+        let n = self.rounds.get() + 1;
+        self.rounds.set(n);
+        if n >= self.max_rounds {
+            // The round limit: a response with no calls ends the run (the harness, not the model).
+            let (tx, rx) = channel(1);
+            drop(tx.try_send(Ok(Event::Stop(Stop::EndTurn))));
+            return Ok(rx);
+        }
         let body = encode(req, settings, &self.provider, resolve);
-        self.tools.borrow_mut().push(tools_hash(&body));
+        self.sent.borrow_mut().push((body.len(), tools_hash(&body)));
         self.inner.send(req, settings, resolve).await
     }
     fn search_schemas(&self) -> bool {
@@ -63,8 +94,8 @@ impl<M: Model> Model for Shared<M> {
     }
 }
 
-/// Runs `task` (the user's words) to completion; at most `max_rounds` model responses count (the
-/// last one's calls are then not run). Never fails: errors go into the trace.
+/// Runs `task` (the user's words) to completion; at most `max_rounds` model sends count (the
+/// last one is a forced stop with no calls). Never fails: errors go into the trace.
 pub async fn drive<M: Model>(
     rig: &Rig<M>,
     w: &World,
@@ -74,82 +105,92 @@ pub async fn drive<M: Model>(
 ) -> Trace {
     w.log.borrow_mut().clear();
     let mut tr = Trace::default();
-    let hashes = Rc::new(RefCell::new(Vec::new()));
-    let shared = Shared {
+    let seal = match seal() {
+        Ok(s) => s,
+        Err(e) => {
+            tr.error = Some(e);
+            return tr;
+        }
+    };
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let rounds = Rc::new(Cell::new(0usize));
+    let shared = Rc::new(Shared {
         inner: rig.model.clone(),
         provider: rig.provider.clone(),
-        tools: hashes.clone(),
+        sent: sent.clone(),
+        rounds: rounds.clone(),
+        max_rounds,
+    });
+    let op = seal.operator(OperatorId("bench".into()), RoleName("bench".into()));
+    let role = Role {
+        name: RoleName("bench".into()),
+        system: w.system.clone(),
+        extensions: vec!["bench".into()],
     };
-    let measured = Rc::new(Measured::new(shared, rig.provider.clone()));
-    let ports = Ports {
-        sleep: log10_host::model::tokio_sleep(),
-        store: rig.store.clone(),
-        model: measured.clone(),
-        cell: Rc::new(NoCell),
-    };
-    let params = Params {
-        settings: rig.settings.clone(),
-        window: 1_000_000,
-        tier_boundary: None,
-    };
-    let cancel = Cancel::new();
-    let seen = Rc::new(Cell::new(0usize));
-    let sink: Sink = {
-        let (seen, cancel) = (seen.clone(), cancel.clone());
-        Rc::new(move |_, p| {
-            if let Published::Entry(_, Entry::Assistant { calls, .. }) = p {
-                seen.set(seen.get() + 1);
-                if seen.get() >= max_rounds && !calls.is_empty() {
-                    cancel.fire();
-                }
-            }
-        })
-    };
-    let sid = SessionId(id.into());
-    let opened = Session::open_with(
-        sid,
-        ports,
-        w.toolbox.clone(),
-        w.builder.clone(),
-        params,
-        "bench".into(),
-        || "<env>\nNo files or shell in this session.\n</env>".into(),
-        Some(sink),
-    )
-    .await;
-    let mut session = match opened {
-        Ok(s) => s,
+    // Scratch paths: no settings files exist there, so the Host reads the defaults.
+    let scratch = std::env::temp_dir().join(format!("log10-bench-{id}-{}", std::process::id()));
+    let host = match Host::new_unbounded(
+        rig.store.clone(),
+        shared,
+        seal,
+        scratch.clone(),
+        vec![w.extension.clone()],
+        vec![role],
+    ) {
+        Ok(h) => h.with_effort(rig.settings.effort.clone()),
         Err(e) => {
             tr.error = Some(e.to_string());
             return tr;
         }
     };
-    match session.run(Some(task.into()), &cancel).await {
-        Ok(TurnEnd::Done) => {}
-        Ok(TurnEnd::Cancelled) => tr.hit_round_limit = seen.get() >= max_rounds,
+    let sid = SessionId(id.into());
+    let start = Start {
+        role: RoleName("bench".into()),
+        model: rig.settings.model.clone(),
+        // The benchmark measures finding and calling, not approval: every call runs.
+        mode: Some(Mode::Full),
+        approver: Some(Approver::None),
+        workspace: scratch,
+        front: Front::Interactive,
+        cell: Rc::new(NoCell),
+        cell_kind: "none",
+    };
+    if let Err(e) = host.start(&op, sid.clone(), start).await {
+        tr.error = Some(e.to_string());
+        return tr;
+    }
+    match host
+        .run(
+            &sid,
+            Some(Input::Operator(&op, vec![Part::Text(task.into())])),
+        )
+        .await
+    {
+        Ok(TurnEnd::Done) | Ok(TurnEnd::Cancelled) => {}
         Ok(TurnEnd::Failed { message }) => tr.error = Some(message),
         Err(e) => tr.error = Some(e.to_string()),
     }
-    let entries = session.entries().to_vec();
-    let sent = measured.sent.borrow().clone();
-    let hashes = hashes.borrow().clone();
-    read_log(&entries, &rig.store, (&sent, &hashes), &mut tr).await;
+    tr.hit_round_limit = rounds.get() >= max_rounds;
+    let entries = match host.entries(&sid) {
+        Ok(e) => e,
+        Err(e) => {
+            tr.error = Some(e.to_string());
+            return tr;
+        }
+    };
+    let sent = sent.borrow().clone();
+    tr.tools_stable = tools_stable(&sent);
+    read_log(&entries, &rig.store, &sent, &mut tr).await;
     tr.executed = w.log.borrow().clone();
     tr
 }
 
-async fn read_log(
-    entries: &[Entry],
-    store: &FsStore,
-    (sent, hashes): (&[log10_host::tools::Sent], &[u64]),
-    tr: &mut Trace,
-) {
-    let first_hash = hashes.first();
+async fn read_log(entries: &[Entry], store: &FsStore, sent: &[(usize, u64)], tr: &mut Trace) {
     let mut calls: HashMap<String, (String, Value)> = HashMap::new();
     let mut n = 0;
     for e in entries {
         match e {
-            Entry::Assistant {
+            Entry::Turn {
                 text,
                 calls: cs,
                 usage,
@@ -158,23 +199,23 @@ async fn read_log(
                 let s = sent.get(n);
                 n += 1;
                 tr.requests.push(Req {
-                    bytes: s.map_or(0, |s| s.bytes),
+                    bytes: s.map_or(0, |(b, _)| *b),
                     input: usage.input,
                     cache_read: usage.cache_read,
                     cache_write: usage.cache_write,
                     output: usage.output,
                     reasoning: usage.reasoning,
-                    tools_same: hashes.get(n - 1) == first_hash,
                 });
                 for c in cs {
-                    calls.insert(c.id.clone(), (c.name.clone(), c.input.clone()));
+                    let args = serde_json::from_str(&c.args.0).unwrap_or_default();
+                    calls.insert(c.id.0.clone(), (c.tool.clone(), args));
                 }
                 tr.final_text.clone_from(text);
             }
             Entry::Result {
                 call, status, body, ..
             } => {
-                let Some((name, input)) = calls.get(call) else {
+                let Some((name, input)) = calls.get(&call.0) else {
                     continue;
                 };
                 let text = match store.get_blob(body).await {
@@ -200,8 +241,8 @@ fn record(tr: &mut Trace, name: &str, input: &Value, status: Outcome, text: &str
             return;
         }
     }
-    // The round limit cancels the last response's calls; that is the harness, not the model.
-    if status != Outcome::Ok && !text.contains("cancelled before it started") {
+    // A cancelled call is the harness, not the model.
+    if status != Outcome::Ok && !text.contains("cancelled before it ran") {
         let target = if name == catalog::CALL {
             get("name").unwrap_or_else(|| name.into())
         } else {
@@ -211,5 +252,74 @@ fn record(tr: &mut Trace, name: &str, input: &Value, status: Outcome, text: &str
             name: target,
             why: text.chars().take(300).collect(),
         });
+    }
+}
+
+fn tools_stable(sent: &[(usize, u64)]) -> bool {
+    sent.first()
+        .is_none_or(|(_, first)| sent.iter().all(|(_, h)| h == first))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod tests {
+    use super::*;
+    use log10_host::model::Format;
+
+    struct Stub;
+    impl Model for Stub {
+        async fn send(
+            &self,
+            _req: &Request,
+            _settings: &Settings,
+            _resolve: Resolve<'_>,
+        ) -> Result<Receiver<Item>, Error> {
+            let (tx, rx) = channel(1);
+            drop(tx.try_send(Ok(Event::Stop(Stop::EndTurn))));
+            Ok(rx)
+        }
+    }
+
+    #[test]
+    fn changed_tools_makes_tools_stable_false() {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let shared = Shared {
+            inner: Rc::new(Stub),
+            provider: Provider::new(Format::Chat, "http://localhost", "", "m"),
+            sent: sent.clone(),
+            rounds: Rc::new(Cell::new(0)),
+            max_rounds: 8,
+        };
+        let settings = Settings {
+            model: "m".into(),
+            effort: None,
+            max_output: None,
+            provider: None,
+        };
+        let spec = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "description": "d",
+                "parameters": {}
+            })
+        };
+        let req1 = Request {
+            system: "s".into(),
+            tools: vec![spec("a")],
+            messages: vec![],
+        };
+        let req2 = Request {
+            system: "s".into(),
+            tools: vec![spec("a"), spec("b")],
+            messages: vec![],
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _ = shared.send(&req1, &settings, &|_| None).await.unwrap();
+            let _ = shared.send(&req2, &settings, &|_| None).await.unwrap();
+        });
+        assert!(!tools_stable(&sent.borrow()));
     }
 }

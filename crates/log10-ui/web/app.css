@@ -1,0 +1,54 @@
+/* G2 screen rules on top of the v1 sheets. Colours and sizes come from tokens.css only. */
+.shell{height:100vh}
+.g-link{flex:none;padding:var(--s1) var(--s4);background:var(--surface);border-bottom:1px solid var(--line);white-space:normal}
+/* Virtual list: only the rows in view exist; positions are style properties. */
+.g-list{position:relative;overflow-y:auto;min-height:8rem;max-height:60vh}
+.g-rows{position:relative}
+.g-row{position:absolute;left:0;right:0;padding:0 var(--s3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:var(--type-12)/28px var(--mono)}
+/* Conversation items: the browser skips layout and paint of those out of view. */
+.g-item{content-visibility:auto;contain-intrinsic-size:auto 3rem;padding:var(--s2) 0}
+.g-text{white-space:pre-wrap;overflow-wrap:anywhere}
+.g-item[data-kind=result],.g-item[data-kind=admin]{color:var(--muted);font-size:var(--type-12)}
+.g-item[data-kind=partial]{white-space:pre-wrap;color:var(--muted)}
+.g-command{display:flex;flex-direction:column;gap:var(--s2)}
+/* Composer: the textarea's text is transparent; the mirror under it draws the text with /name in blue. */
+.g-field{position:relative}
+.g-field>.mirror,.g-field>textarea{font:inherit;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;padding:0;margin:0;border:0}
+.g-field>.mirror{position:absolute;inset:0;pointer-events:none;color:var(--text);overflow:hidden}
+.g-field>textarea{position:relative;display:block;color:transparent;caret-color:var(--text)}
+.g-field>textarea::placeholder{color:var(--muted)}
+.mirror .cmd{color:var(--accent)}
+/* G3-G5 */
+.g-ask{color:var(--ask-text)}
+[data-tone=bad]{color:var(--bad)}
+[data-tone=warn]{color:var(--ask-text)}
+.g-item[data-kind=tools]>.row-button,.g-item[data-kind=changes]>.row-button{width:100%;justify-content:flex-start;font:var(--type-12)/1.6 var(--mono)}
+.g-item[data-kind=you]{color:var(--text);font-weight:600}
+.g-link-item>.btn{min-height:0;padding:0 var(--s1);color:var(--focus)}
+.status-dot{width:8px;height:8px;border-radius:50%;flex:none;box-shadow:inset 0 0 0 1.5px var(--muted)}
+.status-dot[data-state=waiting]{background:var(--warn);box-shadow:none}
+.status-dot[data-state=running]{background:var(--st-running);box-shadow:none;animation:g-pulse var(--shimmer) ease-in-out infinite}
+@keyframes g-pulse{50%{opacity:.35}}
+.session-row{display:flex;align-items:center;gap:var(--s2);width:100%;justify-content:flex-start}
+.g-command-cols{display:grid;grid-template-columns:minmax(0,3fr) minmax(16rem,2fr);gap:var(--s4);min-height:0}
+@container (max-width:50rem){.g-command-cols{grid-template-columns:1fr}}
+.g-thread{min-width:0;display:flex;flex-direction:column}
+.g-side{min-width:0;display:flex;flex-direction:column;gap:var(--s2)}
+.g-waiting:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.g-waiting>[aria-current=true]>.approval-card{box-shadow:0 0 0 2px var(--selected-line)}
+.g-bubble{fill:var(--done)}
+.g-bubble[data-state=waiting]{fill:var(--warn)}
+.g-bubble[data-state=failed]{fill:var(--bad)}
+.g-bubble[data-state=running]{fill:var(--st-running)}
+.g-bubble[data-state=idle]{fill:none;stroke:var(--line)}
+.g-search,.g-settings{width:min(56rem,calc(100vw - 2*var(--s4)));max-height:85vh;overflow:auto;background:var(--surface);padding:var(--s4);border-radius:var(--radius-window)}
+.g-rules{width:100%;border-collapse:collapse;font-size:var(--type-12)}
+.g-rules td,.g-rules th{border-bottom:1px solid var(--line);padding:var(--s1) var(--s2);text-align:left}
+.g-root{display:contents}
+.g-command{container-type:inline-size}
+.g-legend{display:flex;gap:var(--s3)}
+.g-legend [data-state=waiting]{color:var(--warn)}
+.g-legend [data-state=failed]{color:var(--bad)}
+.g-legend [data-state=running]{color:var(--st-running)}
+.g-legend [data-state=done]{color:var(--done)}
+.g-legend [data-state=idle]{color:var(--muted)}

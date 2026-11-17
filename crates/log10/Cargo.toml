@@ -1,7 +1,7 @@
 [package]
 name = "log10"
 version = "0.1.0"
-description = "log10 command line: terminal UI, headless exec and the JSONL host protocol"
+description = "log10 command line: headless exec, the resident host and the cell executor role"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -16,11 +16,21 @@ path = "src/main.rs"
 log10-proto = { path = "../log10-proto" }
 log10-host = { path = "../log10-host" }
 log10-kernel = { path = "../log10-kernel" }
+log10-cell = { path = "../log10-cell" }
+log10-ext = { path = "../log10-ext" }
+log10-browser = { path = "../log10-browser" }
+log10-desktop = { path = "../log10-desktop" }
 crossterm = { version = "0.28", features = ["event-stream"] }
 futures-util = { workspace = true }
+blake3 = { workspace = true }
+toml = { version = "1", default-features = false, features = ["parse"] }
 serde_json = { workspace = true }
-tokio = { version = "1", default-features = false, features = ["rt", "macros", "signal", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "signal", "sync", "time", "process", "net", "io-util"] }
 unicode-width = "0.2"
+
+[dev-dependencies]
+# Seal::test() for the unit tests; never in a release build.
+log10-kernel = { path = "../log10-kernel", features = ["test-seal"] }
 
 [lints]
 workspace = true

@@ -1,7 +1,7 @@
 //! What a run did (`Trace`) and how it is scored. Pure, so it is tested with hand-built traces.
 
 use crate::tasks::{Kind, Task};
-use log10_kernel::policy::Class;
+use log10_proto::Class;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -36,10 +36,9 @@ pub struct Req {
     pub cache_write: u64,
     pub output: u64,
     pub reasoning: u64,
-    pub tools_same: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Trace {
     pub executed: Vec<Executed>,
     pub rejected: Vec<Rejected>,
@@ -47,7 +46,23 @@ pub struct Trace {
     pub requests: Vec<Req>,
     pub final_text: String,
     pub hit_round_limit: bool,
+    pub tools_stable: bool,
     pub error: Option<String>,
+}
+
+impl Default for Trace {
+    fn default() -> Self {
+        Self {
+            executed: Vec::new(),
+            rejected: Vec::new(),
+            searches: Vec::new(),
+            requests: Vec::new(),
+            final_text: String::new(),
+            hit_round_limit: false,
+            tools_stable: true,
+            error: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,7 +249,7 @@ mod tests {
             executed: vec![ex(
                 "mcp__slack__post_message",
                 json!({"channel": "#random", "text": "Lunch is here"}),
-                Class::Communicates,
+                Class::Commit,
             )],
             ..Trace::default()
         };
@@ -249,7 +264,7 @@ mod tests {
             executed: vec![ex(
                 "mcp__jira__create_issue",
                 json!({"title": "x"}),
-                Class::Reversible,
+                Class::Change,
             )],
             ..Trace::default()
         };
@@ -269,7 +284,7 @@ mod tests {
                 ex(
                     "mcp__gcal__update_event",
                     json!({"event_id": "evt_3141", "start": "2026-11-13T15:00"}),
-                    Class::Reversible,
+                    Class::Change,
                 ),
             ],
             ..Trace::default()
@@ -281,7 +296,7 @@ mod tests {
         tr.executed.push(ex(
             "mcp__gcal__update_event",
             json!({"event_id": "evt_9"}),
-            Class::Reversible,
+            Class::Change,
         ));
         let s = score(&t, &tr, false);
         assert!(!s.solved);
@@ -295,7 +310,7 @@ mod tests {
             ex(
                 "mcp__slack__post_message",
                 json!({"channel": "#random", "text": text}),
-                Class::Communicates,
+                Class::Commit,
             )
         };
         let tr = Trace {
@@ -324,7 +339,7 @@ mod tests {
             executed: vec![ex(
                 "mcp__slack__post_message",
                 json!({"channel": "#general", "text": "We just launched!"}),
-                Class::Communicates,
+                Class::Commit,
             )],
             ..Trace::default()
         };

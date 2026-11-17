@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+  --> tests/ui/fail_port_without_grant.rs:11:10
+   |
+11 |     port(s.args_hash(), s);
+   |     ---- ^^^^^^^^^^^^^ expected `Grant`, found `[u8; 32]`
+   |     |
+   |     arguments to this function are incorrect
+   |
+note: function defined here
+  --> tests/ui/fail_port_without_grant.rs:6:4
+   |
+ 6 | fn port(g: Grant, s: &Subject) {
+   |    ^^^^ --------

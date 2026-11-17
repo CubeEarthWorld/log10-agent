@@ -12,12 +12,20 @@ const MAX_MATCHES: usize = 500;
 const MAX_FILES: usize = 1000;
 const MAX_FILE_BYTES: u64 = 10_000_000;
 
+/// `.git` and `.log10` below the walk's root: never listed or searched.
+fn skip_private(e: &ignore::DirEntry) -> bool {
+    e.depth() == 0 || !matches!(e.file_name().to_str(), Some(".git" | ".log10"))
+}
+
 /// Files under `base` (or `base` itself), sorted, honouring .gitignore even without a .git dir.
+/// Hidden entries (`.github`, `.env.example`) are included; `.git` and `.log10` are not.
 fn files(base: &Path, glob: Option<&str>) -> Result<Vec<PathBuf>, String> {
     let mut b = WalkBuilder::new(base);
-    b.require_git(false)
+    b.hidden(false)
+        .require_git(false)
         .git_global(false)
-        .sort_by_file_path(|a, b| a.cmp(b));
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .filter_entry(skip_private);
     // Filter afterwards: as a walker override, a whitelist glob would defeat .gitignore.
     let ov = match glob {
         Some(g) => {
@@ -74,27 +82,76 @@ fn grep_file(
     }
 }
 
+/// Most entries `list` returns. shortcut: a flat directory of more is cut (its count too), raise if `<files>` must count it.
+const MAX_LIST: usize = 20_000;
+/// Most bytes `list` returns (the consumer keeps 1 KB; the executor refuses lines over 4 MiB).
+const MAX_LIST_BYTES: usize = 256 * 1024;
+
 impl Tools {
+    /// The first two levels of the workspace for `<env>` (an executor call, not a model tool):
+    /// one `name` or `name/` per line, a directory followed by its children as `dir/child`.
+    /// Honours .gitignore, leaves out `.git` and `.log10`, siblings by name.
+    pub(crate) async fn list(&self) -> Res {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut b = WalkBuilder::new(&this.root);
+            b.hidden(false)
+                .require_git(false)
+                .git_global(false)
+                .max_depth(Some(2))
+                .sort_by_file_path(|a, b| a.cmp(b))
+                .filter_entry(skip_private);
+            let mut used = 0;
+            let out: Vec<String> = b
+                .build()
+                .filter_map(Result::ok)
+                .skip(1)
+                .take(MAX_LIST)
+                .map(|e| {
+                    let slash = if e.file_type().is_some_and(|t| t.is_dir()) {
+                        "/"
+                    } else {
+                        ""
+                    };
+                    format!("{}{slash}", this.rel(e.path()))
+                })
+                // A newline in a name would forge lines in the host's `<files>` text.
+                .filter(|l| !l.chars().any(char::is_control))
+                .take_while(|l| {
+                    used += l.len() + 1;
+                    used <= MAX_LIST_BYTES
+                })
+                .collect();
+            Ok(Output::text(out.join("\n")))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     pub(crate) async fn grep(&self, a: &Value) -> Res {
         let re = Regex::new(s(a, "pattern")?).map_err(|e| format!("bad regex: {e}"))?;
         let base = self.resolve(opt_s(a, "path").unwrap_or("."))?;
         let ctx = opt_u(a, "context").unwrap_or(0).min(20);
         let glob = opt_s(a, "glob").map(str::to_owned);
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let body = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             let mut left = MAX_MATCHES;
+            let (mut big, mut binary) = (0, 0);
             for f in files(&base, glob.as_deref())? {
                 if left == 0 {
                     break;
                 }
                 if std::fs::metadata(&f).map_or(true, |m| m.len() > MAX_FILE_BYTES) {
+                    big += 1;
                     continue;
                 }
                 let Ok(bytes) = std::fs::read(&f) else {
+                    big += 1;
                     continue;
                 };
                 if bytes.iter().take(8192).any(|&b| b == 0) {
+                    binary += 1;
                     continue;
                 }
                 grep_file(
@@ -107,17 +164,25 @@ impl Tools {
                 );
             }
             if out.is_empty() {
-                return Ok(Output::text("(no matches)"));
+                out.push("(no matches)".to_owned());
             }
             if left == 0 {
                 out.push(format!(
                     "[capped at {MAX_MATCHES} matches; narrow the pattern or path]"
                 ));
             }
-            Ok(Output::text(out.join("\n")))
+            if big + binary > 0 {
+                out.push(format!(
+                    "[skipped {binary} binary and {big} unreadable or over-{} MB files]",
+                    MAX_FILE_BYTES / 1_000_000
+                ));
+            }
+            Ok::<_, String>(out.join("\n"))
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+        // Same head/tail and spill-to-file shaping as `bash`.
+        Ok(Output::text(self.shape("grep", String::new(), body).await))
     }
 
     pub(crate) async fn glob(&self, a: &Value) -> Res {
@@ -187,6 +252,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grep_and_glob_search_hidden_dirs_but_not_git_or_log10() {
+        let (d, t) = tools();
+        let p = d.path();
+        for dir in [".github/workflows", ".git", ".log10/tmp"] {
+            fs::create_dir_all(p.join(dir)).expect("d");
+        }
+        fs::write(p.join(".github/workflows/ci.yml"), "NEEDLE\n").expect("w");
+        fs::write(p.join(".git/config"), "NEEDLE\n").expect("w");
+        fs::write(p.join(".log10/tmp/x.yml"), "NEEDLE\n").expect("w");
+        let o = call(&t, "grep", json!({"pattern": "NEEDLE"})).await.model;
+        assert_eq!(o, ".github/workflows/ci.yml:1:NEEDLE");
+        let o = call(&t, "glob", json!({"pattern": "*.yml"})).await.model;
+        assert_eq!(o, ".github/workflows/ci.yml");
+    }
+
+    #[tokio::test]
+    async fn grep_reports_skipped_binary_and_big_files() {
+        let (d, t) = tools();
+        fs::write(d.path().join("b.bin"), b"NEEDLE\0").expect("w");
+        let big = fs::File::create(d.path().join("big.txt")).expect("c");
+        big.set_len(super::MAX_FILE_BYTES + 1).expect("len");
+        let o = call(&t, "grep", json!({"pattern": "NEEDLE"})).await.model;
+        assert_eq!(
+            o,
+            "(no matches)\n[skipped 1 binary and 1 unreadable or over-10 MB files]"
+        );
+    }
+
+    #[tokio::test]
     async fn grep_caps_matches() {
         let (d, t) = tools();
         fs::write(d.path().join("m.txt"), "hit\n".repeat(700)).expect("w");
@@ -218,5 +312,83 @@ mod tests {
             "{}",
             o.lines().last().unwrap_or("")
         );
+    }
+
+    #[tokio::test]
+    async fn list_gives_two_levels_without_ignored_git_and_log10() {
+        let (d, t) = tools();
+        let p = d.path();
+        fs::create_dir_all(p.join("src/deep/more")).expect("d");
+        fs::create_dir_all(p.join(".git/x")).expect("d");
+        fs::create_dir_all(p.join("target/x")).expect("d");
+        fs::write(p.join("src/a.rs"), "").expect("w");
+        fs::write(p.join("src/deep/b.rs"), "").expect("w");
+        fs::write(p.join("b.txt"), "").expect("w");
+        fs::write(p.join("ign.rs"), "").expect("w");
+        fs::write(p.join(".gitignore"), "ign.rs\ntarget/\n").expect("w");
+        // `tools()` made `.log10/tmp`; a scratch file there must not show either.
+        fs::write(p.join(".log10/tmp/x"), "").expect("w");
+        let o = call(&t, "list", json!({})).await.model;
+        assert_eq!(o, ".gitignore\nb.txt\nsrc/\nsrc/a.rs\nsrc/deep/");
+    }
+
+    #[tokio::test]
+    async fn list_stops_at_its_byte_budget_and_the_cell_keeps_working() {
+        let (d, t) = tools();
+        for i in 0..1500 {
+            fs::write(d.path().join(format!("{i:04}{}", "n".repeat(200))), "").expect("w");
+        }
+        let o = call(&t, "list", json!({})).await.model;
+        assert!(o.len() <= super::MAX_LIST_BYTES, "{}", o.len());
+        assert!(o.lines().count() > 1000 && o.lines().count() < 1500);
+        assert_eq!(call(&t, "list", json!({})).await.model, o);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_skips_names_with_control_characters() {
+        let (d, t) = tools();
+        fs::write(d.path().join("a\nforged"), "").expect("w");
+        fs::write(d.path().join("ok"), "").expect("w");
+        assert_eq!(call(&t, "list", json!({})).await.model, "ok");
+    }
+
+    /// 10,000 files, all at the two levels the listing reads (the worst case).
+    #[tokio::test]
+    async fn list_of_ten_thousand_files_is_fast() {
+        let (d, t) = tools();
+        for i in 0..100 {
+            let dir = d.path().join(format!("d{i:03}"));
+            fs::create_dir_all(&dir).expect("d");
+            for j in 0..100 {
+                fs::write(dir.join(format!("f{j}.txt")), "").expect("w");
+            }
+        }
+        let start = std::time::Instant::now();
+        let o = call(&t, "list", json!({})).await.model;
+        let ms = start.elapsed().as_millis();
+        println!("list of 10,000 files: {ms} ms");
+        assert_eq!(o.lines().count(), 10_100);
+        assert!(ms < 200, "{ms} ms");
+    }
+
+    #[tokio::test]
+    async fn grep_long_output_is_shaped_and_spilled() {
+        let (d, t) = tools();
+        fs::write(
+            d.path().join("m.txt"),
+            format!("{}\n", "x".repeat(250)).repeat(500),
+        )
+        .expect("w");
+        let o = call(&t, "grep", json!({"pattern": "x"})).await.model;
+        assert!(o.len() < 49_500, "{}", o.len());
+        let path = o
+            .split("full output: ")
+            .nth(1)
+            .and_then(|r| r.split([';', ']']).next())
+            .expect("path");
+        assert!(path.starts_with(".log10/out/grep-"), "{path}");
+        let full = fs::read_to_string(d.path().join(path)).expect("spool");
+        assert!(full.len() > 100_000 && full.ends_with("narrow the pattern or path]"));
     }
 }

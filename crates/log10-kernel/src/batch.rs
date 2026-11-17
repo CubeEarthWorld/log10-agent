@@ -1,39 +1,45 @@
-//! Splits one response's calls into concurrent batches by declared access (§3.6).
+//! Splits one response's calls into concurrent groups by their declared touches (§3.3).
 
+use crate::key::{canonical_target, under};
+use log10_proto::{Class, Target, Touch};
 use std::ops::Range;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    Read,
-    Write,
-    Exclusive,
-    Spawn,
+/// Two touches clash when their targets overlap (equal, or one below the other) and either one
+/// changes or commits. Reads of the same target never clash.
+fn clash(a: &Touch, b: &Touch) -> bool {
+    let overlap = under(&a.target.0, &b.target.0) || under(&b.target.0, &a.target.0);
+    overlap && (a.class > Class::Read || b.class > Class::Read)
 }
 
-/// The access of a call to the built-in cell tools. Unknown tools are `Exclusive` (the safe barrier).
-pub fn access(name: &str) -> Access {
-    match name {
-        "read" | "grep" | "glob" => Access::Read,
-        "edit" | "write" => Access::Write,
-        _ => Access::Exclusive,
-    }
-}
-
-/// Consecutive Read/Spawn calls form one batch; each Write/Exclusive is its own barrier.
-pub fn plan(calls: &[Access]) -> Vec<Range<usize>> {
+/// Consecutive groups in call order: a call joins the open group unless one of its touches
+/// clashes with a touch already in it. `touches[i]` are call i's touches; plan compares their
+/// canonical names itself (`key::canonical_target`), so `cell:./a.rs` and `cell:a.rs` (and, on
+/// Windows, `cell:A.rs`) are one target whatever the caller passed.
+pub fn plan(touches: &[Vec<Touch>]) -> Vec<Range<usize>> {
+    let touches: Vec<Vec<Touch>> = touches
+        .iter()
+        .map(|c| {
+            c.iter()
+                .map(|t| Touch {
+                    target: Target(
+                        canonical_target(&t.target.0).unwrap_or_else(|| t.target.0.clone()),
+                    ),
+                    class: t.class,
+                })
+                .collect()
+        })
+        .collect();
     let mut out = Vec::new();
     let mut start = 0;
-    for (i, a) in calls.iter().enumerate() {
-        if matches!(a, Access::Write | Access::Exclusive) {
-            if start < i {
-                out.push(start..i);
-            }
-            out.push(i..i + 1);
-            start = i + 1;
+    for (i, t) in touches.iter().enumerate() {
+        let open = touches.get(start..i).unwrap_or_default();
+        if open.iter().flatten().any(|o| t.iter().any(|n| clash(o, n))) {
+            out.push(start..i);
+            start = i;
         }
     }
-    if start < calls.len() {
-        out.push(start..calls.len());
+    if start < touches.len() {
+        out.push(start..touches.len());
     }
     out
 }
@@ -41,50 +47,76 @@ pub fn plan(calls: &[Access]) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use log10_proto::Target;
     use proptest::prelude::*;
 
-    fn arb_access() -> impl Strategy<Value = Access> {
-        prop_oneof![
-            Just(Access::Read),
-            Just(Access::Write),
-            Just(Access::Exclusive),
-            Just(Access::Spawn)
-        ]
+    fn t(target: &str, class: Class) -> Touch {
+        Touch {
+            target: Target(target.into()),
+            class,
+        }
     }
 
-    #[test]
-    fn access_maps_tools() {
-        assert_eq!(access("grep"), Access::Read);
-        assert_eq!(access("edit"), Access::Write);
-        assert_eq!(access("bash"), Access::Exclusive);
+    fn arb_touch() -> impl Strategy<Value = Touch> {
+        let target = prop_oneof![
+            Just("cell:"),
+            Just("cell:a.rs"),
+            Just("cell:b.rs"),
+            Just("cell:src"),
+            Just("cell:src/c.rs"),
+            Just("net:a.org"),
+        ];
+        let class = prop_oneof![Just(Class::Read), Just(Class::Change), Just(Class::Commit)];
+        (target, class).prop_map(|(g, c)| t(g, c))
     }
 
     proptest! {
+        /// An order-keeping partition; no group holds two clashing calls, so no group holds two
+        /// changes of one target; and each group is maximal.
         #[test]
-        fn ranges_partition_in_order(calls in prop::collection::vec(arb_access(), 0..30)) {
-            let ranges = plan(&calls);
+        fn groups_partition_in_order_without_clashes(calls in prop::collection::vec(prop::collection::vec(arb_touch(), 0..3), 0..20)) {
+            let groups = plan(&calls);
             let mut next = 0;
-            let mut prev_barrier = true;
-            for r in &ranges {
-                prop_assert_eq!(r.start, next);
-                prop_assert!(r.end > r.start);
-                let barrier = calls[r.clone()].iter().any(|a| matches!(a, Access::Write | Access::Exclusive));
-                prop_assert!(!barrier || r.len() == 1);
-                // Maximal: two concurrent batches are never adjacent.
-                prop_assert!(barrier || prev_barrier);
-                prev_barrier = barrier;
-                next = r.end;
+            for g in &groups {
+                prop_assert_eq!(g.start, next);
+                prop_assert!(g.end > g.start);
+                let members = &calls[g.clone()];
+                for (i, a) in members.iter().enumerate() {
+                    for b in &members[i + 1..] {
+                        prop_assert!(!a.iter().any(|x| b.iter().any(|y| clash(x, y))));
+                    }
+                }
+                if g.end < calls.len() {
+                    let first = &calls[g.end];
+                    prop_assert!(members.iter().flatten().any(|o| first.iter().any(|n| clash(o, n))));
+                }
+                next = g.end;
             }
             prop_assert_eq!(next, calls.len());
         }
     }
 
     #[test]
-    fn example() {
-        use Access::*;
-        assert_eq!(
-            plan(&[Read, Spawn, Write, Write, Read, Exclusive, Read]),
-            vec![0..2, 2..3, 3..4, 4..5, 5..6, 6..7]
-        );
+    fn writes_to_different_files_share_a_group() {
+        use Class::*;
+        let calls = vec![
+            vec![t("cell:a.rs", Change)],
+            vec![t("cell:b.rs", Change)],
+            vec![t("cell:a.rs", Read), t("net:a.org", Read)],
+            vec![t("cell:src/c.rs", Change)],
+            vec![t("cell:src", Commit)],
+            vec![t("svc:mcp/x", Commit)],
+            vec![t("svc:mcp/x", Commit)],
+            vec![],
+            vec![t("cell:", Commit)],
+            vec![t("cell:a.rs", Read)],
+        ];
+        assert_eq!(plan(&calls), vec![0..2, 2..4, 4..6, 6..9, 9..10]);
+        let same = vec![
+            vec![t("cell:./src//a.rs", Change)],
+            vec![t("CELL:src\\a.rs", Change)],
+        ];
+        assert_eq!(plan(&same), vec![0..1, 1..2]);
+        assert!(plan(&[]).is_empty());
     }
 }

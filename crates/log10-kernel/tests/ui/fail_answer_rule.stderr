@@ -1,0 +1,10 @@
+error[E0624]: associated function `new` is private
+ --> tests/ui/fail_answer_rule.rs:7:26
+  |
+7 |     let _r = AnswerRule::new(&key, &Labels::default(), Choice::Allow);
+  |                          ^^^ private associated function
+  |
+ ::: src/seal.rs
+  |
+  |     pub(crate) fn new(key: &ScopeKey, labels: &Labels, choice: Choice) -> Self {
+  |     -------------------------------------------------------------------------- private associated function defined here

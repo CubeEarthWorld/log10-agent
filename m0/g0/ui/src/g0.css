@@ -1,0 +1,12 @@
+/* G0 layout only; colours and sizes come from tokens.css. */
+.g0{display:flex;flex-direction:column;height:100vh;padding:0 var(--s4);background:var(--bg)}
+.g0-list{flex:1;min-height:0;overflow-y:auto;position:relative;margin-top:var(--s3);background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-window)}
+.g0-rows{position:relative}
+.g0-row{position:absolute;left:0;right:0;height:28px;padding:0 var(--s3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:var(--type-12)/28px var(--mono)}
+/* The textarea's text is transparent; the mirror under it draws the text with /name in blue. */
+.g0-field{position:relative}
+.g0-field>.mirror,.g0-field>textarea{font:inherit;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;padding:0;margin:0;border:0}
+.g0-field>.mirror{position:absolute;inset:0;pointer-events:none;color:var(--text);overflow:hidden}
+.g0-field>textarea{position:relative;display:block;color:transparent;caret-color:var(--text)}
+.g0-field>textarea::placeholder{color:var(--muted)}
+.mirror .cmd{color:var(--accent)}

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/log10-proto", "crates/log10-kernel", "crates/log10-host", "crates/log10-cell", "crates/log10", "crates/log10-bench", "crates/log10-gui"]
-default-members = ["crates/log10-proto", "crates/log10-kernel", "crates/log10-host", "crates/log10-cell", "crates/log10"]
+members = ["crates/log10-proto", "crates/log10-kernel", "crates/log10-host", "crates/log10-cell", "crates/log10-ext", "crates/log10-browser", "crates/log10-desktop", "crates/log10", "crates/log10-bench", "crates/log10-gui", "crates/log10-ui"]
+default-members = ["crates/log10-proto", "crates/log10-kernel", "crates/log10-host", "crates/log10-cell", "crates/log10-ext", "crates/log10"]
 
 [workspace.package]
 edition = "2024"
@@ -17,7 +17,9 @@ blake3 = { version = "1.8", default-features = false, features = ["pure", "std"]
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
 unicode-normalization = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+url = "2.5"
 proptest = "1"
+trybuild = "1"
 
 # Every crate opts in with `[lints] workspace = true`.
 [workspace.lints.rust]

@@ -1,0 +1,21 @@
+### shell only (true) 1
+true
+### shell only (true) 2
+true
+### shell only (true) 3
+true
+### one coreutils builtin (tr)
++ X
+echo x | tr x X
+### three coreutils in a pipe
++ 1
+printf 'a\n' | sort | uniq | wc -l
+### external grep.exe
++ 1
+echo a | grep -c a
+### cargo test
++ test result: ok. 1 passed
+cargo test 2>&1 | tail -n 3
+### cargo build error exit code
++ status=101
+cargo build --bin nope >/dev/null 2>&1; echo status=$?

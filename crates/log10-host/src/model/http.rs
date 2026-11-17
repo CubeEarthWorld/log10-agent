@@ -11,9 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+
+/// One kept-alive HTTP/1.1 connection to a provider endpoint.
+pub type Conn = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
 
 const CONNECT: Duration = Duration::from_secs(30);
 const HEADERS: Duration = Duration::from_secs(120);
@@ -88,12 +91,21 @@ fn target(p: &Provider) -> Result<Target, Error> {
 }
 
 /// Sends `body` and returns once the first event arrived (or the attempt failed before it).
+/// A connection whose answer was read to the end is kept in `cache` for the next request.
 pub(super) async fn open(
     p: &Provider,
     tls: &Arc<rustls::ClientConfig>,
     body: Vec<u8>,
+    cache: &Arc<Mutex<Option<Conn>>>,
 ) -> Result<mpsc::Receiver<Item>, Error> {
     let t = target(p)?;
+    let req = request(p, &t, body)?;
+    if let Some(mut sender) = cache.lock().await.take()
+        && let Ok(Ok(resp)) = timeout(HEADERS, sender.send_request(req.clone())).await
+    {
+        return finish(sender, resp, p, cache).await;
+    }
+    // A stale kept connection falls through to a new one below.
     let tcp = timeout(CONNECT, TcpStream::connect((t.host.as_str(), t.port)))
         .await
         .map_err(|_| retryable("connect timed out"))?
@@ -105,9 +117,9 @@ pub(super) async fn open(
             .connect(name, tcp)
             .await
             .map_err(|e| retryable(format!("tls handshake: {e}")))?;
-        exchange(s, p, &t, body).await
+        exchange(s, p, req, cache).await
     } else {
-        exchange(tcp, p, &t, body).await
+        exchange(tcp, p, req, cache).await
     }
 }
 
@@ -139,13 +151,12 @@ fn request(p: &Provider, t: &Target, body: Vec<u8>) -> Result<http::Request<Full
 async fn exchange<I>(
     io: I,
     p: &Provider,
-    t: &Target,
-    body: Vec<u8>,
+    req: http::Request<Full<Bytes>>,
+    cache: &Arc<Mutex<Option<Conn>>>,
 ) -> Result<mpsc::Receiver<Item>, Error>
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let req = request(p, t, body)?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
         .map_err(|e| retryable(format!("http handshake: {e}")))?;
@@ -154,6 +165,17 @@ where
         .await
         .map_err(|_| retryable("timed out waiting for response headers"))?
         .map_err(|e| retryable(format!("send: {e}")))?;
+    finish(sender, resp, p, cache).await
+}
+
+/// Handles the response: an error is read and classified (the connection is dropped); a stream
+/// is pumped to the caller, and its connection returns to the cache once fully read.
+async fn finish(
+    sender: Conn,
+    resp: http::Response<hyper::body::Incoming>,
+    p: &Provider,
+    cache: &Arc<Mutex<Option<Conn>>>,
+) -> Result<mpsc::Receiver<Item>, Error> {
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let retry_after = resp
@@ -174,7 +196,14 @@ where
     }
     let (tx, rx) = mpsc::channel(64);
     let (first_tx, first_rx) = oneshot::channel();
-    tokio::spawn(pump(resp.into_body(), p.format, tx, first_tx));
+    tokio::spawn(pump(
+        resp.into_body(),
+        p.format,
+        tx,
+        first_tx,
+        sender,
+        cache.clone(),
+    ));
     match first_rx.await {
         Ok(Ok(())) => Ok(rx),
         Ok(Err(e)) => Err(e.into()),
@@ -237,15 +266,19 @@ async fn pump(
     format: Format,
     tx: mpsc::Sender<Item>,
     first: oneshot::Sender<Result<(), ModelError>>,
+    sender: Conn,
+    cache: Arc<Mutex<Option<Conn>>>,
 ) {
     let mut first = Some(first);
     let mut dec = Decoder::new(format);
+    let mut done = false;
     loop {
         let (step, eof) = match timeout(IDLE, body.frame()).await {
             Err(_) => (
                 Err(ModelError::Retryable("stream idle timeout".into())),
                 false,
             ),
+            Ok(Some(Ok(_))) if done => (Ok(vec![]), false),
             Ok(Some(Ok(f))) => (f.into_data().map_or(Ok(vec![]), |d| dec.feed(&d)), false),
             Ok(Some(Err(e))) => (
                 Err(ModelError::Retryable(format!("stream read: {e}"))),
@@ -260,9 +293,14 @@ async fn pump(
                         return;
                     }
                 }
-                if eof || dec.is_done() {
+                if eof {
+                    // Fully read: this connection can serve the next request.
+                    *cache.lock().await = Some(sender);
                     return;
                 }
+                // After the terminal event, drain to the end without emitting, so the
+                // connection is reusable; a cancelled or failed stream drops it instead.
+                done |= dec.is_done();
             }
             Err(e) => {
                 emit(&tx, &mut first, Err(e)).await;

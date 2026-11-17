@@ -1,63 +1,240 @@
-//! Commands (Front → Host) and events (Host → Front). Types only (spec/design.md §3.7).
+//! Types shared by Front, Host and kernel (spec/v2/design.md §3.3, §3.5, §3.7). Types only: no
+//! logic beyond a few one-line accessors, no dependency but serde.
 #![forbid(unsafe_code)]
 
+mod entry;
+mod wire;
+
+pub use entry::*;
+pub use wire::*;
+
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SessionId(pub String);
+macro_rules! id {
+    ($($(#[$m:meta])* $name:ident),* $(,)?) => {$(
+        $(#[$m])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+    )*};
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RunId(pub String);
-
-/// An approval request (one card in the attention queue).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RequestId(pub String);
+id! {
+    SessionId,
+    RunId,
+    /// One card in the attention queue.
+    RequestId,
+    /// A tool call, as the model named it.
+    CallId,
+    OperatorId,
+    PartyId,
+    /// An Operator's role (`admin`, `agent`, ...): who may answer a card.
+    RoleName,
+    /// Hex blake3 of (tool, normalised Touch, normalised arguments). Grants and coalescing use it.
+    InstanceKey,
+}
 
 /// Per-topic monotone event number; also a log position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Seq(pub u64);
 
-/// Hex blake3 of an effect; equal keys are coalesced into one approval card.
+/// JSON text: tool arguments and schemas. The kernel parses it; proto does not depend on a JSON
+/// value type, so no Entry holds an untyped value.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Json(pub String);
+
+/// blake3 of a stored body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Blob(pub [u8; 32]);
+
+/// What a context contains (§3.3). Open set; `external` and `private` are built in.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct EffectKey(pub String);
+pub struct Label(pub String);
 
+pub const EXTERNAL: &str = "external";
+/// The built-in restricted label.
+pub const PRIVATE: &str = "private";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Labels(pub BTreeSet<Label>);
+
+impl Labels {
+    pub fn of(names: &[&str]) -> Self {
+        Self(names.iter().map(|n| Label((*n).to_owned())).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn is_subset(&self, o: &Labels) -> bool {
+        self.0.is_subset(&o.0)
+    }
+
+    pub fn join(&self, o: &Labels) -> Labels {
+        Labels(self.0.union(&o.0).cloned().collect())
+    }
+}
+
+/// Ordered by power: read < change the tool declared reversible < irreversible commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Class {
+    Read,
+    Change,
+    Commit,
+}
+
+/// A hierarchical name: `cell:`, `net:<host>`, `web:<origin>`, `svc:<port>/<op>`, `ui:<app>`,
+/// `agent:`, `host:`, `config:`. Extensions add namespaces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Target(pub String);
+
+/// The only two domains: inside the cell, and everything else (§3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Domain {
+    Inside,
+    Outside,
+}
+
+impl Target {
+    /// Decided by the name alone, never by where the tool runs.
+    pub fn domain(&self) -> Domain {
+        if self.0.starts_with("cell:") {
+            Domain::Inside
+        } else {
+            Domain::Outside
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Touch {
+    pub target: Target,
+    pub class: Class,
+}
+
+/// A name pattern. Explicit variants, so a name containing `*` is never a wildcard.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pattern {
+    Any,
+    Prefix(String),
+    Exact(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scalar {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonType {
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+/// A closed comparison on one argument field; not an expression language (§3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Op {
+    Eq(Scalar),
+    Le(i64),
+    Ge(i64),
+    In(Vec<Scalar>),
+    Type(JsonType),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Cond {
+    /// JSON pointer into the arguments (`/amount`).
+    pub field: String,
+    pub op: Op,
+}
+
+/// Ordered by strictness; the join is `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permit {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// One rule (§3.3). Its source is not a field: it is the slot of the kernel's rule set the Host
+/// put it in, which the Host decides by where it read it (code, home file, workspace, extension).
+/// A file therefore cannot claim to be the developer or the Operator.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Rule {
+    pub tool: Pattern,
+    pub target: Pattern,
+    /// The strongest class the rule covers.
+    pub class: Class,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<Cond>,
+    /// Loosening sources: an `allow` is valid only while every context label is in this set.
+    /// Tightening sources: the rule applies once all these labels are present (empty = always).
+    #[serde(default, skip_serializing_if = "Labels::is_empty")]
+    pub labels: Labels,
+    /// Operator roles that may answer the confirmation this rule asks for; empty = any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<RoleName>,
+    pub value: Permit,
+}
+
+/// A restricted label and the targets a context carrying it may still reach without a human.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Restricted {
+    pub label: Label,
+    pub allow: Vec<Pattern>,
+}
+
+/// The three modes (§3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     ReadOnly,
-    Auto,
-    FullAccess,
+    Normal,
+    Full,
 }
 
-/// A secret value (an API key). It serializes as a plain string so a front can send it, but its
-/// `Debug` never shows it, so a logged command or error cannot leak it.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Secret(pub String);
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("***")
-    }
-}
-
-/// How a tool is shown to the model (design 3.4). Presentation, never access control.
+/// The course of a run, set by the Operator.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Exposure {
-    /// Declared from the first request.
-    Direct,
-    /// Listed by name; its definition reaches the model through `tool_search` or `tool_call`.
+pub enum Course {
     #[default]
-    Deferred,
-    /// Registered, never shown, never executed.
-    Hidden,
+    Running,
+    Paused,
+    /// Final: no task starts again.
+    Stopped,
+}
+
+/// Who answers confirmations for a session root (§3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Approver {
+    Human,
+    Reviewer,
+    Developer,
+    /// Every confirmation is refused (the headless default).
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,590 +244,157 @@ pub enum Choice {
     Deny,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     Once,
+    Session,
     Run,
     Always,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Answer {
-    pub request: RequestId,
-    pub choice: Choice,
-    pub scope: Scope,
+/// (tool, target, class): what "this session / this run / always" answers become rules for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ScopeKey {
+    pub tool: String,
+    pub target: Target,
+    pub class: Class,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Topic {
-    Session(SessionId),
-    Fleet,
-    Attention,
-    Settings,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Envelope {
-    pub id: u64,
-    pub cmd: Command,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Command {
-    Submit {
-        session: SessionId,
-        text: String,
-    },
-    Cancel {
-        session: SessionId,
-    },
-    Answer(Answer),
-    Subscribe {
-        topic: Topic,
-        from: Option<Seq>,
-    },
-    Unsubscribe {
-        topic: Topic,
-    },
-    NewSession {
-        builder: String,
-        workspace: String,
-    },
-    /// A human-started run: `text` goes to a new `lead` session as its first User entry.
-    Spawn {
-        workspace: String,
-        text: String,
-    },
-    SetMode {
-        session: SessionId,
-        mode: Mode,
-    },
-    Pause {
-        run: RunId,
-    },
-    Stop {
-        run: RunId,
-    },
-    Resume {
-        run: RunId,
-    },
-    ReadEntries {
-        session: SessionId,
-        from: Seq,
-        limit: u32,
-    },
-    /// Standing instructions are written by the human only (§3.9); the leader can only propose
-    /// one, which arrives as an attention item. The list is the `Settings` topic.
-    AddStanding {
-        text: String,
-    },
-    EditStanding {
-        id: u64,
-        text: String,
-    },
-    DeleteStanding {
-        id: u64,
-    },
-    /// The human loads a deferred tool into a session (`/use`): recorded as `Admin::Loaded`
-    /// until the next compaction. A developer-hidden tool cannot be loaded.
-    UseTool {
-        session: SessionId,
-        tool: String,
-    },
-    /// Reply: `[SessionInfo]`, newest first.
-    ListSessions,
-    /// Reply: `ConfigView` (never the key).
-    GetConfig,
-    /// Saves the provider in `config.json`; reply `{"restart": true}` (no live model swap).
-    SetProvider {
-        provider: String,
-        base_url: Option<String>,
-        model: String,
-        effort: Option<String>,
-        /// Id of a key file written by `SetKey`.
-        key: Option<String>,
-    },
-    SetKey {
-        id: String,
-        key: Secret,
-    },
-    /// A new session that starts as a copy of `session` before the position `at` (the end when
-    /// `None`); the original stays as it was. Reply `{"session": id}`.
-    Fork {
-        session: SessionId,
-        at: Option<Seq>,
-    },
-    /// Reply: `[ToolInfo]`, for the host's tools or, with `session`, as that session sees them.
-    ListTools {
-        session: Option<SessionId>,
-    },
-    /// Saved; effective in sessions opened after this (a session's tool array is fixed).
-    SetToolExposure {
-        pattern: String,
-        exposure: Exposure,
-    },
-    /// `config` is an MCP server config. It is saved and shown as a card; it starts on approval.
-    AddMcp {
-        config: Value,
-    },
-    RemoveMcp {
-        name: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Event {
-    /// `result` is command-specific (e.g. entries for `ReadEntries`); `Err` is a message.
-    Reply {
-        id: u64,
-        result: Result<Value, String>,
-    },
-    Snapshot {
-        topic: Topic,
-        seq: Seq,
-        state: State,
-    },
-    Delta {
-        topic: Topic,
-        seq: Seq,
-        change: Change,
-    },
-    /// The Host dropped deltas for this subscriber; resubscribe. The Host never terminates on overload.
-    Lagged { topic: Topic },
-    /// A piece of the answer being streamed. For screens only: it is not logged, may be dropped
-    /// under load, and the finished `Assistant` entry replaces it.
-    Partial { session: SessionId, text: String },
-    /// A turn started by `Submit` has ended (after its last entry was published). Sent to the
-    /// session's subscribers and to the connection that submitted.
-    TurnDone {
-        session: SessionId,
-        outcome: TurnEnd,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnEnd {
-    /// The model stopped (and the stop check, if any, was satisfied or gave up).
-    Done,
-    Cancelled,
-    Failed {
-        message: String,
-    },
-}
-
-/// Session entries are `Value` because the Entry type lives in log10-kernel, which depends on this crate.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum State {
-    Session(Vec<Value>),
-    Fleet(Vec<Run>),
-    Attention(Vec<AttentionItem>),
-    Settings(Value),
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Change {
-    Entry(Value),
-    /// Upsert of one task, keyed by (run, session).
-    Task {
-        run: RunId,
-        task: Task,
-    },
-    Attention(AttentionItem),
-    Resolved(RequestId),
-    Settings(Value),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Run {
-    pub run: RunId,
-    pub tasks: Vec<Task>,
-}
-
+/// Who may call a tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Status {
-    Pending,
-    Running,
-    Done,
-    Failed,
-    Cancelled,
+pub enum Callers {
+    Model,
+    Operator,
+    Both,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Task {
-    pub session: SessionId,
+pub struct ToolSpec {
     pub name: String,
-    /// DAG depth: 0 for tasks without `after`.
-    pub phase: u32,
-    pub status: Status,
+    /// One line.
+    pub summary: String,
+    /// JSON Schema of the arguments.
+    pub schema: Json,
+    pub callers: Callers,
+    /// Running it again after a crash is harmless. Billed or counted reads say `false`.
+    pub retryable: bool,
+    /// Top-level argument fields holding paths; made relative to the cell root before hashing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+/// How a tool is shown to the model. Presentation, never access control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exposure {
+    Direct,
+    #[default]
+    Deferred,
+    Hidden,
+}
+
+/// One row of the exposure table, separate from the rules: it looks at the tool only.
+/// `pattern` matches a tool name; `*` is any run of characters. Later rows win.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposureRule {
+    pub pattern: String,
+    pub exposure: Exposure,
+}
+
+/// Ordered by power: None < Ro < Rw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Workspace {
+    None,
+    Ro,
+    Rw,
+}
+
+/// What the cell shows (§3.3). Paths are relative to the cell root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct View {
+    pub workspace: Workspace,
+    #[serde(default)]
+    pub hidden: BTreeSet<String>,
+    #[serde(default)]
+    pub readonly: BTreeSet<String>,
+    /// Paths whose visibility puts these labels on the session from its start.
+    #[serde(default)]
+    pub labelled: BTreeMap<String, Labels>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Budget {
     pub tokens: u64,
     pub cost_micros: u64,
-    pub elapsed_ms: u64,
+    /// Host clock, milliseconds since the Unix epoch; `None` = no deadline.
+    pub deadline_ms: Option<u64>,
+    /// Agents started in all.
+    pub agents: u32,
+    /// Agents running at once.
+    pub concurrency: u32,
+    /// Writers running at once.
+    pub writers: u32,
+    /// `ask` calls.
+    pub questions: u32,
 }
 
+/// View, mode and tightening rules, and budget. A child's is never more than its parent's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttentionItem {
-    pub request: RequestId,
-    pub effect_key: EffectKey,
-    pub summary: String,
-    /// Number of coalesced requesters.
-    pub count: u32,
-    pub scopes: Vec<Scope>,
-    /// The whole thing being approved (full command, path, setting key); empty = `summary` says it all.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub detail: String,
-}
-
-/// One row of `ListSessions`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionInfo {
-    pub session: SessionId,
-    pub title: String,
-    pub workspace: String,
-    pub model: String,
-    /// Number of entries.
-    pub len: u64,
-    /// The session this one was forked from, and the position it was forked at.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent: Option<SessionId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub at: Option<Seq>,
+pub struct Mandate {
+    pub view: View,
     pub mode: Mode,
+    /// Only tighten.
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    pub budget: Budget,
 }
 
-/// Reply of `GetConfig`. Carries no key: `has_key` says whether one is found.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigView {
-    pub provider: Option<String>,
-    pub base_url: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub key_id: Option<String>,
-    pub has_key: bool,
-    pub api_key_env: Option<String>,
-    /// The OS sandbox in use (`none` until one is wired in).
-    pub cell: String,
-    pub mode: Mode,
-    /// Names of the configured MCP servers.
-    pub mcp: Vec<String>,
+/// Which kind of model runs a task; the Host maps it to a model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    Lead,
+    #[default]
+    Work,
+    Scout,
 }
 
-/// One row of `ListTools`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolInfo {
-    pub name: String,
-    pub group: String,
-    pub description: String,
-    pub exposure: Exposure,
-    /// Callable in the session now (direct, or deferred and loaded).
-    pub loaded: bool,
+/// A task's state in the A2A v1 vocabulary (`TaskState`, the same names on the wire), so a
+/// child, an outside agent and a command-line agent read the same (design §3.9). The mapping to
+/// the `a2a` crate's type is in `log10_ext::agents`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Status {
+    #[serde(rename = "TASK_STATE_SUBMITTED")]
+    Submitted,
+    #[serde(rename = "TASK_STATE_WORKING")]
+    Working,
+    #[serde(rename = "TASK_STATE_COMPLETED")]
+    Completed,
+    #[serde(rename = "TASK_STATE_FAILED")]
+    Failed,
+    #[serde(rename = "TASK_STATE_CANCELED")]
+    Canceled,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod tests {
+    use serde::Serialize;
     use serde::de::DeserializeOwned;
-    use serde_json::json;
 
-    fn round<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(v: T) {
+    pub fn round<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(v: T) {
         let s = serde_json::to_string(&v).unwrap();
         assert_eq!(serde_json::from_str::<T>(&s).unwrap(), v, "{s}");
     }
 
-    fn sid() -> SessionId {
-        SessionId("s1".into())
-    }
-
-    fn item() -> AttentionItem {
-        AttentionItem {
-            request: RequestId("r1".into()),
-            effect_key: EffectKey("ab".into()),
-            summary: "pypi.org read".into(),
-            count: 12,
-            scopes: vec![Scope::Once, Scope::Run, Scope::Always],
-            detail: String::new(),
-        }
-    }
-
-    fn task(status: Status) -> Task {
-        Task {
-            session: sid(),
-            name: "t".into(),
-            phase: 1,
-            status,
-            tokens: 10,
-            cost_micros: 20,
-            elapsed_ms: 30,
-        }
-    }
-
     #[test]
-    fn commands_round_trip() {
-        let run = RunId("run".into());
-        let topics = [
-            Topic::Session(sid()),
-            Topic::Fleet,
-            Topic::Attention,
-            Topic::Settings,
-        ];
-        let mut cmds = vec![
-            Command::Submit {
-                session: sid(),
-                text: "hi".into(),
-            },
-            Command::Cancel { session: sid() },
-            Command::NewSession {
-                builder: "coding".into(),
-                workspace: "/w".into(),
-            },
-            Command::Spawn {
-                workspace: "/w".into(),
-                text: "goal".into(),
-            },
-            Command::Pause { run: run.clone() },
-            Command::Stop { run: run.clone() },
-            Command::Resume { run },
-            Command::ReadEntries {
-                session: sid(),
-                from: Seq(3),
-                limit: 50,
-            },
-            Command::AddStanding { text: "t".into() },
-            Command::EditStanding {
-                id: 1,
-                text: "u".into(),
-            },
-            Command::DeleteStanding { id: 1 },
-            Command::UseTool {
-                session: sid(),
-                tool: "t".into(),
-            },
-            Command::ListSessions,
-            Command::GetConfig,
-            Command::SetProvider {
-                provider: "anthropic".into(),
-                base_url: None,
-                model: "m".into(),
-                effort: None,
-                key: None,
-            },
-            Command::SetProvider {
-                provider: "openai-chat".into(),
-                base_url: Some("http://x/v1".into()),
-                model: "m".into(),
-                effort: Some("low".into()),
-                key: Some("main".into()),
-            },
-            Command::SetKey {
-                id: "main".into(),
-                key: Secret("sk-x".into()),
-            },
-            Command::Fork {
-                session: sid(),
-                at: None,
-            },
-            Command::Fork {
-                session: sid(),
-                at: Some(Seq(4)),
-            },
-            Command::ListTools { session: None },
-            Command::ListTools {
-                session: Some(sid()),
-            },
-            Command::AddMcp {
-                config: json!({"name": "m", "command": "x", "args": ["a"]}),
-            },
-            Command::RemoveMcp { name: "m".into() },
-        ];
-        for exposure in [Exposure::Direct, Exposure::Deferred, Exposure::Hidden] {
-            cmds.push(Command::SetToolExposure {
-                pattern: "mcp__*".into(),
-                exposure,
-            });
+    fn domain_is_the_name_only() {
+        use super::{Domain, Target};
+        assert_eq!(Target("cell:src/a.rs".into()).domain(), Domain::Inside);
+        for t in ["svc:mcp/read", "net:a.org", "CELL:x", "config:mode", ""] {
+            assert_eq!(Target(t.into()).domain(), Domain::Outside, "{t}");
         }
-        for choice in [Choice::Allow, Choice::Deny] {
-            for scope in [Scope::Once, Scope::Run, Scope::Always] {
-                cmds.push(Command::Answer(Answer {
-                    request: RequestId("r".into()),
-                    choice,
-                    scope,
-                }));
-            }
-        }
-        for mode in [Mode::ReadOnly, Mode::Auto, Mode::FullAccess] {
-            cmds.push(Command::SetMode {
-                session: sid(),
-                mode,
-            });
-        }
-        for topic in topics {
-            cmds.push(Command::Subscribe {
-                topic: topic.clone(),
-                from: None,
-            });
-            cmds.push(Command::Subscribe {
-                topic: topic.clone(),
-                from: Some(Seq(7)),
-            });
-            cmds.push(Command::Unsubscribe { topic });
-        }
-        for (id, cmd) in cmds.into_iter().enumerate() {
-            round(Envelope { id: id as u64, cmd });
-        }
-    }
-
-    #[test]
-    fn events_round_trip() {
-        let run = Run {
-            run: RunId("run".into()),
-            tasks: [
-                Status::Pending,
-                Status::Running,
-                Status::Done,
-                Status::Failed,
-                Status::Cancelled,
-            ]
-            .into_iter()
-            .map(task)
-            .collect(),
-        };
-        let states = [
-            State::Session(vec![json!({"user": {"text": "hi"}})]),
-            State::Fleet(vec![run.clone()]),
-            State::Attention(vec![item()]),
-            State::Settings(json!({"mode": "auto"})),
-        ];
-        let changes = [
-            Change::Entry(json!({"summary": {"text": "s"}})),
-            Change::Task {
-                run: run.run.clone(),
-                task: task(Status::Done),
-            },
-            Change::Attention(item()),
-            Change::Resolved(RequestId("r1".into())),
-            Change::Settings(json!(1)),
-        ];
-        round(Event::Reply {
-            id: 1,
-            result: Ok(json!([1, 2])),
-        });
-        round(Event::Reply {
-            id: 2,
-            result: Err("no such session".into()),
-        });
-        round(Event::Lagged {
-            topic: Topic::Fleet,
-        });
-        let detailed = AttentionItem {
-            detail: "rm -rf x".into(),
-            ..item()
-        };
-        round(Event::Delta {
-            topic: Topic::Attention,
-            seq: Seq(0),
-            change: Change::Attention(detailed),
-        });
-        round(SessionInfo {
-            session: sid(),
-            title: "t".into(),
-            workspace: "/w".into(),
-            model: "m".into(),
-            len: 3,
-            parent: Some(SessionId("p".into())),
-            at: Some(Seq(2)),
-            mode: Mode::Auto,
-        });
-        round(SessionInfo {
-            session: sid(),
-            title: String::new(),
-            workspace: String::new(),
-            model: String::new(),
-            len: 0,
-            parent: None,
-            at: None,
-            mode: Mode::ReadOnly,
-        });
-        round(ConfigView {
-            provider: Some("anthropic".into()),
-            base_url: None,
-            model: Some("m".into()),
-            effort: None,
-            key_id: Some("main".into()),
-            has_key: true,
-            api_key_env: None,
-            cell: "none".into(),
-            mode: Mode::ReadOnly,
-            mcp: vec!["fs".into()],
-        });
-        round(ToolInfo {
-            name: "read".into(),
-            group: "core".into(),
-            description: "d".into(),
-            exposure: Exposure::Direct,
-            loaded: true,
-        });
-        round(Event::Partial {
-            session: sid(),
-            text: "par".into(),
-        });
-        for outcome in [
-            TurnEnd::Done,
-            TurnEnd::Cancelled,
-            TurnEnd::Failed {
-                message: "boom".into(),
-            },
-        ] {
-            round(Event::TurnDone {
-                session: sid(),
-                outcome,
-            });
-        }
-        for (i, state) in states.into_iter().enumerate() {
-            round(Event::Snapshot {
-                topic: Topic::Fleet,
-                seq: Seq(i as u64),
-                state,
-            });
-        }
-        for (i, change) in changes.into_iter().enumerate() {
-            round(Event::Delta {
-                topic: Topic::Attention,
-                seq: Seq(i as u64),
-                change,
-            });
-        }
-    }
-
-    #[test]
-    fn secret_never_shows_in_debug_and_is_a_plain_string() {
-        let k = Secret("sk-SECRET".into());
-        assert_eq!(format!("{k:?}"), "***");
-        let c = Command::SetKey {
-            id: "main".into(),
-            key: k,
-        };
-        let env = Envelope {
-            id: 1,
-            cmd: c.clone(),
-        };
-        assert!(!format!("{c:?}{env:?}").contains("sk-SECRET"));
-        let j = serde_json::to_value(&c).unwrap();
-        assert_eq!(j, json!({"set_key": {"id": "main", "key": "sk-SECRET"}}));
-    }
-
-    #[test]
-    fn attention_detail_is_optional_on_the_wire() {
-        let old = json!({"request": "r", "effect_key": "k", "summary": "s", "count": 1, "scopes": ["once"]});
-        let it: AttentionItem = serde_json::from_value(old).unwrap();
-        assert_eq!(it.detail, "");
-        let s = serde_json::to_string(&item()).unwrap();
-        assert!(!s.contains("detail"), "{s}");
     }
 }

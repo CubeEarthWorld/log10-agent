@@ -1,0 +1,28 @@
+[package]
+name = "log10-desktop"
+version = "0.1.0"
+description = "log10 computer control: the `desktop` tool and its helper process (Windows first)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+log10-proto = { path = "../log10-proto" }
+log10-kernel = { path = "../log10-kernel" }
+log10-host = { path = "../log10-host" }
+futures-util = { workspace = true }
+serde_json = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["sync", "io-util", "process", "macros", "rt"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

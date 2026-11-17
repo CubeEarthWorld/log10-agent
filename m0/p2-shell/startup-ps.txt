@@ -1,0 +1,7 @@
+### powershell only 1
+$null
+### powershell only 2
+$null
+### powershell only 3
+$null
+### cmd only

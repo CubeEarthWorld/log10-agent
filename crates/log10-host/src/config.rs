@@ -3,14 +3,15 @@
 //! `home/keys/<id>` that `write_key` wrote; it lives only for that call and is never printed.
 
 use crate::error::{Error, ModelError};
-use crate::mcp::ServerConfig;
-use crate::model::{Format, HttpModel, Item, Model, Provider, Resolve, Settings, client_config};
-use log10_kernel::catalog::Rule;
+use crate::model::{
+    Conn, Format, HttpModel, Item, Model, Provider, Resolve, Settings, Table, client_config,
+};
 use log10_kernel::project::Request;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::{Mutex, mpsc::Receiver};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ProviderConfig {
@@ -39,12 +40,6 @@ pub struct FileConfig {
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Tool exposure rules (`catalog::Settings::user`); later rules win.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<Rule>,
-    /// MCP servers; each starts only after a human approved its config hash.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mcp: Vec<ServerConfig>,
 }
 
 /// Reads `home/config.json`; a missing file is the empty config. Errors never quote the file.
@@ -118,6 +113,47 @@ pub fn write_key(home: &Path, id: &str, key: &str) -> Result<(), String> {
     f.write_all(key.as_bytes()).map_err(fail)
 }
 
+/// `home/providers.toml`: connections a person named, `[name] format = "chat" | "anthropic" |
+/// "responses", base_url, api_key_env` (the name of the variable that holds the key). A session
+/// (a spawned task's `provider`) names one; a model never passes a URL or a key.
+pub const PROVIDERS: &str = "providers.toml";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Named {
+    format: String,
+    base_url: String,
+    api_key_env: String,
+}
+
+/// The named connections; none when the file is absent. Errors never quote the file.
+pub fn load_providers(home: &Path) -> Result<BTreeMap<String, ProviderConfig>, String> {
+    let path = home.join(PROVIDERS);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("{}: {}", path.display(), e.kind())),
+    };
+    let named: BTreeMap<String, Named> = toml::from_str(&text)
+        .map_err(|e| format!("{}: invalid at {:?}", path.display(), e.span()))?;
+    let mut out = BTreeMap::new();
+    for (name, n) in named {
+        let cfg = ProviderConfig {
+            format: n.format,
+            base_url: n.base_url,
+            model: String::new(),
+            api_key_env: n.api_key_env,
+        };
+        cfg.format()
+            .map_err(|_| format!("{}: `{name}` has an unknown format", path.display()))?;
+        out.insert(name, cfg);
+    }
+    Ok(out)
+}
+
+/// A connection kept for the next send.
+type Shared = Arc<Mutex<Option<Conn>>>;
+
 /// Where `send` finds the key.
 #[derive(Clone)]
 enum Source {
@@ -126,11 +162,16 @@ enum Source {
 }
 
 /// `Model` that builds its `HttpModel` per send, so the key lives only for that call. The TLS
-/// config (the root store and cipher tables) is built once and shared by every send.
+/// config (the root store and cipher tables) and the connection are built once and shared by
+/// every send.
 pub struct ConfiguredModel {
     cfg: ProviderConfig,
     source: Source,
+    table: Table,
     tls: OnceLock<Arc<rustls::ClientConfig>>,
+    conn: Arc<Mutex<Option<Conn>>>,
+    /// The person's named connections, each with its own reused connection.
+    named: BTreeMap<String, (ProviderConfig, Shared)>,
 }
 
 impl ConfiguredModel {
@@ -138,14 +179,33 @@ impl ConfiguredModel {
         Self {
             cfg,
             source: Source::Env,
+            table: Table::builtin(),
             tls: OnceLock::new(),
+            conn: Arc::new(Mutex::new(None)),
+            named: BTreeMap::new(),
         }
     }
 
-    /// Reads the key from `home/keys/<id>` at send time instead of the environment.
+    /// Adds the connections of `home/providers.toml` (their keys come from the environment).
+    pub fn with_providers(mut self, home: &Path) -> Result<Self, String> {
+        self.named = load_providers(home)?
+            .into_iter()
+            .map(|(n, c)| (n, (c, Arc::new(Mutex::new(None)))))
+            .collect();
+        Ok(self)
+    }
+
+    /// Reads the key from `home/keys/<id>` at send time instead of the environment, and takes
+    /// the model constraints from `home/models.toml`.
     pub fn with_key_file(mut self, home: &Path, id: &str) -> Result<Self, String> {
         self.source = Source::File(key_path(home, id)?);
+        self.table = Table::load(home)?;
         Ok(self)
+    }
+
+    pub fn with_table(mut self, table: Table) -> Self {
+        self.table = table;
+        self
     }
 
     fn tls(&self) -> Result<Arc<rustls::ClientConfig>, Error> {
@@ -175,8 +235,21 @@ impl Model for ConfiguredModel {
         settings: &Settings,
         resolve: Resolve<'_>,
     ) -> Result<Receiver<Item>, Error> {
-        let c = &self.cfg;
-        let key = match &self.source {
+        let (c, source, conn) = match &settings.provider {
+            None => (&self.cfg, &self.source, &self.conn),
+            Some(n) => match self.named.get(n) {
+                Some((c, conn)) => (c, &Source::Env, conn),
+                None => {
+                    let names: Vec<&str> = self.named.keys().map(String::as_str).collect();
+                    return Err(ModelError::Fatal(format!(
+                        "no provider `{n}` in {PROVIDERS}; configured: [{}]",
+                        names.join(", ")
+                    ))
+                    .into());
+                }
+            },
+        };
+        let key = match source {
             Source::Env => std::env::var(&c.api_key_env).map_err(|_| {
                 ModelError::Fatal(format!("environment variable {} is not set", c.api_key_env))
             }),
@@ -184,10 +257,16 @@ impl Model for ConfiguredModel {
                 .map(|k| k.trim().to_owned())
                 .map_err(|e| ModelError::Fatal(format!("cannot read the key file ({})", e.kind()))),
         }?;
-        let provider = Provider::new(c.format()?, &c.base_url, &key, &c.model);
+        let provider =
+            Provider::new(c.format()?, &c.base_url, &key, &c.model).with_table(self.table.clone());
         HttpModel::with_tls(provider, self.tls()?)
+            .with_conn(conn.clone())
             .send(req, settings, resolve)
             .await
+    }
+
+    fn providers(&self) -> Vec<String> {
+        self.named.keys().cloned().collect()
     }
 }
 
@@ -213,6 +292,7 @@ mod tests {
             model: "m".into(),
             effort: None,
             max_output: None,
+            provider: None,
         };
         let e = m
             .send(&req, &s, &|_| None)
@@ -303,18 +383,11 @@ mod tests {
     }
 
     #[test]
-    fn save_round_trips_tools_and_mcp_and_replaces_atomically() {
-        use log10_proto::Exposure;
+    fn save_round_trips_and_replaces_atomically() {
         let home = scratch("save");
-        let server: ServerConfig = serde_json::from_str(r#"{"name":"fs","command":"x"}"#).unwrap();
         let cfg = FileConfig {
             provider: Some("anthropic".into()),
             model: Some("m".into()),
-            tools: vec![Rule {
-                pattern: "mcp__*".into(),
-                exposure: Exposure::Hidden,
-            }],
-            mcp: vec![server],
             ..FileConfig::default()
         };
         save(&home, &cfg).unwrap();
@@ -345,6 +418,65 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_session_names_a_configured_connection_or_is_refused_with_the_names() {
+        let home = scratch("providers");
+        std::fs::write(
+            home.join(PROVIDERS),
+            "[fast]\nformat = \"chat\"\nbase_url = \"http://127.0.0.1:1\"\napi_key_env = \"LOG10_TEST_FAST_KEY_UNSET\"\n",
+        )
+        .unwrap();
+        let m = ConfiguredModel::new(ProviderConfig {
+            format: "chat".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            model: "m".into(),
+            api_key_env: "LOG10_TEST_MAIN_KEY_UNSET".into(),
+        })
+        .with_providers(&home)
+        .unwrap();
+        assert_eq!(m.providers(), vec!["fast".to_owned()]);
+        let req = Request {
+            system: String::new(),
+            tools: vec![],
+            messages: vec![],
+        };
+        let send = |p: Option<&str>| {
+            let s = Settings {
+                model: "m".into(),
+                effort: None,
+                max_output: None,
+                provider: p.map(str::to_owned),
+            };
+            let req = &req;
+            let m = &m;
+            async move {
+                m.send(req, &s, &|_| None)
+                    .await
+                    .err()
+                    .map(|e| e.to_string())
+            }
+        };
+        let e = send(Some("nope")).await.unwrap();
+        assert!(
+            e.contains("no provider `nope`") && e.contains("[fast]"),
+            "{e}"
+        );
+        // The named connection is the one used: its own key variable is asked for.
+        let e = send(Some("fast")).await.unwrap();
+        assert!(e.contains("LOG10_TEST_FAST_KEY_UNSET"), "{e}");
+        let e = send(None).await.unwrap();
+        assert!(e.contains("LOG10_TEST_MAIN_KEY_UNSET"), "{e}");
+        // A bad file is refused without quoting it.
+        std::fs::write(
+            home.join(PROVIDERS),
+            "[x]\nformat = \"sk-SECRET\"\nbase_url = \"u\"\napi_key_env = \"K\"\n",
+        )
+        .unwrap();
+        let e = load_providers(&home).unwrap_err();
+        assert!(!e.contains("sk-SECRET"), "{e}");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn missing_key_file_error_has_no_path_content() {
         let home = scratch("nokey");
         let m = ConfiguredModel::new(ProviderConfig {
@@ -364,6 +496,7 @@ mod tests {
             model: "m".into(),
             effort: None,
             max_output: None,
+            provider: None,
         };
         let e = m
             .send(&req, &s, &|_| None)

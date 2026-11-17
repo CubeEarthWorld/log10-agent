@@ -4,28 +4,6 @@
 pub const CAP: usize = 64 * 1024;
 const HIST: usize = 100;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Input {
-    New,
-    Cancel,
-    Quit,
-    Text(String),
-}
-
-/// Only a line that is exactly a known command is a command. `//x` sends the text `/x`; every
-/// other line (`/usr/bin` paths, unknown `/x`) is text as typed.
-pub fn parse(line: &str) -> Input {
-    match line.trim() {
-        "/new" => Input::New,
-        "/cancel" => Input::Cancel,
-        "/quit" => Input::Quit,
-        _ => Input::Text(match line.trim_end().strip_prefix("//") {
-            Some(rest) => format!("/{rest}"),
-            None => line.trim_end().to_owned(),
-        }),
-    }
-}
-
 #[derive(Default)]
 pub struct Editor {
     buf: Vec<char>,
@@ -48,6 +26,11 @@ impl Editor {
 
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
+    }
+
+    /// Sent texts, oldest first.
+    pub fn history(&self) -> &[String] {
+        &self.hist
     }
 
     pub fn set(&mut self, s: &str) {
@@ -294,19 +277,5 @@ mod tests {
         assert_eq!(e.text().len(), CAP - 1, "whole chars only");
         assert!(!e.insert("あ"), "no room for another");
         assert!(ed("ok").insert("\n"));
-    }
-
-    #[test]
-    fn only_known_commands_are_commands() {
-        let text = |s: &str| Input::Text(s.into());
-        assert_eq!(parse("/new"), Input::New);
-        assert_eq!(parse("  /cancel "), Input::Cancel);
-        assert_eq!(parse("/quit"), Input::Quit);
-        assert_eq!(parse("//new"), text("/new"));
-        assert_eq!(parse("//x"), text("/x"));
-        assert_eq!(parse("/usr/bin/env"), text("/usr/bin/env"));
-        assert_eq!(parse("look at /new"), text("look at /new"));
-        assert_eq!(parse("/new now"), text("/new now"));
-        assert_eq!(parse("/nope"), text("/nope"));
     }
 }

@@ -1,0 +1,17 @@
+error[E0382]: use of moved value: `g`
+  --> tests/ui/fail_grant_twice.rs:11:10
+   |
+ 9 | fn twice(g: Grant, s: &Subject) {
+   |          - move occurs because `g` has type `Grant`, which does not implement the `Copy` trait
+10 |     port(g, s);
+   |          - value moved here
+11 |     port(g, s);
+   |          ^ value used here after move
+   |
+note: consider changing this parameter type in function `port` to borrow instead if owning the value isn't necessary
+  --> tests/ui/fail_grant_twice.rs:5:12
+   |
+ 5 | fn port(g: Grant, s: &Subject) {
+   |    ----    ^^^^^ this parameter takes ownership of the value
+   |    |
+   |    in this function

@@ -1,0 +1,16 @@
+[package]
+name = "m0-cell"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "M0 prototype P1: AppContainer cell, per-folder capability SID, in-cell loopback relay to a host egress pipe"
+
+[workspace]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "time"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = "s"
+strip = true

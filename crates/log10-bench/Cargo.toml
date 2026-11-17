@@ -26,5 +26,9 @@ tokio = { version = "1", default-features = false, features = ["rt", "macros", "
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_ProcessStatus"] }
 
+[dev-dependencies]
+# Seal::test() for the offline tests, as log10-host does.
+log10-kernel = { path = "../log10-kernel", features = ["test-seal"] }
+
 [lints]
 workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "g0-ui"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+# The Dioxus screen. Off for the A shell, which only needs the message types and the fake stream.
+view = ["dep:dioxus"]
+
+[dependencies]
+dioxus = { workspace = true, optional = true }
+serde.workspace = true

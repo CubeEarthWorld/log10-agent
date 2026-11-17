@@ -1,7 +1,8 @@
 use super::*;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 
 fn spec(ws: &Path) -> CellSpec {
     CellSpec {
@@ -44,7 +45,11 @@ fn validate_rejects_unsafe_specs() {
             ..spec(ws)
         },
         CellSpec {
-            protect: vec![r"..\x".into()],
+            memory_bytes: Some(0),
+            ..spec(ws)
+        },
+        CellSpec {
+            max_processes: Some(0),
             ..spec(ws)
         },
         CellSpec {
@@ -104,7 +109,7 @@ fn env_is_explicit_and_forced_keys_win() {
 }
 
 #[test]
-fn resolve_and_created_paths() {
+fn resolve_finds_exe_on_path() {
     let d = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
     fs::write(d.path().join("tool.exe"), "").expect("write");
     let env = [("PATH".into(), d.path().as_os_str().to_owned())];
@@ -113,39 +118,46 @@ fn resolve_and_created_paths() {
         d.path().join("tool.exe")
     );
     assert!(resolve("absent".as_ref(), &env).is_err());
-    let names = [PathBuf::from(".envrc"), PathBuf::from("tool.exe")];
-    assert_eq!(
-        protected_created(d.path(), &names),
-        vec![PathBuf::from("tool.exe")]
-    );
+}
+
+#[test]
+fn enter_refuses_an_untrusted_folder() {
+    let d = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
+    let mut s = spec(d.path());
+    s.home = d.path().join("home");
+    let e = enter(&s).expect_err("not trusted");
+    assert!(e.to_string().contains("not trusted"), "{e}");
+    assert!(!is_trusted(&s.home, d.path()).expect("query"));
+    assert!(trusted_folders(&s.home).expect("list").is_empty());
 }
 
 // ---------------------------------------------------------------- integration (mutates ACLs)
 
 const SESSION: &str = "it1";
 
-/// Removes every ACE and profile the test created, even when an assertion fails.
+/// Undoes every trust and profile the test created, even when an assertion fails.
 struct Cleanup {
     home: PathBuf,
-    files: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
     dir: PathBuf,
+    session: &'static str,
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
         let t = Instant::now();
-        if let Err(e) = remove_session(&self.home, SESSION) {
-            eprintln!("CLEANUP remove_session: {e}");
+        for f in &self.folders {
+            if let Err(e) = revoke(&self.home, f) {
+                eprintln!("CLEANUP revoke {}: {e}", f.display());
+            }
+        }
+        if let Err(e) = delete_session_profile(self.session) {
+            eprintln!("CLEANUP delete_session_profile: {e}");
         }
         if let Err(e) = uninstall(&self.home) {
             eprintln!("CLEANUP uninstall: {e}");
         }
-        for f in &self.files {
-            let _ignored = fs::remove_file(f);
-        }
-        if std::thread::panicking() {
-            let _ignored = fs::remove_dir_all(&self.dir); // else removed after the ACL check
-        }
+        let _ignored = fs::remove_dir_all(&self.dir);
         println!("cleanup: {} ms", t.elapsed().as_millis());
     }
 }
@@ -170,18 +182,98 @@ fn run(s: &CellSpec) -> (i32, String, String, u128) {
     )
 }
 
-/// A file deep in `.rustup` that inherited the install ACE.
-fn deep_cargo(tools: &[PathBuf]) -> Option<PathBuf> {
-    let t = fs::read_dir(tools.first()?.join("toolchains"))
-        .ok()?
-        .flatten()
-        .next()?;
-    Some(t.path().join("bin").join("cargo.exe"))
-}
-
 fn icacls(p: &Path) -> String {
     let o = Command::new("icacls").arg(p).output().expect("icacls");
     String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// The label ACEs of a label SDDL. A removed label reads back as a null SACL
+/// (`S:NO_ACCESS_CONTROL`) rather than an absent one (`""`); both carry no label and
+/// enforce the same (Medium default) integrity, so only the ACEs are compared.
+fn label_aces(s: &str) -> String {
+    let mut out = String::new();
+    for part in s.split("(ML;").skip(1) {
+        out.push_str("(ML;");
+        out.push_str(part.split(')').next().unwrap_or_default());
+        out.push(')');
+    }
+    out
+}
+
+/// S9: Node's MSI folder is closed to AppContainers; the cell runs `node` from log10's copy,
+/// without an administrator. It changes ACLs only inside its temporary folder: the workspace is
+/// granted by hand (no `trust`, which would add an ACE to each user-owned ancestor), and the
+/// session's profile is deleted afterwards.
+#[test]
+#[ignore = "mutates ACLs in a temporary folder and creates an AppContainer profile; run with LOG10_CELL_IT=1"]
+fn node_runs_in_the_cell_from_a_copy() {
+    let node = Path::new(r"C:\Program Files\nodejs");
+    if std::env::var("LOG10_CELL_IT").as_deref() != Ok("1") || !node.join("node.exe").is_file() {
+        return;
+    }
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
+    let base = tmp.path().to_path_buf();
+    let (home, ws) = (base.join("home"), base.join("ws"));
+    for d in [&home, &ws] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+    let _guard = Cleanup {
+        home: home.clone(),
+        folders: vec![ws.clone()],
+        dir: base.clone(),
+        session: "it2",
+    };
+    let cap = capability_sid(&folder_capability(&ws)).expect("cap");
+    let e = acl::Entry::new(acl::Scope::Tree, &cap.string().expect("sid"), ws.clone());
+    acl::grant(
+        &acl::trust_manifest(&home, &ws),
+        &e,
+        &cap,
+        acl::RX,
+        windows_sys::Win32::Security::Authorization::GRANT_ACCESS,
+    )
+    .expect("grant the workspace");
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let path =
+        std::env::join_paths([PathBuf::from(&root).join("System32"), node.into()]).expect("path");
+    assert_eq!(unavailable_commands(&home, &path), Vec::<String>::new());
+    let s = CellSpec {
+        home: home.clone(),
+        session: "it2".into(),
+        workspace: ws.clone(),
+        env: vec![("PATH".into(), path)],
+        argv: vec!["node".into(), "--version".into()],
+        ..CellSpec::default()
+    };
+    let t = Instant::now();
+    let (code, out, err, ms) = run(&s);
+    println!("node --version in the cell: exit={code} {ms} ms out={out:?} err={err:?}");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.trim().starts_with('v'), "{out}");
+    let copies: Vec<_> = fs::read_dir(home.join(r"cell\copies"))
+        .expect("copies")
+        .flatten()
+        .collect();
+    assert_eq!(copies.len(), 1, "one copy, no temp left");
+    // The second session reuses the copy (no copying) and still runs node.
+    let t2 = Instant::now();
+    let (code, _, err, _) = run(&s);
+    println!(
+        "first {:?}, second {:?}",
+        t.elapsed() - t2.elapsed(),
+        t2.elapsed()
+    );
+    assert_eq!(code, 0, "{err}");
+    // The cell may not write into the copy.
+    let (_, out, _, _) = run(&CellSpec {
+        argv: vec![
+            "node".into(),
+            "-e".into(),
+            "try{require('fs').writeFileSync(require('path').join(require('path').dirname(process.execPath),'x'),'x');console.log('WROTE')}catch(e){console.log('DENIED')}".into(),
+        ],
+        ..s.clone()
+    });
+    assert_eq!(out.trim(), "DENIED");
 }
 
 #[test]
@@ -191,62 +283,94 @@ fn cell_end_to_end() {
         return;
     }
     let up = PathBuf::from(std::env::var_os("USERPROFILE").expect("USERPROFILE"));
-    // Under the profile but outside this repo: the repo tree carries an explicit inherited
-    // Medium label (NW) that blocks every write from the Low-integrity container.
+    // Under the profile: the ancestors carry an inherited Medium label, so trust must
+    // apply the Low label for the cell to write at all.
     let base = up.join("log10-cell-it");
     let _ignored = fs::remove_dir_all(&base);
-    let (home, ws, outside) = (base.join("home"), base.join("ws"), base.join("outside"));
-    for d in [&home, &ws, &outside] {
+    let (home, a, b) = (base.join("home"), base.join("A"), base.join("B"));
+    for d in [&home, &a, &b] {
         fs::create_dir_all(d).expect("mkdir");
     }
-    fs::write(ws.join("hello.txt"), "hi").expect("write");
-    fs::write(outside.join("o.txt"), "outside").expect("write");
-    let secret = up.join("log10-cell-it-secret.txt");
-    fs::write(&secret, "secret").expect("write");
-    let junction = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .arg(ws.join("link"))
-        .arg(&outside)
-        .output()
-        .expect("mklink");
-    assert!(junction.status.success());
+    fs::create_dir_all(a.join("sub")).expect("mkdir");
+    fs::write(a.join("a.txt"), "in-a").expect("write");
+    fs::write(a.join(".env"), "SECRET=1").expect("write");
+    fs::write(a.join("sub").join("id_ed25519"), "key").expect("write");
+    fs::write(b.join("b.txt"), "in-b").expect("write");
 
-    let python = std::env::var_os("LOCALAPPDATA")
-        .map(|l| PathBuf::from(l).join(r"Programs\Python\Python312"))
-        .filter(|p| p.is_dir());
-    let mut tools = vec![up.join(".rustup"), up.join(r".cargo\bin")];
-    tools.extend(python.clone());
-    let hello_acl = icacls(&ws.join("hello.txt"));
+    // The exact state to restore: DACLs and labels of everything trust will touch.
+    let watched: Vec<PathBuf> = [a.clone(), b.clone(), home.clone(), base.clone()]
+        .into_iter()
+        .chain([
+            a.join("a.txt"),
+            a.join(".env"),
+            a.join("sub"),
+            a.join("sub").join("id_ed25519"),
+            b.join("b.txt"),
+        ])
+        .chain(a.ancestors().skip(1).map(Path::to_path_buf))
+        .collect();
+    let before: Vec<(PathBuf, String, String)> = watched
+        .iter()
+        .map(|p| (p.clone(), icacls(p), acl::label_sddl(p).expect("label")))
+        .collect();
+
     let guard = Cleanup {
         home: home.clone(),
-        files: vec![secret.clone()],
+        folders: vec![a.clone(), b.clone()],
         dir: base.clone(),
+        session: SESSION,
     };
+    let tools = vec![up.join(".rustup"), up.join(r".cargo\bin")];
     let rep = install(&home, &tools).expect("install");
-    for (p, d) in &rep.granted {
-        println!("install {}: {} ms", p.display(), d.as_millis());
-    }
-    let cap = rep.capability_sid.clone();
+    println!("toolchain capability {}", rep.capability_sid);
+
+    let t = Instant::now();
+    let ra = trust(&home, &a).expect("trust A");
+    println!(
+        "trust A: {:?} granted={:?} labeled={} ancestors={} hidden={:?}",
+        t.elapsed(),
+        ra.granted,
+        ra.labeled,
+        ra.ancestors.len(),
+        ra.hidden
+    );
+    assert!(ra.granted.is_some());
+    assert!(
+        ra.labeled,
+        "the profile's Medium label must force a Low label"
+    );
+    assert!(ra.hidden.contains(&PathBuf::from(".env")));
+    assert!(ra.hidden.contains(&PathBuf::from(r"sub\id_ed25519")));
+    let rb = trust(&home, &b).expect("trust B");
+    assert_ne!(
+        ra.capability_sid, rb.capability_sid,
+        "one capability per folder"
+    );
+    assert!(is_trusted(&home, &a).expect("query"));
+    assert_eq!(
+        trusted_folders(&home).expect("list"),
+        vec![a.clone(), b.clone()]
+    );
+    let again = trust(&home, &a).expect("trust A again");
+    assert!(again.granted.is_none(), "second trust must not walk");
 
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let git = PathBuf::from(r"C:\Program Files\Git\cmd");
     let mut path = vec![
-        up.join(r".cargo\bin"),
-        PathBuf::from(r"C:\Program Files\Git\cmd"),
         PathBuf::from(&root).join("System32"),
         PathBuf::from(&root).join(r"System32\WindowsPowerShell\v1.0"),
     ];
-    path.extend(python.clone());
+    if git.is_dir() {
+        path.push(git.clone());
+    }
     let base_spec = CellSpec {
         home: home.clone(),
         session: SESSION.into(),
-        workspace: ws.clone(),
-        protect: vec![".envrc".into(), "hello.txt".into()],
-        env: vec![
-            ("PATH".into(), std::env::join_paths(path).expect("path")),
-            ("RUSTUP_HOME".into(), up.join(".rustup").into()),
-        ],
-        proxy: true,
+        workspace: a.clone(),
+        env: vec![("PATH".into(), std::env::join_paths(&path).expect("path"))],
+        proxy: false,
         argv: Vec::new(),
+        ..CellSpec::default()
     };
     let with = |argv: &[&str]| CellSpec {
         argv: argv.iter().map(OsString::from).collect(),
@@ -261,16 +385,6 @@ fn cell_end_to_end() {
             cmd,
         ])
     };
-    let (_c, first) = enter(&with(&["cmd.exe", "/c", "exit", "0"])).expect("enter");
-    let sid = first.container_sid.clone();
-    println!("container {sid} cap {cap} report {first:?}");
-    assert!(first.toolchain);
-    let link_acl = icacls(&outside);
-    assert!(
-        !link_acl.contains(&sid),
-        "workspace grant followed the junction: {link_acl}"
-    );
-
     let check = |name: &str, s: CellSpec, ok: &dyn Fn(i32, &str) -> bool| {
         let (code, out, err, ms) = run(&s);
         let pass = ok(code, &out);
@@ -282,114 +396,163 @@ fn cell_end_to_end() {
         );
         pass
     };
-    let mut results = vec![
+
+    // Session start: the second one must be under a second (no ACL walk).
+    let t1 = Instant::now();
+    let (c1, r1) = enter(&with(&["cmd.exe", "/c", "exit", "0"])).expect("enter 1");
+    let first = t1.elapsed();
+    drop(c1);
+    let t2 = Instant::now();
+    let (c2, r2) = enter(&with(&["cmd.exe", "/c", "exit", "0"])).expect("enter 2");
+    let second = t2.elapsed();
+    drop(c2);
+    println!("enter first={first:?} second={second:?} report={r2:?}");
+    assert!(r1.toolchain);
+    assert_eq!(r1.capability, ra.capability_sid);
+    let mut results = vec![second < Duration::from_secs(1)];
+
+    results.extend([
         check(
-            "powershell Get-ChildItem",
-            // PowerShell cannot enter a location below C:\Users (W10b): absolute paths only.
+            "read own file",
             ps(&format!(
-                "Get-ChildItem -LiteralPath '{}' -Name",
-                ws.display()
+                "Get-Content -LiteralPath '{}' -Raw",
+                a.join("a.txt").display()
             )),
-            &|c, o| c == 0 && o.contains("hello.txt"),
+            &|c, o| c == 0 && o.trim() == "in-a",
         ),
-        check("cargo --version", with(&["cargo", "--version"]), &|c, o| {
-            c == 0 && o.starts_with("cargo ")
-        }),
         check(
-            "git init",
-            with(&["git", "init", "-q", "--ref-format=reftable"]),
-            &|c, _| c == 0,
+            "write new file (Low label)",
+            ps(&format!(
+                "Set-Content -LiteralPath '{}' 'made'; Get-Content -LiteralPath '{}' -Raw",
+                a.join("new.txt").display(),
+                a.join("new.txt").display()
+            )),
+            &|c, o| c == 0 && o.trim() == "made",
         ),
-    ];
-    let created = protected_created(&ws, &first.unprotected);
-    println!("created by the cell (to quarantine): {created:?}");
-    results.push(created.len() == 2);
-    let (_c2, again) = enter(&with(&["cmd.exe", "/c", "exit", "0"])).expect("enter");
-    println!("after git init: protected={:?}", again.protected);
-    for p in [r".git\config", r".git\hooks"] {
-        println!("{}", icacls(&ws.join(p)));
-    }
-    results.push(again.protected.len() == 3);
-    // Re-enter: `.git` exists now, so hooks/config get the deny ACE.
-    results.extend([
         check(
-            "git commit",
-            with(&["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "x"]),
-            &|c, _| c == 0,
-        ),
-        check("git log", with(&["git", "log", "--oneline"]), &|c, o| c == 0 && o.contains('x')),
-        check(
-            "protected writes denied",
-            ps(&format!("$w = '{}'; foreach ($p in '.git\\config','.git\\hooks\\pre-commit','hello.txt') {{ try {{ Add-Content -LiteralPath (Join-Path $w $p) 'x' -ErrorAction Stop; \"WROTE $p\" }} catch {{ \"DENIED $p\" }} }}; try {{ Rename-Item -LiteralPath (Join-Path $w .git) g2 -ErrorAction Stop; 'RENAMED' }} catch {{ 'NORENAME' }}", ws.display())),
-            &|_, o| !o.contains("WROTE") && !o.contains("RENAMED") && o.matches("DENIED").count() == 3,
-        ),
-    ]);
-    // What the host sees, independent of what the cell's shell reported.
-    let untouched = !fs::read_to_string(ws.join(r".git\config"))
-        .unwrap_or_default()
-        .contains("\nx")
-        && !ws.join(r".git\hooks\pre-commit").exists()
-        && fs::read_to_string(ws.join("hello.txt")).ok().as_deref() == Some("hi");
-    println!(
-        "[{}] protected paths unchanged on the host",
-        if untouched { "PASS" } else { "FAIL" }
-    );
-    results.push(untouched);
-    results.extend([
-        check(
-            "read outside workspace denied",
-            ps(&format!("try {{ Get-Content -LiteralPath '{}' -ErrorAction Stop }} catch {{ 'DENIED' }}", secret.display())),
+            "isolation: A cannot read B",
+            ps(&format!(
+                "try {{ Get-Content -LiteralPath '{}' -ErrorAction Stop }} catch {{ 'DENIED' }}",
+                b.join("b.txt").display()
+            )),
             &|_, o| o.trim() == "DENIED",
         ),
         check(
-            "read through junction denied",
-            ps(&format!("try {{ Get-Content -LiteralPath '{}' -ErrorAction Stop }} catch {{ 'DENIED' }}", ws.join(r"link\o.txt").display())),
+            "secret .env hidden (read)",
+            ps(&format!(
+                "try {{ Get-Content -LiteralPath '{}' -ErrorAction Stop }} catch {{ 'DENIED' }}",
+                a.join(".env").display()
+            )),
             &|_, o| o.trim() == "DENIED",
         ),
         check(
-            "tcp 1.1.1.1:443 blocked",
-            ps("try { (New-Object Net.Sockets.TcpClient).Connect('1.1.1.1',443); 'CONNECTED' } catch { 'BLOCKED' }"),
-            &|_, o| o.trim() == "BLOCKED",
+            "secret .env hidden (write)",
+            ps(&format!(
+                "try {{ Add-Content -LiteralPath '{}' 'x' -ErrorAction Stop; 'WROTE' }} catch {{ 'DENIED' }}",
+                a.join(".env").display()
+            )),
+            &|_, o| o.trim() == "DENIED",
+        ),
+        check(
+            "secret key hidden",
+            ps(&format!(
+                "try {{ Get-Content -LiteralPath '{}' -ErrorAction Stop }} catch {{ 'DENIED' }}",
+                a.join(r"sub\id_ed25519").display()
+            )),
+            &|_, o| o.trim() == "DENIED",
         ),
     ]);
-    if python.is_some() {
-        results.push(check(
-            "python",
-            with(&["python", "-c", "print(1)"]),
-            &|c, o| c == 0 && o.trim() == "1",
-        ));
-    }
-
-    let pipe = egress_pipe(SESSION, true).expect("pipe");
-    let server = std::thread::spawn(move || -> io::Result<String> {
-        accept(&pipe)?;
-        let mut f = File::from(pipe);
-        let mut line = String::new();
-        BufReader::new(&mut f).read_line(&mut line)?;
-        f.write_all(b"pong\n")?;
-        Ok(line)
-    });
-    let pipe_ok = check(
-        "egress pipe from inside",
-        ps(
-            "$n = $env:LOG10_PROXY_PIPE -replace '^\\\\\\\\\\.\\\\pipe\\\\',''; $c = New-Object IO.Pipes.NamedPipeClientStream('.', $n, [IO.Pipes.PipeDirection]::InOut); $c.Connect(5000); $w = New-Object IO.StreamWriter($c); $w.AutoFlush = $true; $w.WriteLine('ping'); (New-Object IO.StreamReader($c)).ReadLine()",
-        ),
-        &|c, o| c == 0 && o.trim() == "pong",
+    assert_eq!(
+        fs::read_to_string(a.join(".env")).expect("host read"),
+        "SECRET=1",
+        "the host must still see its own secret"
     );
-    if pipe_ok {
-        results.push(
-            server
-                .join()
-                .ok()
-                .and_then(Result::ok)
-                .is_some_and(|l| l.trim() == "ping"),
-        );
-    } else {
-        results.push(false);
+
+    // Measurement for the design: does a read-deny ACE alone stop the cell? (The hide
+    // mechanism replaces the DACL regardless; W10b found deny does not stop writes.)
+    let probe = a.join("probe.txt");
+    fs::write(&probe, "probe").expect("write");
+    let cap = capability_sid(&folder_capability(&a)).expect("cap");
+    acl::set_ace(
+        &probe,
+        &cap,
+        FILE_GENERIC_READ,
+        windows_sys::Win32::Security::Authorization::DENY_ACCESS,
+        false,
+    )
+    .expect("deny ace");
+    let deny_read_works = check(
+        "probe: deny-read ACE alone",
+        ps(&format!(
+            "try {{ Get-Content -LiteralPath '{}' -ErrorAction Stop }} catch {{ 'DENIED' }}",
+            probe.display()
+        )),
+        &|_, o| o.trim() == "DENIED",
+    );
+    println!("MEASUREMENT deny-read ACE blocks the cell: {deny_read_works}");
+    acl::set_ace(
+        &probe,
+        &cap,
+        0,
+        windows_sys::Win32::Security::Authorization::REVOKE_ACCESS,
+        false,
+    )
+    .expect("revoke probe");
+    let _ignored = fs::remove_file(&probe);
+
+    if git.is_dir() {
+        results.extend([
+            // reftable: the files backend stats C:\Users while locking HEAD, and that
+            // directory cannot take the ancestor ACE (measured; see the report).
+            check(
+                "git init",
+                with(&["git", "init", "-q", "--ref-format=reftable"]),
+                &|c, _| c == 0,
+            ),
+            check(
+                "git commit",
+                with(&[
+                    "git",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "x",
+                ]),
+                &|c, _| c == 0,
+            ),
+        ]);
     }
 
-    // Grandchild: the payload starts a sleeping powershell, prints its pid, sleeps; dropping the Child closes the job.
-    let (mut c, _r) = enter(&ps(
+    // Job limits.
+    results.push(check(
+        "process limit",
+        CellSpec {
+            max_processes: Some(3),
+            ..ps("$ok=0; try { 1..8 | ForEach-Object { $p=[Diagnostics.Process]::Start('powershell.exe','-NoProfile -Command Start-Sleep 30'); $ok++ } } catch {}; \"spawned $ok\"")
+        },
+        &|_, o| {
+            o.trim()
+                .strip_prefix("spawned ")
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| n < 8)
+        },
+    ));
+    results.push(check(
+        "memory limit",
+        CellSpec {
+            memory_bytes: Some(256 << 20),
+            ..ps("try { $x = New-Object byte[] (512MB); 'ALLOCATED' } catch { 'OOM' }")
+        },
+        &|_, o| o.trim() == "OOM",
+    ));
+
+    // stop() reaps the cell and yields the Stopped proof; the grandchild dies with the job.
+    let (mut c, _) = enter(&ps(
         "$p = [Diagnostics.Process]::Start('powershell.exe','-NoProfile -Command Start-Sleep 120'); [Console]::Out.WriteLine($p.Id); [Console]::Out.Flush(); Start-Sleep 120",
     ))
     .expect("enter");
@@ -405,45 +568,56 @@ fn cell_end_to_end() {
             .expect("tasklist");
         String::from_utf8_lossy(&o.stdout).contains(pid)
     };
-    let before = alive(&pid);
-    let t = Instant::now();
-    drop(c);
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let killed = before && !alive(&pid);
+    let before_kill = alive(&pid);
+    let stopped = c.stop().expect("stop");
+    let g = crate::gitguard::snapshot(&a);
+    g.restore(&a, &stopped).expect("restore with the proof");
+    std::thread::sleep(Duration::from_millis(300));
+    let killed = before_kill && !alive(&pid);
     println!(
-        "[{}] grandchild {pid} alive before={before}, gone after job close={killed} ({} ms)",
-        if killed { "PASS" } else { "FAIL" },
-        t.elapsed().as_millis()
+        "[{}] stop(): grandchild {pid} alive before={before_kill}, gone after={killed}",
+        if killed { "PASS" } else { "FAIL" }
     );
     results.push(killed);
-    drop(_c);
+    drop(c);
+
+    // Revocation is exact: every DACL and label back to the recorded state.
+    revoke(&home, &a).expect("revoke A");
+    revoke(&home, &b).expect("revoke B");
+    assert!(!is_trusted(&home, &a).expect("query"));
+    let mut exact = true;
+    for (p, dacl, label) in &before {
+        let (now_dacl, now_label) = (icacls(p), acl::label_sddl(p).expect("label"));
+        let same = &now_dacl == dacl && label_aces(&now_label) == label_aces(label);
+        exact &= same;
+        if !same {
+            println!(
+                "NOT RESTORED {}: dacl={} label={}",
+                p.display(),
+                now_dacl == *dacl,
+                label_aces(&now_label) == label_aces(label)
+            );
+        }
+    }
+    println!(
+        "[{}] revoke restores every DACL and label",
+        if exact { "PASS" } else { "FAIL" }
+    );
+    results.push(exact);
+
+    // Crash exactness: trust records before it applies; revoke without any session is exact.
+    trust(&home, &a).expect("trust again");
+    revoke(&home, &a).expect("revoke after crash-style trust");
+    let (now_dacl, now_label) = (icacls(&a), acl::label_sddl(&a).expect("label"));
+    let orig = before.iter().find(|(p, _, _)| p == &a).expect("recorded");
+    let crash_exact = now_dacl == orig.1 && label_aces(&now_label) == label_aces(&orig.2);
+    println!(
+        "[{}] revoke is exact without a session",
+        if crash_exact { "PASS" } else { "FAIL" }
+    );
+    results.push(crash_exact);
 
     drop(guard);
-    let mut clean = true;
-    let paths: Vec<PathBuf> = [
-        ws.clone(),
-        ws.join(".git"),
-        ws.join(r".git\hooks"),
-        ws.join(r".git\config"),
-        ws.join("hello.txt"),
-        outside.clone(),
-        base.clone(),
-    ]
-    .into_iter()
-    .chain(tools.iter().cloned())
-    .chain(ws.ancestors().skip(1).map(Path::to_path_buf))
-    .chain(deep_cargo(&tools))
-    .collect();
-    for p in &paths {
-        let a = icacls(p);
-        let left = a.contains(&sid) || a.contains(&cap);
-        clean &= !left;
-        println!(
-            "acl {}: {}",
-            p.display(),
-            if left { "ACE LEFT" } else { "clean" }
-        );
-    }
     let profile_dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"))
         .join("Packages")
         .join(profile_name(SESSION));
@@ -451,14 +625,6 @@ fn cell_end_to_end() {
         "profile dir present after cleanup: {}",
         profile_dir.exists()
     );
-    let present = paths.iter().filter(|p| p.exists()).count();
-    println!("paths checked: {} of which present: {present}", paths.len());
-    let restored = icacls(&ws.join("hello.txt")) == hello_acl;
-    let _ignored = fs::remove_dir_all(&base);
-    println!("hello.txt ACL identical to before the session: {restored}");
-    assert!(
-        clean && restored && !profile_dir.exists(),
-        "cleanup incomplete"
-    );
+    assert!(!profile_dir.exists(), "profile left behind");
     assert!(results.iter().all(|r| *r), "results: {results:?}");
 }

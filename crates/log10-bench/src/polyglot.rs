@@ -284,7 +284,11 @@ pub fn main(args: &[String]) -> Result<i32, String> {
             }
         }
     }
-    let text = coding::summary(&runs, o.calls);
+    let text = format!(
+        "{}{}",
+        coding::shell_banner(&o.log10, o.runs),
+        coding::summary(&runs, o.calls)
+    );
     write_file(&o.out.join("summary.txt"), &text, &o.key_env)?;
     std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())
         .map_err(|e| e.to_string())?;

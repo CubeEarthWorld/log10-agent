@@ -32,6 +32,10 @@ pub enum Error {
     Cell(String),
     /// Egress refused or failed to send.
     Egress(String),
+    /// Settings or a registration the Host cannot use.
+    Config(String),
+    /// The request is not allowed (a looser mode than the cap, a busy session, an unknown one).
+    Refused(String),
 }
 
 impl fmt::Display for ModelError {
@@ -61,6 +65,8 @@ impl fmt::Display for Error {
             Self::Model(e) => e.fmt(f),
             Self::Cell(m) => write!(f, "cell: {m}"),
             Self::Egress(m) => write!(f, "egress: {m}"),
+            Self::Config(m) => write!(f, "settings: {m}"),
+            Self::Refused(m) => write!(f, "refused: {m}"),
         }
     }
 }

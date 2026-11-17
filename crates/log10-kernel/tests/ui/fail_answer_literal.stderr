@@ -1,0 +1,15 @@
+error[E0451]: fields `by`, `request`, `instance`, `choice` and `scope` of struct `log10_kernel::seal::Answer` are private
+  --> tests/ui/fail_answer_literal.rs:7:9
+   |
+ 6 |     let _a = Answer {
+   |              ------ in this type
+ 7 |         by: By::Operator { id: OperatorId("o".into()), role: RoleName("admin".into()) },
+   |         ^^ private field
+ 8 |         request: RequestId("r".into()),
+   |         ^^^^^^^ private field
+ 9 |         instance: InstanceKey("i".into()),
+   |         ^^^^^^^^ private field
+10 |         choice: Choice::Allow,
+   |         ^^^^^^ private field
+11 |         scope: Scope::Always,
+   |         ^^^^^ private field

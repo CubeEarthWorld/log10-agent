@@ -1,7 +1,11 @@
 //! Append-only log. The hash chain detects corruption of stored entries; it authenticates nothing (§2 fact 1).
 
-use crate::entry::Entry;
-use log10_proto::Seq;
+use log10_proto::{Blob, Entry, Seq};
+
+/// The blob reference of a stored body.
+pub fn blob(bytes: &[u8]) -> Blob {
+    Blob(*blake3::hash(bytes).as_bytes())
+}
 
 /// Chain link i = blake3(link i-1 ‖ canonical bytes of entry i); link -1 = zeros.
 pub type Link = [u8; 32];
@@ -22,7 +26,7 @@ pub struct Log {
 
 /// Compact JSON with every object's keys sorted, whatever serde_json's map type is
 /// (the `preserve_order` feature of any crate in the build would otherwise change the hash).
-fn canonical(v: &serde_json::Value, out: &mut Vec<u8>) -> serde_json::Result<()> {
+pub(crate) fn canonical(v: &serde_json::Value, out: &mut Vec<u8>) -> serde_json::Result<()> {
     use serde_json::Value;
     match v {
         Value::Object(m) => {
@@ -108,23 +112,26 @@ impl Log {
 mod tests {
     use super::*;
 
+    use log10_proto::{Part, Speaker};
+
+    fn said(t: &str) -> Entry {
+        Entry::Said {
+            speaker: Speaker::System { from: "x".into() },
+            parts: vec![Part::Text(t.into())],
+            labels: Default::default(),
+        }
+    }
+
     #[test]
-    fn hash_ignores_json_insertion_order() {
-        let entry = |json: &str| Entry::Assistant {
-            text: String::new(),
-            reasoning: vec![],
-            calls: vec![crate::entry::Call {
-                id: "c".into(),
-                name: "n".into(),
-                input: serde_json::from_str(json).unwrap(),
-            }],
-            usage: Default::default(),
-            model: "m".into(),
+    fn canonical_ignores_json_insertion_order() {
+        let bytes = |json: &str| {
+            let mut out = Vec::new();
+            canonical(&serde_json::from_str(json).unwrap(), &mut out).unwrap();
+            out
         };
-        let link_of = |e| link(&[0; 32], &e).unwrap();
         assert_eq!(
-            link_of(entry(r#"{"a":1,"b":{"x":[1,{"p":1,"q":2}],"y":2}}"#)),
-            link_of(entry(r#"{"b":{"y":2,"x":[1,{"q":2,"p":1}]},"a":1}"#)),
+            bytes(r#"{"a":1,"b":{"x":[1,{"p":1,"q":2}],"y":2}}"#),
+            bytes(r#"{"b":{"y":2,"x":[1,{"q":2,"p":1}]},"a":1}"#),
         );
     }
 
@@ -132,12 +139,17 @@ mod tests {
     fn append_verify_and_detect_tamper() {
         let mut log = Log::default();
         for t in ["a", "b", "c"] {
-            log.append(Entry::User { text: t.into() }).unwrap();
+            log.append(said(t)).unwrap();
         }
-        assert_eq!(log.append(Entry::Summary { text: "s".into() }), Ok(Seq(3)));
+        assert_eq!(
+            log.append(Entry::Fold {
+                summary: "s".into()
+            }),
+            Ok(Seq(3))
+        );
         assert_eq!(log.verify(), Ok(()));
         let mut entries = log.entries().to_vec();
-        entries[1] = Entry::User { text: "B".into() };
+        entries[1] = said("B");
         let bad = Log::restore(entries, log.links().to_vec());
         assert_eq!(bad.verify(), Err(LogError::Corrupt(Seq(1))));
         let short = Log::restore(log.entries().to_vec(), log.links()[..2].to_vec());

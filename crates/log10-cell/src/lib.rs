@@ -4,18 +4,24 @@
 
 mod bash;
 mod edit;
+pub mod exec;
 mod files;
 #[cfg(windows)]
 mod job;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod plan;
+#[cfg(windows)]
+mod relay;
 mod search;
 pub mod seccomp;
 #[cfg(windows)]
 pub mod windows;
 
-pub use bash::{ENV_ALLOW, Shell};
+mod gitguard;
+pub mod ipc;
+pub use bash::{ENV_ALLOW, ENV_TOOLCHAIN, Shell, TOOLS_DIR, shipped_tools};
+pub use gitguard::{Change, ChangeKind, GitGuard, Stopped, host_git, snapshot};
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -40,6 +46,23 @@ impl Output {
 
 pub(crate) type Res = Result<Output, String>;
 
+/// In the note of a result cut by a limit: `[... N bytes cut; full output: PATH ...]`.
+pub const CUT: &str = " bytes cut; ";
+
+/// Commands on `path` that the OS cell cannot run (Windows: found only in PATH folders its
+/// AppContainer cannot read and log10 cannot copy, see `windows::survey`); for `<env>`.
+/// `home` is log10's home. Reads ACLs and folder listings, changes nothing. Empty elsewhere:
+/// the Linux cell binds the system read-only.
+pub fn unavailable_commands(home: &Path, path: &std::ffi::OsStr) -> Vec<String> {
+    #[cfg(windows)]
+    return windows::unavailable_commands(home, path);
+    #[cfg(not(windows))]
+    {
+        let _ = (home, path);
+        Vec::new()
+    }
+}
+
 /// Default tool set (pi parity): read, edit, write, bash. `grep`/`glob` did not reduce round trips
 /// in the benchmark, so they are opt-in via [`definitions_with`]; `run` executes them only after
 /// [`Tools::advertise`] (only advertised tools execute, design 3.4).
@@ -61,39 +84,40 @@ pub fn definitions_with(extra: &[&str]) -> Value {
     let all = [
         t(
             "read",
-            "Read a file. Max 2000 lines/50KB; continue with offset.",
+            "Read a file or list a directory. Max 2000 lines/50KB; continue with offset.",
             json!({"path": s, "offset": n, "limit": n}),
             &["path"],
         ),
         t(
             "grep",
-            "Regex search, honors .gitignore. Lines are path:line:text.",
+            "Regex search, honors .gitignore. Out: path:line:text.",
             json!({"pattern": s, "path": s, "glob": s, "context": n}),
             &["pattern"],
         ),
         t(
             "glob",
-            "List files matching a glob, honors .gitignore.",
+            "Find files by glob, honors .gitignore.",
             json!({"pattern": s, "path": s}),
             &["pattern"],
         ),
         t(
             "edit",
-            "Replace old_string with new_string; must match once unless replace_all.",
-            json!({"path": s, "old_string": s, "new_string": s, "replace_all": b}),
-            &["path", "old_string", "new_string"],
+            "Apply edits in order, atomically; each old_string must match once unless replace_all.",
+            json!({"path": s, "edits": {"type": "array", "items": {"type": "object",
+                "properties": {"old_string": s, "new_string": s, "replace_all": b},}}}),
+            &["path", "edits"],
         ),
         t(
             "write",
-            "Write a file, creating parent dirs.",
+            "Write a file, making parent dirs.",
             json!({"path": s, "content": s}),
             &["path", "content"],
         ),
         t(
             "bash",
-            "Run a shell command in the workspace. Default timeout 120s, max 1800s.",
-            json!({"command": s, "timeout_s": n}),
-            &["command"],
+            "Run a shell command (timeout 120s, max 1800). background starts a job; job=id reads tail (+wait_s, stop); no args lists jobs. Long output is spooled to a file.",
+            json!({"command": s, "timeout_s": n, "background": b, "job": s, "stop": b, "wait_s": n}),
+            &[],
         ),
     ];
     let keep =
@@ -158,6 +182,10 @@ pub struct Tools {
     extra: Vec<String>,
     /// Processes started by `bash`; they end when the last clone is dropped.
     procs: Arc<bash::Procs>,
+    /// Most bytes of a stream kept in a spool file; the rest is drained and dropped.
+    pub(crate) spool_cap: u64,
+    /// Variables the builder passes to children on top of [`ENV_ALLOW`]; nothing else is inherited.
+    env: Vec<(String, String)>,
 }
 
 impl Tools {
@@ -166,13 +194,71 @@ impl Tools {
         let root: PathBuf = root.into();
         let root = norm(&root).unwrap_or(root);
         let spool_dir = root.join(spool_dir.into());
-        Self {
+        let t = Self {
             root,
             spool_dir,
             shell,
             extra: Vec::new(),
             procs: Arc::new(bash::Procs::new()),
+            spool_cap: bash::SPOOL_CAP,
+            env: Vec::new(),
+        };
+        t.scratch();
+        t
+    }
+
+    /// `.log10/tmp`, the model's scratch place, and a `.log10/.gitignore` that keeps it, the
+    /// spool dir and the rest of `.log10` (but not the shared `settings.json`) out of git, grep
+    /// and glob. Best effort: a read-only workspace just has no scratch place.
+    fn scratch(&self) {
+        let dir = self.root.join(".log10");
+        if self.real_inside(&dir).is_err() || std::fs::create_dir_all(dir.join("tmp")).is_err() {
+            return;
         }
+        // create_new fails on an existing file or link (even a dangling one), so neither is followed.
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(".gitignore"))
+        {
+            std::io::Write::write_all(&mut f, b"*\n!settings.json\n").ok();
+        }
+    }
+
+    /// The tools `log10 --role cell-exec` serves in `root` (its working directory): the
+    /// executor's shell ([`Shell::for_executor`]) with the shipped commands first on PATH, the
+    /// toolchain locations and forced git settings the launcher put in this process's
+    /// environment (never the rest of it), and grep/glob advertised.
+    pub fn for_executor(root: impl Into<PathBuf>) -> Self {
+        let mut vars: Vec<(String, String)> = ENV_TOOLCHAIN
+            .iter()
+            .chain(["GIT_CEILING_DIRECTORIES", "GIT_CONFIG_NOSYSTEM"].iter())
+            .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_owned(), v)))
+            .collect();
+        if let Some(dir) = shipped_tools() {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let path =
+                std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&path)));
+            if let Ok(p) = path {
+                vars.push(("PATH".into(), p.to_string_lossy().into_owned()));
+            }
+        }
+        Self::new(root, ".log10/out", Shell::for_executor())
+            .with_env(vars)
+            .advertise(&["grep", "glob"])
+    }
+
+    /// Changes each time a background job's output ends (the job exited).
+    pub fn job_exits(&self) -> watch::Receiver<u64> {
+        self.procs.exits.subscribe()
+    }
+
+    /// Adds variables for `bash` children and jobs (e.g. [`ENV_TOOLCHAIN`] values the launcher read,
+    /// proxy settings). Values come from the caller, never implicitly from this process.
+    #[must_use]
+    pub fn with_env(mut self, vars: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.env.extend(vars);
+        self
     }
 
     /// The opt-in tools advertised to the model, as passed to [`definitions_with`].
@@ -191,6 +277,8 @@ impl Tools {
             "edit" => self.edit(&args).await,
             "grep" => self.grep(&args).await,
             "glob" => self.glob(&args).await,
+            // Not a model tool (never in `definitions`): the Host's `<files>` listing.
+            "list" => self.list().await,
             "bash" => self.bash(&args, cancel).await,
             _ => Err(format!("unknown tool `{name}`")),
         };
@@ -333,7 +421,7 @@ mod tests {
     fn definitions_fit_budget() {
         let n = definitions().to_string().len();
         println!("definitions bytes: {n}");
-        assert!(n <= 2400, "definitions are {n} bytes");
+        assert!(n <= 1300, "definitions are {n} bytes");
     }
 
     #[test]
@@ -351,8 +439,30 @@ mod tests {
             definitions_with(&["grep", "glob"]).to_string().len(),
         );
         println!("default bytes: {d}, with grep+glob: {f}");
-        assert!(d < f && d < 1100, "{d}");
+        assert!(d < f && d <= 1300, "{d}");
         assert_eq!(names(&definitions_with(&["glob"])).len(), 5);
+    }
+
+    #[test]
+    fn scratch_leaves_an_existing_gitignore_or_link_alone() {
+        let d = temp();
+        let log = d.path().join(".log10");
+        std::fs::create_dir_all(&log).expect("d");
+        std::fs::write(log.join(".gitignore"), "mine\n").expect("w");
+        Tools::new(d.path(), ".log10/out", Shell::detect());
+        assert_eq!(
+            std::fs::read_to_string(log.join(".gitignore")).expect("r"),
+            "mine\n"
+        );
+        // A dangling link is not followed: nothing appears at its target.
+        let d = temp();
+        let log = d.path().join(".log10");
+        std::fs::create_dir_all(&log).expect("d");
+        let outside = d.path().join("outside.txt");
+        if file_link(&outside, &log.join(".gitignore")) {
+            Tools::new(d.path(), ".log10/out", Shell::detect());
+            assert!(!outside.exists(), "the link was followed");
+        }
     }
 
     #[test]

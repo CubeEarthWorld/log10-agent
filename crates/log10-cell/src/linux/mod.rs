@@ -581,14 +581,19 @@ fn filters() -> Result<Vec<seccompiler::BpfProgram>, String> {
 }
 
 // Argument constants of the table, checked against the target's headers.
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "the libc types differ by C library (ioctl request: u64 on glibc, i32 on musl)"
+)]
 const _: () = assert!(
     libc::SOL_SOCKET as u64 == seccomp::SOL_SOCKET
         && libc::SO_REUSEPORT as u64 == seccomp::SO_REUSEPORT
         && libc::AF_UNIX as u64 == seccomp::AF_UNIX
         && libc::AF_INET as u64 == 2
         && libc::AF_INET6 as u64 == 10
-        && libc::TIOCSTI == seccomp::TIOCSTI
-        && libc::TIOCLINUX == seccomp::TIOCLINUX
+        // The ioctl request is u64 on glibc and i32 on musl; both values are small positives.
+        && libc::TIOCSTI as u64 == seccomp::TIOCSTI
+        && libc::TIOCLINUX as u64 == seccomp::TIOCLINUX
         && libc::PR_SET_PDEATHSIG as u64 == 1
         && libc::PR_SET_DUMPABLE as u64 == 4
         && libc::PR_SET_PTRACER as u64 == 0x5961_6d61

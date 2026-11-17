@@ -1,115 +1,144 @@
 import Log10.Model.Core
 
-/-! Grants and the attention queue. -/
+/-! Grants, the boundary ports, and the attention queue: crates/log10-kernel/src/grant.rs,
+seal.rs and attention.rs. Cards are flattened into their instances (a card is the instances
+with one `req`); the verdict join on coalescing is not modelled (the first verdict is kept). -/
 
 namespace Log10
 
--- mirrors crates/log10-kernel/src/grant.rs:Grant (linearity comes from Rust's move semantics;
--- the model makes consumption explicit in `spend`)
+-- mirrors crates/log10-kernel/src/grant.rs:Grant (tool, Touch, argument hash). Equal to the
+-- subject's instance key, which is a hash of the same parts.
 structure Grant where
-  key : Effect
+  tool : Name
+  target : Name
+  cls : Class
+  hash : Nat
   deriving DecidableEq, Repr
 
+-- mirrors crates/log10-kernel/src/grant.rs:Grant::mint (crate-private)
+def mint (s : Subject) : Grant := ⟨s.tool, s.target, s.cls, s.hash⟩
+
+-- mirrors crates/log10-kernel/src/grant.rs:Grant::redeem
+def Grant.redeem (g : Grant) (s : Subject) : Bool := g == mint s
+
 -- mirrors crates/log10-kernel/src/grant.rs:authorize
-def authorize (e : Effect) (p : Policy) (t : Taint) : Except Decision Grant :=
-  match decision e p t with
-  | .allow => .ok ⟨e.key⟩
-  | d => .error d
+def authorize (s : Subject) (rs : Rules) (ls : Labels) (m : Mandate) : Option Grant :=
+  if (decideTouch s rs ls m).decision == .allow then some (mint s) else none
+
+-- A port spends one grant that redeems for its call (the Grant is taken by value).
+def takeGrant : List Grant → Subject → Option (List Grant)
+  | [], _ => none
+  | g :: gs, s => if g.redeem s then some gs else (takeGrant gs s).map (g :: ·)
+
+-- The Host's outside-the-cell calls, in order, each through a port.
+def runPorts : List Grant → List Subject → Option (List Grant)
+  | gs, [] => some gs
+  | gs, s :: ss => match takeGrant gs s with
+    | none => none
+    | some gs' => runPorts gs' ss
+
+-- mirrors crates/log10-proto/src/lib.rs:Scope
+inductive Scope
+  | once | session | run | always
+  deriving DecidableEq, Repr
 
 -- mirrors crates/log10-proto/src/lib.rs:Choice
 inductive Choice
   | allow | deny
   deriving DecidableEq, Repr
 
--- mirrors crates/log10-proto/src/lib.rs:Scope
-inductive Scope
-  | once | run | always
+-- mirrors crates/log10-proto/src/entry.rs:By (an Operator with a role, or the reviewer)
+inductive By
+  | operator (role : Nat)
+  | reviewer
   deriving DecidableEq, Repr
 
--- mirrors crates/log10-proto/src/lib.rs:Answer
+-- mirrors crates/log10-kernel/src/seal.rs:Answer (`inst` is the instance key)
 structure Answer where
-  request : Nat
+  who : By
+  req : Nat
+  inst : Grant
   choice : Choice
   scope : Scope
   deriving DecidableEq, Repr
 
--- mirrors crates/log10-kernel/src/grant.rs:from_answer
-def fromAnswer (e key : Effect) (a : Answer) : Option Grant :=
-  if a.choice = .allow ∧ e.key = key then some ⟨e.key⟩ else none
+-- mirrors crates/log10-kernel/src/seal.rs:Reviewer::answer (always once)
+def reviewerAnswer (req : Nat) (inst : Grant) (c : Choice) : Answer := ⟨.reviewer, req, inst, c, .once⟩
 
--- mirrors crates/log10-kernel/src/grant.rs:Grant::redeem
-def Grant.redeem (g : Grant) (e : Effect) : Bool := e.key == g.key
+-- mirrors crates/log10-proto/src/lib.rs:ScopeKey
+structure ScopeKey where
+  tool : Name
+  target : Name
+  cls : Class
+  deriving DecidableEq, Repr
 
--- mirrors crates/log10-kernel/src/grant.rs:Grant::redeem (`self` is moved: the grant is gone)
-def spend : List Grant → Effect → Option (List Grant)
-  | [], _ => none
-  | g :: gs, e => if g.redeem e then some gs else (spend gs e).map (g :: ·)
+-- mirrors crates/log10-kernel/src/key.rs:Subject::scope
+def Subject.scope (s : Subject) : ScopeKey := ⟨s.tool, s.target, s.cls⟩
 
--- mirrors the Host's boundary ports, which take a Grant by value for every effect
-def runEffects : List Grant → List Effect → Option (List Grant)
-  | gs, [] => some gs
-  | gs, e :: es => match spend gs e with
-    | none => none
-    | some gs' => runEffects gs' es
+-- mirrors crates/log10-kernel/src/seal.rs:AnswerRule::new
+def answerRule (k : ScopeKey) (ls : Labels) (c : Choice) : Rule :=
+  ⟨.exact k.tool, .exact k.target, k.cls, [], ls, [], match c with
+    | .allow => .allow
+    | .deny => .deny⟩
 
--- mirrors crates/log10-kernel/src/attention.rs:Item (summary dropped)
-structure Item where
-  request : Nat
-  effect : Effect
+-- mirrors crates/log10-kernel/src/attention.rs:Instance (with its card's req, root and labels)
+structure Inst where
+  req : Nat
   root : Nat
+  labels : Labels
+  subj : Subject
+  verdict : Verdict
   waiters : List Nat
   deriving DecidableEq, Repr
 
--- mirrors crates/log10-kernel/src/attention.rs:Attention
-abbrev Attention := List Item
-
--- mirrors crates/log10-kernel/src/attention.rs:Attention::ask (the in-place `find` + push)
-def askJoin (effect : Effect) (root waiter : Nat) : Attention → Option (Attention × Nat)
-  | [] => none
-  | it :: rest =>
-    if it.root = root ∧ it.effect.key = effect.key then
-      some ({ it with waiters := it.waiters ++ [waiter] } :: rest, it.request)
-    else (askJoin effect root waiter rest).map fun (r, id) => (it :: r, id)
-
--- mirrors crates/log10-kernel/src/attention.rs:Attention::ask (`none` = DuplicateRequest: a new
--- card whose id is already on the queue)
-def ask (att : Attention) (request : Nat) (effect : Effect) (root waiter : Nat) :
-    Option (Attention × Nat) :=
-  match askJoin effect root waiter att with
-  | some r => some r
-  | none =>
-    if att.any (·.request == request) then none
-    else some (att ++ [⟨request, effect, root, [waiter]⟩], request)
+abbrev Queue := List Inst
 
 -- mirrors crates/log10-kernel/src/attention.rs:scopes
-def scopes (e : Effect) : List Scope :=
-  if e.humanOnly then [.once] else [.once, .run, .always]
+def offered (v : Verdict) : List Scope :=
+  if v.floor || v.roles.isSome then [.once] else [.once, .session, .run, .always]
 
--- mirrors crates/log10-kernel/src/attention.rs:Resolved
+-- mirrors crates/log10-kernel/src/attention.rs:Attention::answer (who may answer)
+def allowedBy (v : Verdict) : By → Bool
+  | .reviewer => v.decision == .ask
+  | .operator r => match v.roles with
+    | none => true
+    | some rs => rs.contains r
+
+def sameCard (root : Nat) (k : ScopeKey) (ls : Labels) (i : Inst) : Bool :=
+  i.root == root && i.subj.scope == k && i.labels == ls
+
+-- mirrors crates/log10-kernel/src/attention.rs:Attention::ask
+def ask (q : Queue) (req root waiter : Nat) (s : Subject) (ls : Labels) (v : Verdict) : Queue :=
+  if !(v.decision == .ask || v.decision == .askHuman) then q
+  else
+    let same := fun i : Inst => sameCard root s.scope ls i && mint i.subj == mint s
+    if q.any same then q.map fun i => if same i then { i with waiters := i.waiters ++ [waiter] } else i
+    else
+      let r := match q.find? (sameCard root s.scope ls) with
+        | some i => i.req
+        | none => req
+      q ++ [⟨r, root, ls, s, v, [waiter]⟩]
+
+-- mirrors crates/log10-kernel/src/attention.rs:Resolved (`rest`: the queue afterwards)
 structure Resolved where
-  item : Item
+  waiters : List Nat
   grants : List Grant
   rule : Option Rule
-
--- mirrors crates/log10-kernel/src/attention.rs:AnswerError
-inductive AnswerError
-  | unknown | notOffered
+  rest : Queue
   deriving DecidableEq, Repr
 
--- mirrors crates/log10-kernel/src/attention.rs:Attention::answer (returns the remaining queue)
-def answer (att : Attention) (a : Answer) : Except AnswerError (Attention × Resolved) :=
-  match att.findIdx? (·.request == a.request) with
-  | none => .error .unknown
+-- mirrors crates/log10-kernel/src/attention.rs:Attention::answer
+def answer (q : Queue) (a : Answer) : Option Resolved :=
+  let hit := fun i : Inst => i.req == a.req && mint i.subj == a.inst
+  match q.find? hit with
+  | none => none
   | some i =>
-    match att[i]? with
-    | none => .error .unknown
-    | some it =>
-      if a.scope ∈ scopes it.effect then
-        let key := it.effect.key
-        let grants := it.waiters.filterMap fun _ => fromAnswer it.effect key a
-        let d : Decision := if a.choice = .allow then .allow else .deny
-        let rule := if a.scope ≠ .once then some ⟨.human, .key key, d⟩ else none
-        .ok (att.eraseIdx i, ⟨it, grants, rule⟩)
-      else .error .notOffered
+    if (offered i.verdict).contains a.scope && allowedBy i.verdict a.who then
+      some { waiters := i.waiters,
+             grants := if a.choice == .allow then i.waiters.map fun _ => mint i.subj else [],
+             rule := if a.scope == .once then none
+               else some (answerRule i.subj.scope i.labels a.choice),
+             rest := q.filter fun j => !hit j }
+    else none
 
 end Log10
