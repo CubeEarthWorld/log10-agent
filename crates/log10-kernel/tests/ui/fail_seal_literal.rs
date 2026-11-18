@@ -2,5 +2,5 @@
 use log10_kernel::seal::Seal;
 
 fn main() {
-    let _s = Seal(());
+    let _s = Seal { 0: () };
 }

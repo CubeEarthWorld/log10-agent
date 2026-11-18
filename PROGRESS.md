@@ -1,6 +1,6 @@
 # PROGRESS
 
-更新: 2026-11-18 15:39 JST（停止処理の修正・再試験） / 担当: Codex
+更新: 2026-11-18 20:15 JST（入れ子 `tool` のラベルの引き継ぎと Lean の同期） / 担当: opencode-go/deepseek-v4.1-flash
 このファイルは未完了の作業だけを持つ。検証まで完了した項目は載せない。
 
 ## 未着手（依存順）
@@ -35,7 +35,6 @@
 - [ ] **B3** トークンの切替は、Hostに環境変数/旗がなく、自明に足せない。足す場所と対象（design 3.13）: #2 推論の再送の最小化（Wireの形式ごと、`model/encode.rs`）、#3 読み直しの「変更なし」（`log10-ext` の files に実装済み、切替なし）、#7 圧縮境界での古いreadの跡化（`session` の fold）、#8 既定のeffort（`LOG10_EFFORT` と `--effort` は既にあり、これだけで測れる）。確認と審査役の回数は、`--approver human|reviewer` と `external` で測る（Resultの `rules` とAdmin Answerを数える）。#2/#3/#7はM1後にhost担当が切替を足す。
 - [ ] **M1受け入れ残り** Windows は `crates/log10/tests/m1.rs`（`LOG10_CELL_IT=1`）で確認済み: 実バイナリの exec が信頼したフォルダの AppContainer で書き込みとコマンドを実行し、直接の通信と外への書き込みが拒まれ、許可した宛先だけ出口を通り、ログの鎖が検証でき、Result に規則の digest と `external` が残る。信頼していないフォルダは拒否。残り: Linux（C2）、§6 の「小さい課題 5 × 3 の測り直し」（実モデル、B段）、信頼の時の「自分のものか外から来たものか」の問い（`log10 trust` は聞かない）、`doctor` からの取り消し（今は `log10 trust --revoke` と、install の取り消しの口がない）。
 
-- [ ] **ブラウザ表示** 普通のブラウザで開いた画面の WebSocket 接続を実装する。
 ## 阻害要因
 
 - このPCにWSL配布がなく、C2の実機検証はDockerかWSL導入が要る。

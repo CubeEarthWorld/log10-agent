@@ -19,3 +19,5 @@
 # Prebuilt M0 binaries and logs are rebuilt by scripts/build-tools.ps1, not versioned.
 /m0/**/*.exe
 /m0/build.log
+# Local distribution built by scripts (36 MB binary and tools).
+/dist/
