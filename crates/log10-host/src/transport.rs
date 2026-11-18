@@ -711,7 +711,9 @@ fn open_client(name: &str) -> Result<Box<dyn Io>, Error> {
 
 #[cfg(unix)]
 fn open_client(name: &str) -> Result<Box<dyn Io>, Error> {
-    Ok(Box::new(tokio::net::UnixStream::connect(name)?))
+    let std = std::os::unix::net::UnixStream::connect(name)?;
+    std.set_nonblocking(true)?;
+    Ok(Box::new(tokio::net::UnixStream::from_std(std)?))
 }
 
 #[cfg(test)]

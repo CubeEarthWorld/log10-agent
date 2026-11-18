@@ -77,7 +77,10 @@ impl Table {
     /// The shipped table.
     pub fn builtin() -> Self {
         // The shipped file is checked by a test; a broken one would only leave the table empty.
-        Self(parse(BUILTIN, "builtin models.toml").unwrap_or_default())
+        static CACHE: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| Self(parse(BUILTIN, "builtin models.toml").unwrap_or_default()))
+            .clone()
     }
 
     /// Cached discovery metadata, overridden by the shipped table, overridden by `home/models.toml`.
