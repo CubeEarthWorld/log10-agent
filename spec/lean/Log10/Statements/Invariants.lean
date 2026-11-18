@@ -32,6 +32,24 @@ def answer_grants_only_on_allow : Prop :=
   ∀ (q : Queue) (a : Answer) (r : Resolved), answer q a = some r → ∀ g ∈ r.grants,
     a.choice = .allow ∧ g = a.inst ∧ ∃ i ∈ q, i.req = a.req ∧ mint i.subj = a.inst
 
+/-- Inv 2 (with §3.4): a nested `tool` call from a command grants only when the tool does not
+wait, touches outside the cell, and `decide` allows (it never asks). -/
+def nested_only_outside_allow : Prop :=
+  ∀ (waits : Bool) (s : Subject) (rs : Rules) (ls : Labels) (m : Mandate) (g : Grant),
+    authorizeNested waits s rs ls m = some g →
+      waits = false ∧ inside s.target = false ∧
+        (decideTouch s rs ls m).decision = .allow ∧ g = mint s
+
+/-- Inv 3 & 7 (with §3.4): after a nested `tool` call succeeds in a command, the command's
+active labels grow (with `external` and the call's output labels) and never loosen the next
+decision in the same command. -/
+def nested_labels_tighten_next : Prop :=
+  ∀ (waits : Bool) (s next : Subject) (out : Labels) (rs : Rules) (ls ls' : Labels)
+    (m : Mandate) (g : Grant),
+    stepNested waits s out rs ls m = some (g, ls') →
+      subset ls ls' = true ∧ externalLabel ∈ ls' ∧ subset out ls' = true ∧
+        (decideTouch next rs ls m).decision ≤ (decideTouch next rs ls' m).decision
+
 /-- Inv 2: a reviewer's answer never goes beyond the one call (it adds no rule). -/
 def reviewer_answer_is_once : Prop :=
   ∀ (q : Queue) (req : Nat) (inst : Grant) (c : Choice) (r : Resolved),
@@ -128,8 +146,9 @@ def answer_rule_is_its_scope_key : Prop :=
 /-- Inv 12: an episode built from its only inputs stays within the bound. -/
 def episode_bounded : Prop := ∀ p : Present, (episode p).len ≤ briefBound
 
-/-- Inv 12: an episode starts with every label of the summaries put into it. -/
+/-- Inv 12: an episode starts with every label of the trigger, exchange, runs and schedules put into it. -/
 def episode_keeps_labels : Prop :=
-  ∀ (p : Present), ∀ x ∈ p.notes ++ p.recalled, subset x.labels (episode p).labels = true
+  ∀ (p : Present), ∀ x ∈ [p.trigger, p.exchange] ++ p.runs ++ p.schedules,
+    subset x.labels (episode p).labels = true
 
 end Log10.Stmt

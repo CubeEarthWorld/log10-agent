@@ -84,6 +84,9 @@ def floor (t : Name) : Bool := t.head? == some 1
 -- the label id of `private` (crates/log10-proto/src/lib.rs:PRIVATE)
 def privateLabel : Nat := 0
 
+-- the label id of `external` (crates/log10-proto/src/lib.rs:EXTERNAL)
+def externalLabel : Nat := 1
+
 -- mirrors crates/log10-proto/src/lib.rs:Pattern
 inductive Pattern
   | any

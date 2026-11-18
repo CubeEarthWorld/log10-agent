@@ -25,6 +25,16 @@ def Grant.redeem (g : Grant) (s : Subject) : Bool := g == mint s
 def authorize (s : Subject) (rs : Rules) (ls : Labels) (m : Mandate) : Option Grant :=
   if (decideTouch s rs ls m).decision == .allow then some (mint s) else none
 
+-- mirrors crates/log10-host/src/host.rs:nested_call and authorize_with (may_ask = false)
+def authorizeNested (waits : Bool) (s : Subject) (rs : Rules) (ls : Labels) (m : Mandate) :
+    Option Grant :=
+  if waits || inside s.target then none else authorize s rs ls m
+
+-- mirrors crates/log10-host/src/host.rs:serving and nested_call (in-flight label fold)
+def stepNested (waits : Bool) (s : Subject) (out : Labels) (rs : Rules) (ls : Labels)
+    (m : Mandate) : Option (Grant × Labels) :=
+  (authorizeNested waits s rs ls m).map fun g => (g, ls ++ (externalLabel :: out))
+
 -- A port spends one grant that redeems for its call (the Grant is taken by value).
 def takeGrant : List Grant → Subject → Option (List Grant)
   | [], _ => none
