@@ -97,6 +97,8 @@ struct Fake {
     todo: RefCell<VecDeque<(u64, String, Value)>>,
     got: RefCell<Vec<(u64, String, bool)>>,
     want: usize,
+    sequential: bool,
+    sent: std::cell::Cell<usize>,
 }
 
 impl Cell for Fake {
@@ -128,9 +130,17 @@ impl Cell for Fake {
 
     fn nested(&self) -> LocalBoxFuture<'_, (u64, String, Value)> {
         Box::pin(async move {
+            if self.sequential {
+                while self.got.borrow().len() < self.sent.get() {
+                    tokio::task::yield_now().await;
+                }
+            }
             let next = self.todo.borrow_mut().pop_front();
             match next {
-                Some(r) => r,
+                Some(r) => {
+                    self.sent.set(self.sent.get() + 1);
+                    r
+                }
                 None => std::future::pending().await,
             }
         })
@@ -180,6 +190,8 @@ async fn a_command_calls_tools_through_the_gate_and_is_audited() {
         ),
         got: RefCell::default(),
         want: asked.len(),
+        sequential: false,
+        sent: std::cell::Cell::new(0),
     });
     let model = Scripted::new(vec![
         calls(vec![call("b1", "bash", json!({"command": "x"}))]),
@@ -259,4 +271,83 @@ async fn a_command_calls_tools_through_the_gate_and_is_audited() {
     // (f) the footer is the audit trail
     let text = String::from_utf8(store.get_blob(&body).await.unwrap()).unwrap();
     assert!(text.starts_with("[exit 0]\nout\n[tools called from the command: ask ×1 (1 failed), config ×1 (1 failed), fetch ×1, nope ×1 (1 failed), rd ×1 (1 failed), wait ×1 (1 failed)]"), "{text}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn external_label_from_first_nested_call_stops_next_unlabelled_allow() {
+    let root = tmp("nested-taint");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let home = Home {
+        rules: vec![
+            rule("fetch", "net:a.org", Class::Read, Permit::Allow),
+            rule("ask", "net:b.org", Class::Read, Permit::Allow),
+        ],
+        ..Home::default()
+    };
+    std::fs::write(
+        root.join("home").join(settings::HOME_FILE),
+        serde_json::to_vec(&home).unwrap(),
+    )
+    .unwrap();
+    let asked = ["fetch", "ask"];
+    let cell = Rc::new(Fake {
+        todo: RefCell::new(
+            asked
+                .iter()
+                .zip(1u64..)
+                .map(|(n, k)| (k, (*n).to_owned(), json!({})))
+                .collect(),
+        ),
+        got: RefCell::default(),
+        want: asked.len(),
+        sequential: true,
+        sent: std::cell::Cell::new(0),
+    });
+    let model = Scripted::new(vec![
+        calls(vec![call("b1", "bash", json!({"command": "x"}))]),
+        text("ok"),
+    ]);
+    let store = Rc::new(FsStore::open(root.join("store")).unwrap());
+    let role = Role {
+        name: RoleName("general".into()),
+        system: "test".into(),
+        extensions: vec!["nx".into()],
+    };
+    let h = Host::new(
+        Rc::clone(&store),
+        Rc::new(model),
+        seal(),
+        root.join("home"),
+        vec![Rc::new(Ext)],
+        vec![role],
+    )
+    .unwrap();
+    let op = seal().operator(OperatorId("me".into()), RoleName("admin".into()));
+    let start = Start {
+        role: RoleName("general".into()),
+        model: "m".into(),
+        mode: Some(Mode::Normal),
+        approver: Some(Approver::Human),
+        workspace: root.join("ws"),
+        front: Front::Interactive,
+        cell: cell.clone(),
+        cell_kind: "none",
+    };
+    let id = SessionId("s".into());
+    h.start(&op, id.clone(), start).await.unwrap();
+    h.run(
+        &id,
+        Some(Input::Operator(&op, vec![Part::Text("go".into())])),
+    )
+    .await
+    .unwrap();
+
+    let got = cell.got.borrow().clone();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!((got[0].1.as_str(), got[0].2), ("fetch {}", false));
+    assert!(
+        got[1].1.contains("needs a confirmation") && got[1].2,
+        "{got:?}"
+    );
+    assert!(h.cards().is_empty());
 }

@@ -231,6 +231,11 @@ struct Live {
     /// The cell reached outside through the egress since the last Result: that one is `external`
     /// and records the digests of the rules that allowed it.
     relayed: RefCell<Option<Vec<String>>>,
+    /// Labels accumulated by completed nested `tool` calls while a command runs, applied to
+    /// subsequent nested calls in the same command and merged into the command's Result.
+    in_flight: RefCell<Labels>,
+    /// Depth of currently executing nested `tool` calls; dynamic touches refuse to ask while > 0.
+    in_nested: Flag<usize>,
     /// What git executes in the workspace, as the session found it (C7).
     git: RefCell<log10_cell::GitGuard>,
 }
@@ -239,6 +244,14 @@ impl Live {
     fn config(&self) -> Result<Config, Error> {
         session::config(&self.entries.borrow())
             .ok_or_else(|| Error::Corrupt(format!("session {} has no config", self.id.0)))
+    }
+
+    pub(super) fn labels(&self) -> Labels {
+        let mut l = labels(&self.entries.borrow()).join(&self.in_flight.borrow());
+        if self.relayed.borrow().is_some() {
+            l = l.join(&Labels::of(&[EXTERNAL]));
+        }
+        l
     }
 
     async fn cancelled(&self) {
@@ -839,6 +852,8 @@ impl<S: Store, M: Model> Host<S, M> {
             busy: Flag::new(false),
             compact_off: Flag::new(false),
             relayed: RefCell::new(None),
+            in_flight: RefCell::default(),
+            in_nested: Flag::new(0),
             git: RefCell::new(log10_cell::snapshot(&s.workspace)),
         });
         self.live.borrow_mut().insert(id, Rc::clone(&live));
@@ -1658,7 +1673,10 @@ impl<S: Store, M: Model> Host<S, M> {
             .any(|t| t.target.0 == "cell:" && t.class == log10_proto::Class::Change);
         let mut nested = Vec::new();
         let mut out = if command {
-            self.serving(live, run, &mut nested).await
+            let mut res = self.serving(live, run, &mut nested).await;
+            let in_flight = std::mem::take(&mut *live.in_flight.borrow_mut());
+            res.labels = res.labels.join(&in_flight);
+            res
         } else {
             run.await
         };
@@ -1683,12 +1701,15 @@ impl<S: Store, M: Model> Host<S, M> {
                 list.join(", ")
             ));
         }
-        // Pure file: touches cannot trigger network egress, so they must not steal a concurrent
-        // call's relayed rule digests or EXTERNAL label.
-        let relayed = if touches.iter().any(|t| !t.target.0.starts_with("file:")) {
-            live.relayed.borrow_mut().take()
-        } else {
+        // Pure inside-cell non-command calls cannot trigger outside egress, so they must not steal
+        // a concurrent call's relayed rule digests or EXTERNAL label.
+        let pure_cell = !touches.is_empty()
+            && !command
+            && touches.iter().all(|t| t.target.domain() == Domain::Inside);
+        let relayed = if pure_cell {
             None
+        } else {
+            live.relayed.borrow_mut().take()
         };
         if let Some(used) = &relayed {
             rules.extend(used.iter().cloned());
@@ -1733,6 +1754,8 @@ impl<S: Store, M: Model> Host<S, M> {
                     });
                 }
                 Some((k, tool, o)) = busy.next(), if !busy.is_empty() => {
+                    let next = live.in_flight.borrow().join(&o.labels);
+                    *live.in_flight.borrow_mut() = next;
                     live.cell.answer(k, o.model.clone(), o.status != Outcome::Ok);
                     done.push((tool, o));
                 }
@@ -1788,13 +1811,22 @@ impl<S: Store, M: Model> Host<S, M> {
                 Err(why) => return denied(why),
             }
         }
+        let outside_touch = touches.iter().any(|t| t.target.domain() == Domain::Outside);
         // Like `authorize_touch`: the command's Result then carries `external` and these rules.
-        if touches.iter().any(|t| t.target.domain() == Domain::Outside) {
+        if outside_touch {
             live.relayed
                 .borrow_mut()
                 .get_or_insert_with(Vec::new)
                 .extend(outside);
         }
+        struct NestGuard<'a>(&'a Flag<usize>);
+        impl Drop for NestGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get().saturating_sub(1));
+            }
+        }
+        live.in_nested.set(live.in_nested.get() + 1);
+        let _nest = NestGuard(&live.in_nested);
         let cx = Cx {
             session: &live.id,
             cell: live.cell.as_ref(),
@@ -1806,6 +1838,10 @@ impl<S: Store, M: Model> Host<S, M> {
             tool.run(args, grants, cx),
         )
         .await;
+        drop(_nest);
+        if outside_touch {
+            out.labels = out.labels.join(&Labels::of(&[EXTERNAL]));
+        }
         if out.model.len() > log10_cell::nested::MAX {
             out.status = Outcome::Error;
             out.model = "error: result over 1 MiB".to_owned();
@@ -1912,7 +1948,10 @@ impl<S: Store, M: Model> Host<S, M> {
         args: &Value,
     ) -> Result<Grant, String> {
         let live = self.get(id).map_err(|e| e.to_string())?;
-        let (g, used) = self.authorize(&live, &[], tool, touch, args).await?;
+        let may_ask = live.in_nested.get() == 0;
+        let (g, used) = self
+            .authorize_with(&live, &[], tool, touch, args, None, may_ask)
+            .await?;
         live.relayed
             .borrow_mut()
             .get_or_insert_with(Vec::new)
@@ -2031,7 +2070,7 @@ impl<S: Store, M: Model> Host<S, M> {
         // root's (§3.5: approvals never go up the owner chain).
         let root = self.root_live(live).map_err(|e| e.to_string())?;
         let cfg = root.config().map_err(|e| e.to_string())?;
-        let labels = labels(&live.entries.borrow());
+        let labels = live.labels();
         let mut rules = live.effective.borrow().rules();
         for a in live.answers.borrow().iter() {
             rules.add_answer(a.clone());
@@ -2068,6 +2107,14 @@ impl<S: Store, M: Model> Host<S, M> {
                 return Ok((g, used));
             }
             Err(v) if v.decision() == Decision::Deny => return Err(refused(v)),
+            // shortcut: nested calls never ask (a command's timeout keeps running while a person
+            // decides), upgrade when asks can be withdrawn per request
+            Err(_) if !may_ask => {
+                return Err(format!(
+                    "denied: `{name}` on {} needs a confirmation; call it directly, not from a command",
+                    touch.target.0
+                ));
+            }
             Err(_) => {}
         }
         let detail = format!("{name} {} {args}", touch.target.0);
@@ -2083,14 +2130,6 @@ impl<S: Store, M: Model> Host<S, M> {
         )
         .map_err(refused)?;
         let used = pending.verdict().used().to_vec();
-        // shortcut: nested calls never ask (a command's timeout keeps running while a person
-        // decides), upgrade when asks can be withdrawn per request
-        if !may_ask {
-            return Err(format!(
-                "denied: `{name}` on {} needs a confirmation; call it directly, not from a command",
-                touch.target.0
-            ));
-        }
         self.ask(live, cfg.approver, instance, pending, by, (name, args))
             .await
             .map(|g| (g, used))

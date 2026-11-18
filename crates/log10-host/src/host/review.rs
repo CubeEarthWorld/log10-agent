@@ -176,7 +176,7 @@ impl<S: Store, M: Model> Host<S, M> {
             c.mode,
             tool,
             touch,
-            &log10_kernel::labels::labels(&live.entries.borrow()),
+            &live.labels(),
             args,
         );
         let settings = model::Settings {

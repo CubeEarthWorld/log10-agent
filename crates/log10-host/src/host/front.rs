@@ -198,6 +198,8 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
         )
         .await;
         // A person's call has no Result to carry the egress digests; the label still holds.
+        let in_flight = std::mem::take(&mut *live.in_flight.borrow_mut());
+        out.labels = out.labels.join(&in_flight);
         if live.relayed.borrow_mut().take().is_some()
             || touches.iter().any(|t| t.target.domain() == Domain::Outside)
         {
