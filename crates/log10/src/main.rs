@@ -52,13 +52,71 @@ fn provider(model: Option<&str>, home: Option<&Path>) -> Result<Provider, String
     provider_in(model, home, &var)
 }
 
+#[derive(Default)]
+struct GuiPrefsLite {
+    models: Vec<GuiModelLite>,
+    recent_models: Vec<GuiModelLite>,
+}
+
+struct GuiModelLite {
+    id: String,
+    provider: Option<String>,
+    enabled: bool,
+}
+
+fn load_gui_prefs(home: &Path) -> GuiPrefsLite {
+    let text = log10_host::db::get_setting(home, "gui")
+        .ok()
+        .flatten()
+        .or_else(|| std::fs::read_to_string(home.join("gui.json")).ok());
+    let Some(v) = text.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
+        return GuiPrefsLite::default();
+    };
+    let parse_list = |key: &str| -> Vec<GuiModelLite> {
+        v.get(key)
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let id = item.get("id")?.as_str()?.to_owned();
+                        let provider = item
+                            .get("provider")
+                            .and_then(|p| p.as_str())
+                            .map(str::to_owned);
+                        let enabled = item
+                            .get("enabled")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(true);
+                        Some(GuiModelLite {
+                            id,
+                            provider,
+                            enabled,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    GuiPrefsLite {
+        models: parse_list("models"),
+        recent_models: parse_list("recent_models"),
+    }
+}
+
 fn provider_in(
     model: Option<&str>,
     home: Option<&Path>,
     var: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Provider, String> {
     let file = home.map(config::load).transpose()?.unwrap_or_default();
-    let kind = var("LOG10_PROVIDER").or(file.provider).ok_or(
+    let explicit_kind = var("LOG10_PROVIDER").or_else(|| file.provider.clone());
+    if explicit_kind.is_none()
+        && let Some(h) = home
+        && let Some(p) = provider_from_gui_db(model, h, &file, var)?
+    {
+        return Ok(p);
+    }
+    let kind = explicit_kind.ok_or(
         "set LOG10_PROVIDER (or \"provider\" in config.json) to anthropic, openai-chat or openai-responses",
     )?;
     let openai = "https://api.openai.com/v1";
@@ -94,6 +152,109 @@ fn provider_in(
         home: home.map(Path::to_path_buf),
         key: key_file,
     })
+}
+
+fn provider_from_gui_db(
+    model: Option<&str>,
+    home: &Path,
+    file: &config::FileConfig,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<Provider>, String> {
+    let mut rows = log10_host::db::list_providers(home)?;
+    if rows.is_empty() {
+        let from_toml = config::load_providers(home)?;
+        for (name, c) in from_toml {
+            rows.insert(
+                name,
+                log10_host::db::ProviderRow {
+                    format: c.format,
+                    base_url: c.base_url,
+                    api_key_env: c.api_key_env,
+                    key: String::new(),
+                    enabled: true,
+                },
+            );
+        }
+    }
+    let enabled: Vec<(String, log10_host::db::ProviderRow)> =
+        rows.into_iter().filter(|(_, r)| r.enabled).collect();
+    if enabled.is_empty() {
+        return Ok(None);
+    }
+    let prefs = load_gui_prefs(home);
+    let recent = prefs.recent_models.iter().find(|m| {
+        m.provider
+            .as_deref()
+            .is_some_and(|p| enabled.iter().any(|(n, _)| n == p))
+    });
+    let chosen = recent
+        .and_then(|r| {
+            r.provider
+                .as_deref()
+                .and_then(|p| enabled.iter().find(|(n, _)| n == p))
+        })
+        .or_else(|| {
+            enabled.iter().find(|(_, r)| {
+                (!r.key.is_empty() && home.join("keys").join(&r.key).exists())
+                    || (!r.api_key_env.is_empty() && var(&r.api_key_env).is_some())
+            })
+        })
+        .or_else(|| enabled.first());
+    let Some((prov_name, row)) = chosen else {
+        return Ok(None);
+    };
+    let cache = log10_host::db::list_model_cache(home).unwrap_or_default();
+    let chosen_model = model
+        .map(String::from)
+        .or_else(|| var("LOG10_MODEL"))
+        .or_else(|| file.model.clone())
+        .or_else(|| recent.map(|r| r.id.clone()))
+        .or_else(|| {
+            prefs
+                .models
+                .iter()
+                .find(|m| m.enabled && m.provider.as_deref() == Some(prov_name.as_str()))
+                .map(|m| m.id.clone())
+        })
+        .or_else(|| {
+            cache
+                .get(prov_name)
+                .and_then(|list| list.first())
+                .map(|m| m.id.clone())
+        })
+        .unwrap_or_else(|| {
+            if row.format == "anthropic" {
+                "claude-sonnet-4-5".into()
+            } else {
+                "gpt-4o".into()
+            }
+        });
+    let env_key = var("LOG10_API_KEY_ENV");
+    let key_file = if env_key.is_some() {
+        None
+    } else if !row.key.is_empty() {
+        Some(row.key.clone())
+    } else if home.join("keys").join(prov_name).exists() {
+        Some(prov_name.clone())
+    } else {
+        file.key.clone()
+    };
+    let cfg = ProviderConfig {
+        format: row.format.clone(),
+        base_url: var("LOG10_BASE_URL")
+            .or_else(|| file.base_url.clone())
+            .unwrap_or_else(|| row.base_url.clone()),
+        model: chosen_model,
+        api_key_env: env_key
+            .or_else(|| file.api_key_env.clone())
+            .unwrap_or_else(|| row.api_key_env.clone()),
+    };
+    Ok(Some(Provider {
+        cfg,
+        effort: var("LOG10_EFFORT").or_else(|| file.effort.clone()),
+        home: Some(home.to_path_buf()),
+        key: key_file,
+    }))
 }
 
 /// `--home`, else `%LOCALAPPDATA%\log10-agent` / `$XDG_DATA_HOME/log10-agent`; never the old

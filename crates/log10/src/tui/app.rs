@@ -46,10 +46,12 @@ pub const LIST_ROWS: usize = 8;
 
 /// The operations of the `/` list (ui.md §4). Their names rank with the tools' by the host's
 /// search, so `/` finds both the same way.
-pub const OPS: [(&str, &str); 9] = [
+pub const OPS: [(&str, &str); 11] = [
     ("resume", "セッションを再開する（一覧と検索）"),
     ("model", "モデルを切り替える"),
+    ("provider", "プロバイダ・接続・APIキーを設定する"),
     ("mode", "モードを選ぶ（読取・確認・全権）"),
+    ("effort", "推論の強さを切り替える（low/medium/high）"),
     ("agents", "子の一覧。Enter で入る、x で止める"),
     ("new", "新しいセッション"),
     ("queue", "送信待ちの操作"),
@@ -92,7 +94,9 @@ pub enum Effect {
 pub enum Pick {
     Resume,
     Model,
+    Provider,
     Mode,
+    Effort,
     Agents,
     History,
     Queue,
@@ -120,7 +124,9 @@ impl Picker {
         match self.kind {
             Pick::Resume => "再開するセッション",
             Pick::Model => "モデル",
+            Pick::Provider => "プロバイダと接続（Enter で選択）",
             Pick::Mode => "モード",
+            Pick::Effort => "推論の強さ (effort)",
             Pick::Agents => "子（Enter で入る · x で止める）",
             Pick::History => "履歴の検索",
             Pick::Queue => "送信待ち（↑↓ で操作を選び Enter）",
@@ -655,7 +661,7 @@ impl App {
         self.dirty.mark(Dirty::Full);
     }
 
-    fn note(&mut self, s: &str) {
+    pub(crate) fn note(&mut self, s: &str) {
         self.commit
             .push(Line::new().push(&sanitize(s), ink(Ink::Dim)));
         self.dirty.mark(Dirty::Full);
@@ -1319,7 +1325,9 @@ impl App {
                 self.send(cmd, Req::Start(Some(id)));
             }
             Pick::Model => self.restart(None, Some(value)),
+            Pick::Provider => self.select_provider(&value),
             Pick::Mode => self.set_mode(&value),
+            Pick::Effort => self.set_effort(&value),
             Pick::Agents => match self.root.clone() {
                 Some(r) if value.is_empty() => self.view(r),
                 _ => self.view(SessionId(value)),
@@ -1364,6 +1372,307 @@ impl App {
             self.confirm_full = true;
         } else {
             self.restart(Some(s), None);
+        }
+    }
+
+    fn open_model_picker(&mut self) {
+        let mut ids: Vec<(String, String)> = Vec::new();
+        let mut push_id = |label: String, id: String| {
+            if !ids.iter().any(|(_, existing)| existing == &id) {
+                ids.push((label, id));
+            }
+        };
+        if !self.model.is_empty() && self.model != "未設定" {
+            push_id(format!("{} (現在)", self.model), self.model.clone());
+        }
+        if let Some(home) = &self.home
+            && let Ok(cache) = log10_host::db::list_model_cache(home)
+        {
+            let rows = log10_host::db::list_providers(home).unwrap_or_default();
+            for (prov, models) in cache {
+                if rows.get(&prov).is_some_and(|r| !r.enabled) {
+                    continue;
+                }
+                for m in models {
+                    push_id(format!("{prov}: {}", m.id), m.id);
+                }
+            }
+        }
+        for id in self.table.ids() {
+            push_id(id.to_owned(), id.to_owned());
+        }
+        self.open(Pick::Model, ids);
+    }
+
+    fn builtin_providers() -> &'static [(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    )] {
+        &[
+            (
+                "anthropic",
+                "Anthropic",
+                "anthropic",
+                "https://api.anthropic.com/v1",
+                "ANTHROPIC_API_KEY",
+            ),
+            (
+                "openai",
+                "OpenAI",
+                "responses",
+                "https://api.openai.com/v1",
+                "OPENAI_API_KEY",
+            ),
+            (
+                "gemini",
+                "Google Gemini",
+                "chat",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "GEMINI_API_KEY",
+            ),
+            (
+                "openrouter",
+                "OpenRouter",
+                "chat",
+                "https://openrouter.ai/api/v1",
+                "OPENROUTER_API_KEY",
+            ),
+            (
+                "opencode",
+                "OpenCode",
+                "chat",
+                "https://opencode.ai/zen/v1",
+                "OPENCODE_API_KEY",
+            ),
+            (
+                "deepseek",
+                "DeepSeek",
+                "chat",
+                "https://api.deepseek.com/v1",
+                "DEEPSEEK_API_KEY",
+            ),
+            (
+                "groq",
+                "Groq",
+                "chat",
+                "https://api.groq.com/openai/v1",
+                "GROQ_API_KEY",
+            ),
+            (
+                "xai",
+                "xAI (Grok)",
+                "chat",
+                "https://api.x.ai/v1",
+                "XAI_API_KEY",
+            ),
+            (
+                "mistral",
+                "Mistral",
+                "chat",
+                "https://api.mistral.ai/v1",
+                "MISTRAL_API_KEY",
+            ),
+            (
+                "together",
+                "Together AI",
+                "chat",
+                "https://api.together.xyz/v1",
+                "TOGETHER_API_KEY",
+            ),
+            (
+                "fireworks",
+                "Fireworks AI",
+                "chat",
+                "https://api.fireworks.ai/inference/v1",
+                "FIREWORKS_API_KEY",
+            ),
+            (
+                "perplexity",
+                "Perplexity",
+                "chat",
+                "https://api.perplexity.ai",
+                "PERPLEXITY_API_KEY",
+            ),
+            (
+                "ollama",
+                "Ollama (Local)",
+                "chat",
+                "http://localhost:11434/v1",
+                "",
+            ),
+            (
+                "lmstudio",
+                "LM Studio (Local)",
+                "chat",
+                "http://localhost:1234/v1",
+                "",
+            ),
+        ]
+    }
+
+    fn open_provider_picker(&mut self) {
+        let Some(home) = &self.home else {
+            return self.say_hint("home が未設定のためプロバイダ設定を開けません");
+        };
+        let rows = log10_host::db::list_providers(home).unwrap_or_default();
+        let mut items = Vec::new();
+        for (id, label, _, _, _) in Self::builtin_providers() {
+            let status = match rows.get(*id) {
+                Some(r) if r.enabled && !r.key.is_empty() => "有効 · キー設定済み(••••)",
+                Some(r) if r.enabled => "有効",
+                Some(_) => "オフ",
+                None => "未設定",
+            };
+            items.push((format!("{label} ({id}) [{status}]"), (*id).to_owned()));
+        }
+        for (id, r) in &rows {
+            if !Self::builtin_providers().iter().any(|(b, ..)| b == id) {
+                let status = if r.enabled { "有効" } else { "オフ" };
+                items.push((
+                    format!("{id} (カスタム · {}) [{status}]", r.base_url),
+                    id.clone(),
+                ));
+            }
+        }
+        self.open(Pick::Provider, items);
+    }
+
+    fn select_provider(&mut self, id: &str) {
+        let Some(home) = &self.home else {
+            return;
+        };
+        let rows = log10_host::db::list_providers(home).unwrap_or_default();
+        let has_key = rows.get(id).is_some_and(|r| !r.key.is_empty());
+        let is_local = Self::builtin_providers()
+            .iter()
+            .find(|(b, ..)| *b == id)
+            .is_some_and(|(_, _, _, _, env)| env.is_empty());
+        if !has_key && !is_local {
+            self.editor.set(&format!("/provider {id} key "));
+            self.say_hint("API キーを貼り付けて Enter を押してください");
+        } else {
+            self.provider_cmd(&format!("{id} on"));
+            self.note(&format!(
+                "{id}: /provider {id} key <キー> · /provider {id} url <URL> · /provider {id} off"
+            ));
+        }
+    }
+
+    fn provider_cmd(&mut self, arg: &str) {
+        let Some(home) = self.home.clone() else {
+            return self.say_hint("home が未設定です");
+        };
+        let mut parts = arg.split_whitespace();
+        let Some(name) = parts.next() else {
+            return self.open_provider_picker();
+        };
+        let action = parts.next().unwrap_or("");
+        let value = parts.collect::<Vec<_>>().join(" ");
+        let mut rows = match log10_host::db::list_providers(&home) {
+            Ok(r) => r,
+            Err(e) => return self.say_hint(&e),
+        };
+        let default_row = Self::builtin_providers()
+            .iter()
+            .find(|(id, ..)| *id == name)
+            .map(|(_, _, fmt, url, env)| log10_host::db::ProviderRow {
+                format: (*fmt).to_owned(),
+                base_url: (*url).to_owned(),
+                api_key_env: (*env).to_owned(),
+                key: String::new(),
+                enabled: true,
+            })
+            .unwrap_or_else(|| log10_host::db::ProviderRow {
+                format: "chat".into(),
+                base_url: String::new(),
+                api_key_env: String::new(),
+                key: String::new(),
+                enabled: true,
+            });
+        let row = rows.entry(name.to_owned()).or_insert(default_row);
+        match action {
+            "" => {
+                let key_disp = if row.key.is_empty() {
+                    "未設定"
+                } else {
+                    "••••••••"
+                };
+                self.note(&format!(
+                    "{name}: format={} url={} key={key_disp} enabled={}",
+                    row.format, row.base_url, row.enabled
+                ));
+                return;
+            }
+            "key" => {
+                let k = value.trim();
+                if k.is_empty() {
+                    return self.say_hint("使い方: /provider <名前> key <APIキー>");
+                }
+                if let Err(e) = log10_host::config::write_key(&home, name, k) {
+                    return self.say_hint(&e);
+                }
+                row.key = name.to_owned();
+                row.enabled = true;
+                self.note(&format!(
+                    "プロバイダ `{name}` の API キー（••••••••）を保存しました。"
+                ));
+            }
+            "url" => {
+                let u = value.trim();
+                if u.is_empty() {
+                    return self.say_hint("使い方: /provider <名前> url <接続先URL>");
+                }
+                row.base_url = u.to_owned();
+                row.enabled = true;
+                self.note(&format!(
+                    "プロバイダ `{name}` の URL を `{u}` に設定しました。"
+                ));
+            }
+            "format" => {
+                if !matches!(value.as_str(), "anthropic" | "chat" | "responses") {
+                    return self.say_hint("形式は anthropic / chat / responses のいずれかです");
+                }
+                row.format = value;
+                self.note(&format!("プロバイダ `{name}` の形式を更新しました。"));
+            }
+            "on" => {
+                row.enabled = true;
+                self.note(&format!("プロバイダ `{name}` を有効にしました。"));
+            }
+            "off" => {
+                row.enabled = false;
+                self.note(&format!("プロバイダ `{name}` をオフにしました。"));
+            }
+            _ => {
+                return self.say_hint(
+                    "使い方: /provider <名前> [key <キー>|url <URL>|format <形式>|on|off]",
+                );
+            }
+        }
+        if let Err(e) = log10_host::db::replace_providers(&home, &rows) {
+            self.say_hint(&e);
+        }
+    }
+
+    fn set_effort(&mut self, arg: &str) {
+        let level = arg.trim();
+        if !matches!(level, "low" | "medium" | "high") {
+            return self.say_hint("effort は low / medium / high のいずれかです");
+        }
+        let Some(home) = &self.home else {
+            return self.say_hint("home が未設定です");
+        };
+        match log10_host::config::load(home).and_then(|mut cfg| {
+            cfg.effort = Some(level.to_owned());
+            log10_host::config::save(home, &cfg)
+        }) {
+            Ok(()) => self.note(&format!(
+                "推論の強さ (effort) を `{level}` に設定しました。"
+            )),
+            Err(e) => self.say_hint(&e),
         }
     }
 
@@ -1576,6 +1885,14 @@ impl App {
             }
             // Ctrl+Alt is AltGr on some layouts and produces text.
             KeyCode::Char(c) if ctrl == alt => drop(e.insert(c.encode_utf8(&mut [0; 4]))),
+            KeyCode::Tab if !ctrl && !alt => {
+                let next = match self.mode {
+                    Mode::ReadOnly => Stance::Confirm,
+                    Mode::Normal => Stance::Full,
+                    Mode::Full => Stance::Read,
+                };
+                self.restart(Some(next), None);
+            }
             KeyCode::BackTab => {
                 let next = if self.mode == Mode::ReadOnly {
                     "normal"
@@ -1698,16 +2015,18 @@ impl App {
         match name {
             "resume" if arg.is_empty() => self.effects.push(Effect::ListSessions),
             "resume" => self.pick(Pick::Resume, arg.to_owned()),
-            "model" if arg.is_empty() => {
-                let mut ids: Vec<(String, String)> = vec![(self.model.clone(), self.model.clone())];
-                for id in self.table.ids() {
-                    if id != self.model {
-                        ids.push((id.to_owned(), id.to_owned()));
-                    }
-                }
-                self.open(Pick::Model, ids);
-            }
+            "model" if arg.is_empty() => self.open_model_picker(),
             "model" => self.restart(None, Some(arg.to_owned())),
+            "provider" | "connect" if arg.is_empty() => self.open_provider_picker(),
+            "provider" | "connect" => self.provider_cmd(arg),
+            "effort" if arg.is_empty() => {
+                let items = ["low", "medium", "high"]
+                    .into_iter()
+                    .map(|e| (e.to_owned(), e.to_owned()))
+                    .collect();
+                self.open(Pick::Effort, items);
+            }
+            "effort" => self.set_effort(arg),
             "mode" if arg.is_empty() => {
                 let items = [
                     ("読取 — 読むだけ", "read-only"),
@@ -1777,7 +2096,7 @@ impl App {
                 }
                 self.note(
                     "Enter 送信待ち · Ctrl+Enter / Ctrl+S 割り込み · /queue 送信待ちを操作 · Shift+Enter/Ctrl+J 改行 · ↑ 履歴 · Ctrl+R 履歴の検索 · \
-                     Ctrl+G 外部エディタ · Shift+Tab モード · Ctrl+O 直前の結果 · Ctrl+C 止める/終了",
+                     Ctrl+G 外部エディタ · Tab 権限切替 · Ctrl+O 直前の結果 · Ctrl+C 止める/終了",
                 );
                 self.note("札: ←→ で選び Enter · 入力欄が空なら y 許可 / n 拒否 · v 全文");
             }
@@ -2294,6 +2613,41 @@ mod tests {
             &a.out[0].cmd,
             Command::Start {
                 mode: Some(Mode::Full),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn tab_cycles_permissions_read_confirm_full() {
+        let mut a = ready(None);
+        a.out.clear();
+        a.mode = Mode::Normal;
+        press(&mut a, KeyCode::Tab, Instant::now());
+        assert!(matches!(
+            &a.out[0].cmd,
+            Command::Start {
+                mode: Some(Mode::Full),
+                ..
+            }
+        ));
+        a.out.clear();
+        a.mode = Mode::Full;
+        press(&mut a, KeyCode::Tab, Instant::now());
+        assert!(matches!(
+            &a.out[0].cmd,
+            Command::Start {
+                mode: Some(Mode::ReadOnly),
+                ..
+            }
+        ));
+        a.out.clear();
+        a.mode = Mode::ReadOnly;
+        press(&mut a, KeyCode::Tab, Instant::now());
+        assert!(matches!(
+            &a.out[0].cmd,
+            Command::Start {
+                mode: Some(Mode::Normal),
                 ..
             }
         ));

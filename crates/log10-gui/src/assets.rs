@@ -5,7 +5,7 @@ mod built {
 }
 
 pub(crate) const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
-     style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'none'; \
+     style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'none'; \
      form-action 'none'; base-uri 'none'";
 
 /// Shown when the shell was built before the screen (`scripts/build-ui.ps1`).

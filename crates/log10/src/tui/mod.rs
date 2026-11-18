@@ -53,11 +53,27 @@ pub fn run(seal: &'static Seal) -> Result<i32, String> {
 async fn connect(
     home: &Path,
     seal: &'static Seal,
-) -> Result<(Client, String, Option<Own>), String> {
-    let p = crate::provider(None, Some(home))?;
+) -> Result<(Client, String, Option<Own>, bool), String> {
+    let (p, needs_setup) = match crate::provider(None, Some(home)) {
+        Ok(p) => (p, false),
+        Err(_) => (
+            crate::Provider {
+                cfg: log10_host::config::ProviderConfig {
+                    format: "chat".into(),
+                    base_url: String::new(),
+                    model: "未設定".into(),
+                    api_key_env: String::new(),
+                },
+                effort: None,
+                home: Some(home.to_path_buf()),
+                key: None,
+            },
+            true,
+        ),
+    };
     let name = p.cfg.model.clone();
     if let Some(c) = Client::connect(home).await? {
-        return Ok((c, name, None));
+        return Ok((c, name, None, needs_setup));
     }
     let effort = p.effort.clone();
     let model = Rc::new(p.model()?);
@@ -99,7 +115,7 @@ async fn connect(
     let c = Client::connect(&dir)
         .await?
         .ok_or("the in-process host did not start")?;
-    Ok((c, name, Some(Own { task, dir })))
+    Ok((c, name, Some(Own { task, dir }), needs_setup))
 }
 
 /// `~` for the home directory: the status line's "place".
@@ -221,7 +237,7 @@ fn draw(screen: &mut Screen, app: &mut App) -> Result<(), String> {
 
 #[allow(clippy::too_many_lines, reason = "the one event loop")]
 async fn session(home: PathBuf, ws: PathBuf, seal: &'static Seal) -> Result<i32, String> {
-    let (mut client, model, own) = connect(&home, seal).await?;
+    let (mut client, model, own, needs_setup) = connect(&home, seal).await?;
     let store: Option<FsStore> = crate::store(&home).ok();
     let inline = stdout().is_terminal() && std::io::stdin().is_terminal() && vt();
     let mut signals = Signals::new().map_err(|e| e.to_string())?;
@@ -232,6 +248,9 @@ async fn session(home: PathBuf, ws: PathBuf, seal: &'static Seal) -> Result<i32,
         Some(home.clone()),
     );
     app.start();
+    if needs_setup {
+        app.note("プロバイダが未設定です。/provider で設定してください。");
+    }
     let mut screen = Screen::new(inline, Palette::load(&home));
     let guard = if inline {
         Some(Guard::enter().map_err(|e| e.to_string())?)

@@ -3,17 +3,29 @@
 import init, { log10_recv, log10_resize } from '../dist/log10-ui.js';
 
 const host = window.ipc;
+let ws = null;
+const pending = [];
 let saveTimer = 0;
 let lastSave = '';
+
+function sendRaw(s) {
+  if (host) {
+    host.postMessage(s);
+  } else if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(s);
+  } else {
+    pending.push(s);
+  }
+}
+
 window.log10_post = s => {
-  if (!host) return;
   // Saves (layout, drafts) are debounced: the latest one wins after 400 ms of quiet.
   if (s.startsWith('{"t":"save"')) {
     lastSave = s;
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => host.postMessage(lastSave), 400);
+    saveTimer = setTimeout(() => sendRaw(lastSave), 400);
   } else {
-    host.postMessage(s);
+    sendRaw(s);
   }
 };
 window.log10_stamp = () => Date.now().toString(36) + Math.floor(Math.random() * 1e9).toString(36);
@@ -24,6 +36,19 @@ const size = () => log10_resize(innerWidth, innerHeight);
 addEventListener('resize', size);
 size();
 if (!host) {
-  // A plain browser: no pipe to a Host yet (a WebSocket transport replaces the IPC there).
-  log10_recv(JSON.stringify([{ t: 'link', link: { s: 'down', reason: 'ブラウザには Host への管がまだありません' } }]));
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const connect = () => {
+    ws = new WebSocket(proto + location.host + '/ws');
+    ws.onopen = () => {
+      while (pending.length) ws.send(pending.shift());
+    };
+    ws.onmessage = e => {
+      if (typeof e.data === 'string') log10_recv(e.data);
+    };
+    ws.onclose = () => {
+      log10_recv(JSON.stringify([{ t: 'link', link: { s: 'down', reason: 'ブラウザの接続が切れました。再接続中…' } }]));
+      setTimeout(connect, 1500);
+    };
+  };
+  connect();
 }

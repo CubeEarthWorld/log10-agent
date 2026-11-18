@@ -16,13 +16,15 @@ mod link;
     allow(dead_code, reason = "used by window")
 )]
 mod models;
+mod shell;
 mod state;
+mod web;
 #[cfg(any(windows, target_os = "linux"))]
 mod window;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: log10-gui [--home DIR] | log10-gui --export DIR";
+const USAGE: &str = "usage: log10-gui [--home DIR] [--web [--port PORT]] | log10-gui --export DIR";
 
 /// The one error line of a failed start (the window subsystem has no console; a terminal sees it).
 pub(crate) fn report(error: &str) {
@@ -32,17 +34,44 @@ pub(crate) fn report(error: &str) {
 
 enum Args {
     Run { home: Option<PathBuf> },
+    Web { home: Option<PathBuf>, port: u16 },
     Export(PathBuf),
 }
 
 fn args(a: &[String]) -> Result<Args, String> {
-    match a {
-        [] => Ok(Args::Run { home: None }),
-        [f, d] if f == "--home" && !d.is_empty() => Ok(Args::Run {
-            home: Some(d.into()),
-        }),
-        [f, d] if f == "--export" && !d.is_empty() => Ok(Args::Export(d.into())),
-        _ => Err(USAGE.into()),
+    if let [f, d] = a
+        && f == "--export"
+        && !d.is_empty()
+    {
+        return Ok(Args::Export(d.into()));
+    }
+    let mut home = None;
+    let mut web = false;
+    let mut port = 10100u16;
+    let mut i = 0;
+    while let Some(arg) = a.get(i) {
+        match arg.as_str() {
+            "--home" => {
+                let d = a.get(i + 1).filter(|s| !s.is_empty()).ok_or(USAGE)?;
+                home = Some(PathBuf::from(d));
+                i += 2;
+            }
+            "--web" => {
+                web = true;
+                i += 1;
+            }
+            "--port" => {
+                let p = a.get(i + 1).ok_or(USAGE)?;
+                port = p.parse::<u16>().map_err(|_| USAGE.to_owned())?;
+                i += 2;
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    if web {
+        Ok(Args::Web { home, port })
+    } else {
+        Ok(Args::Run { home })
     }
 }
 
@@ -74,6 +103,7 @@ fn main() -> std::process::ExitCode {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let result = args(&a).and_then(|a| match a {
         Args::Export(dir) => export(&dir),
+        Args::Web { home, port } => run_web(home, port),
         Args::Run { home } => run(home),
     });
     match result {
@@ -83,6 +113,15 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+fn run_web(home: Option<PathBuf>, port: u16) -> Result<(), String> {
+    let explicit = home.is_some();
+    let home = match home {
+        Some(h) => h,
+        None => default_home()?,
+    };
+    web::run(home, explicit, port)
 }
 
 #[cfg(any(windows, target_os = "linux"))]

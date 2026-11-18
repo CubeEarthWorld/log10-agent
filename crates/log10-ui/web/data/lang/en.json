@@ -222,6 +222,7 @@
  "モデル名を追加して Enter": "Add model name and press Enter",
  "プロバイダを押して開くと、API キーやモデルをすぐ設定できます（入力と同時に自動保存されます）。": "Click a provider to expand and set its API key and models (saved automatically as you type).",
  "設定済み": "Configured",
+ "設定済み（新しいキーで上書き）": "Configured (type a new key to replace it)",
  "未設定": "Not set",
  "API キーを入力（即時保存）": "Enter API key (saves immediately)",
  "カスタム": "Custom",

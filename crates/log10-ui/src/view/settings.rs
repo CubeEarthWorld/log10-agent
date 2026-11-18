@@ -628,6 +628,51 @@ fn ProviderModels(provider_id: String) -> Element {
     }
 }
 
+const KEY_MASK: &str = "••••••••••••••••";
+
+#[component]
+fn ApiKeyInput(has_key: bool, placeholder: String, onsave: EventHandler<String>) -> Element {
+    let mut draft = use_signal(|| None::<String>);
+    let shown = match draft() {
+        Some(d) => d,
+        None if has_key => KEY_MASK.to_owned(),
+        None => String::new(),
+    };
+    let hint = if has_key {
+        t("設定済み（新しいキーで上書き）")
+    } else {
+        placeholder
+    };
+    rsx! {
+        input {
+            class: "field-input",
+            r#type: "password",
+            aria_label: t("API キー"),
+            placeholder: "{hint}",
+            value: "{shown}",
+            onfocus: move |_| {
+                if draft().is_none() && has_key {
+                    draft.set(Some(String::new()));
+                }
+            },
+            oninput: move |e| draft.set(Some(e.value())),
+            onblur: move |_| {
+                if draft().as_deref() == Some("") {
+                    draft.set(None);
+                }
+            },
+            onchange: move |e: FormEvent| {
+                let val = e.value().trim().to_owned();
+                if val.is_empty() || val == KEY_MASK {
+                    return;
+                }
+                onsave.call(val);
+                draft.set(None);
+            },
+        }
+    }
+}
+
 #[component]
 fn Models() -> Element {
     let mut ctx = use_context::<Ctx>();
@@ -755,19 +800,13 @@ fn Models() -> Element {
                                 if is_open {
                                     div { class: "setting-body",
                                         if !is_local {
-                                            input {
-                                                class: "field-input",
-                                                r#type: "password",
-                                                aria_label: t("API キー"),
+                                            ApiKeyInput {
+                                                has_key: existing.as_ref().is_some_and(|x| !x.key.is_empty()),
                                                 placeholder: t("API キーを入力（即時保存）"),
-                                                onchange: {
+                                                onsave: {
                                                     let id_s = id_s.clone();
                                                     let cur_url = cur_url.clone();
-                                                    move |e: FormEvent| {
-                                                        let val = e.value().trim().to_owned();
-                                                        if val.is_empty() {
-                                                            return;
-                                                        }
+                                                    move |val: String| {
                                                         ctx.catalog_loading.write().insert(id_s.clone());
                                                         ctx.propose(home(&format!("keys/{id_s}")), val);
                                                         save_provider(ProviderEntry {
@@ -909,18 +948,12 @@ fn Models() -> Element {
                                             },
                                         }
                                         div { class: "actions",
-                                            input {
-                                                class: "field-input",
-                                                r#type: "password",
-                                                aria_label: t("API キー"),
+                                            ApiKeyInput {
+                                                has_key: !custom.key.is_empty(),
                                                 placeholder: t("API キー（keys/<名前> に保存）"),
-                                                onchange: {
+                                                onsave: {
                                                     let mut entry = custom.clone();
-                                                    move |e: FormEvent| {
-                                                        let val = e.value().trim().to_owned();
-                                                        if val.is_empty() {
-                                                            return;
-                                                        }
+                                                    move |val: String| {
                                                         ctx.propose(home(&format!("keys/{}", entry.name)), val);
                                                         entry.key = entry.name.clone();
                                                         save_provider(entry.clone());
