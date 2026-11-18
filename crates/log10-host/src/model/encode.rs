@@ -426,7 +426,13 @@ fn chat(
     ));
     match think(settings, caps) {
         Think::Default => {}
-        Think::Off => head.push(("thinking", json!({"type": "disabled"}))),
+        // DeepSeek's own API names the switch `thinking`; every OpenAI-compatible router that
+        // fronts several providers (OpenRouter) reads `reasoning.enabled` instead and ignores the
+        // other. Both are sent, so "off" is off whichever of the two the endpoint knows.
+        Think::Off => {
+            head.push(("thinking", json!({"type": "disabled"})));
+            head.push(("reasoning", json!({"enabled": false})));
+        }
         Think::Effort(e) => head.push(("reasoning_effort", json!(e))),
     }
     if let Some(k) = super::http::session_key(p, settings.session.as_deref()) {
@@ -760,6 +766,40 @@ mod media_tests {
             "{r}"
         );
         assert!(body(Format::Responses, "application/pdf").contains(r#""type":"input_file""#));
+    }
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    use super::*;
+
+    fn chat(effort: &str) -> String {
+        let req = Request {
+            system: String::new(),
+            tools: vec![],
+            messages: vec![],
+        };
+        let s = Settings {
+            model: "deepseek-v4-flash".into(),
+            effort: Some(effort.into()),
+            max_output: None,
+            provider: None,
+            session: None,
+        };
+        let p = Provider::new(Format::Chat, "https://openrouter.ai/api/v1", "", "deepseek-v4-flash");
+        String::from_utf8_lossy(&encode(&req, &s, &p, &|_| None)).into_owned()
+    }
+
+    #[test]
+    fn thinking_off_is_sent_in_the_field_each_endpoint_reads() {
+        let off = chat("off");
+        // DeepSeek's own API reads `thinking`; a router (OpenRouter) reads `reasoning.enabled` and
+        // silently ignores the other, so a lone `thinking` leaves thinking on.
+        assert!(off.contains(r#""thinking":{"type":"disabled"}"#), "{off}");
+        assert!(off.contains(r#""reasoning":{"enabled":false}"#), "{off}");
+        let low = chat("low");
+        assert!(low.contains(r#""reasoning_effort":"low""#), "{low}");
+        assert!(!low.contains(r#""reasoning":{"enabled":false}"#), "{low}");
     }
 }
 
