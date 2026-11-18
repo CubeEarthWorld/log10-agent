@@ -15,8 +15,8 @@ mod tree;
 pub(crate) use codec::{decode, encode};
 pub(crate) use geometry::{feasible, hit, preview, rects};
 pub(crate) use ops::{
-    activate, close, dock, dock_beside_project, move_tab, open, register_initial, resize, restore,
-    set_project_side, set_split, step_split, to_initial,
+    activate, close, dock, dock_beside_project, focus, is_active, move_tab, open, register_initial,
+    resize, restore, set_project_side, set_split, step_split, to_initial,
 };
 pub(crate) use tree::{product_default, project_side, validate};
 

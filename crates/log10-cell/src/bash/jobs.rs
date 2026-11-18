@@ -192,7 +192,12 @@ impl Tools {
                 let i = jobs.iter().position(|j| j.id == id).ok_or_else(unknown)?;
                 (i, jobs.remove(i))
             };
-            if e.status() == "running" {
+            let running = e.status() == "running";
+            // The shell can exit while descendants remain in its Windows job.
+            #[cfg(windows)]
+            e.guard.kill();
+            if running {
+                #[cfg(not(windows))]
                 e.guard.kill();
                 kill_tree(e.pid).await;
                 e.child.start_kill().ok();

@@ -47,11 +47,39 @@ fn state_with_missing(mode: Mode, approver: Approver, missing: &[String]) -> Str
         word(&approver)
     );
     if !missing.is_empty() {
+        // The list is every PATH command the cell cannot run, often hundreds of desktop apps:
+        // as many as fit, then a count, so `<env>` stays small.
+        // Well-known runtimes first: those are what a model will try to run.
+        let rank = |m: &String| !RUNTIMES.contains(&m.as_str());
+        let mut sorted: Vec<&String> = missing.iter().collect();
+        sorted.sort_by_key(|m| rank(m));
+        let mut shown = Vec::new();
+        let mut used = 0;
+        for m in sorted {
+            used += m.len() + 1;
+            if used > MISSING_BUDGET {
+                break;
+            }
+            shown.push(m.as_str());
+        }
         s.push_str("; missing=");
-        s.push_str(&missing.join(","));
+        s.push_str(&shown.join(","));
+        if shown.len() < missing.len() {
+            let left = missing.len() - shown.len();
+            s.push_str(&format!(" (+{left} more: log10 doctor lists them)"));
+        }
     }
     s
 }
+
+/// Most bytes of `missing=` names in `<env>`.
+const MISSING_BUDGET: usize = 200;
+
+/// Commands a model reaches for first; listed before the rest when they are missing.
+const RUNTIMES: &[&str] = &[
+    "python", "python3", "py", "pip", "uv", "node", "npm", "npx", "deno", "bun", "cargo", "rustc",
+    "go", "java", "dotnet", "ruby", "perl", "php", "gcc", "clang", "cmake", "make", "git", "rg",
+];
 
 /// ~300 bytes of facts. `cell` names the cell kind (`os`, `none`, `host`); `state` is [`state`].
 pub fn env_text(workspace: &Path, cell: &str, state: &str) -> String {
@@ -136,5 +164,13 @@ mod tests {
             state_with_missing(Mode::Full, Approver::None, &["node".into(), "npm".into()]),
             "mode=full; approver=none; net=open; missing=node,npm"
         );
+        let mut many: Vec<String> = (0..300).map(|i| format!("app{i:03}")).collect();
+        many.push("python".into());
+        let s = state_with_missing(Mode::Full, Approver::None, &many);
+        assert!(
+            s.len() < 300 && s.ends_with("more: log10 doctor lists them)"),
+            "{s}"
+        );
+        assert!(s.contains("missing=python,app000"), "{s}");
     }
 }

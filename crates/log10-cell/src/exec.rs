@@ -4,10 +4,13 @@
 //! Request  `{"id":N,"tool":"read","args":{...}}`, cancel `{"id":N,"cancel":true}`.
 //! Response `{"id":N,"model":"...","display":"..."|null,"exit":N|null}`.
 //! Event (no id) `{"event":"job_exit"}`: a background job ended.
+//! Call (no id) `{"call":K,"tool":"...","args":{...}}`: a command called a tool of the session
+//! (`tool`, [`crate::nested`]); the host answers `{"answer":K,"model":"...","error":bool}`.
 //!
 //! Everything the executor sends is model-controlled (code in the cell can talk to it or replace
 //! it), so [`Client`] bounds every line and accepts only ids it is waiting for.
 
+use crate::nested::{self, Answers, Bound};
 use crate::{Output, Tools};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -33,7 +36,7 @@ const CANCEL_GRACE: Duration = Duration::from_secs(10);
 
 /// Reads one `\n`-terminated line of at most `max` bytes. `Ok(None)` at a clean end of input;
 /// an over-long or non-UTF-8 line is an error, since the stream can no longer be trusted.
-async fn read_line<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_line<R: AsyncBufRead + Unpin>(
     r: &mut R,
     max: usize,
 ) -> std::io::Result<Option<String>> {
@@ -86,10 +89,17 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_with(input, output, tools, MAX_INFLIGHT).await
+    serve_with(input, output, tools, MAX_INFLIGHT, None).await
 }
 
-async fn serve_with<R, W>(input: R, output: W, tools: Tools, max: usize) -> std::io::Result<()>
+/// `bound`: the listener for the commands' `tool` calls, when the executor has one.
+async fn serve_with<R, W>(
+    input: R,
+    output: W,
+    tools: Tools,
+    max: usize,
+    bound: Option<Bound>,
+) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -114,6 +124,8 @@ where
             }
         }
     });
+    let answers: Answers = Arc::default();
+    let nested = bound.map(|b| b.serve(tools.clone(), tx.clone(), Arc::clone(&answers)));
     let cancels: Cancels = Arc::default();
     let slots = Arc::new(Semaphore::new(max));
     let mut r = BufReader::new(input);
@@ -124,6 +136,18 @@ where
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if let Some(k) = v.get("answer").and_then(Value::as_u64) {
+            let model = v.get("model").and_then(Value::as_str).unwrap_or_default();
+            let error = v.get("error").and_then(Value::as_bool).unwrap_or(true);
+            let waiter = answers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&k);
+            if let Some(w) = waiter {
+                w.send((model.to_owned(), error)).ok();
+            }
+            continue;
+        }
         let Some(id) = v.get("id").and_then(Value::as_u64) else {
             continue;
         };
@@ -177,6 +201,9 @@ where
     // Input closed: the host is gone or done; let running calls finish and flush their replies.
     while calls.join_next().await.is_some() {}
     events.abort();
+    if let Some(n) = nested {
+        n.abort();
+    }
     drop(tx);
     writer
         .await
@@ -187,7 +214,17 @@ where
 pub async fn serve_stdio(tools: Tools) -> std::io::Result<()> {
     #[cfg(windows)]
     let tools = start_relay(tools)?;
-    serve(tokio::io::stdin(), tokio::io::stdout(), tools).await
+    // Without the `tool` command, a listener, or randomness for its token: no `tool` calls.
+    let bound = crate::tool_command().then(Bound::bind).flatten();
+    let tools = tools.with_env(bound.as_ref().and_then(Bound::env));
+    serve_with(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        tools,
+        MAX_INFLIGHT,
+        bound,
+    )
+    .await
 }
 
 /// The in-cell egress relay (design §3.4): when the host named a pipe in `LOG10_PROXY_PIPE`,
@@ -235,9 +272,17 @@ pub async fn stop_executor(mut child: tokio::process::Child) -> std::io::Result<
 /// Waiting calls; `None` is a call whose caller went away: its late reply is dropped, not a violation.
 type Pending = Arc<Mutex<Option<HashMap<u64, Option<oneshot::Sender<Output>>>>>>;
 
+/// A call a command made: (its number, tool, arguments).
+type Nested = (u64, String, Value);
+
+/// Calls from commands the host has not taken yet; past this the client answers with an error.
+const NESTED_QUEUE: usize = 16;
+
 /// Host side of the protocol, over the executor's stdout (`from`) and stdin (`to`).
 pub struct Client {
     tx: mpsc::Sender<String>,
+    /// Calls the commands of the cell made (see [`Client::nested`]).
+    calls: tokio::sync::Mutex<mpsc::Receiver<Nested>>,
     /// `None` once the executor stream ended or broke; later calls fail at once.
     pending: Pending,
     next: AtomicU64,
@@ -300,11 +345,23 @@ impl Client {
         let (p, b) = (Arc::clone(&pending), Arc::clone(&broken));
         let exits = Arc::new(watch::Sender::new(0u64));
         let ex = Arc::clone(&exits);
+        let (ctx, calls) = mpsc::channel::<Nested>(NESTED_QUEUE);
+        let atx = tx.clone();
         tokio::spawn(async move {
             let mut r = BufReader::new(from);
             while let Ok(Some(line)) = read_line(&mut r, MAX_LINE).await {
                 if line == JOB_EXIT {
                     ex.send_modify(|n| *n += 1);
+                    continue;
+                }
+                if let Some(call) = parse_call(&line) {
+                    // Anything but a well-formed call is a lying executor.
+                    let Ok(c) = call else { break };
+                    let k = c.0;
+                    if ctx.try_send(c).is_err() {
+                        let e = "error: too many tool calls waiting for the session";
+                        atx.try_send(answer_line(k, e, true)).ok();
+                    }
                     continue;
                 }
                 let Some((id, o)) = parse_reply(&line) else {
@@ -332,6 +389,7 @@ impl Client {
         });
         Self {
             tx,
+            calls: tokio::sync::Mutex::new(calls),
             pending,
             next: AtomicU64::new(1),
             broken,
@@ -344,6 +402,23 @@ impl Client {
     /// like every line: a reason to check, never a fact.
     pub fn job_exits(&self) -> watch::Receiver<u64> {
         self.exits.subscribe()
+    }
+
+    /// The next call a command of the cell made with `tool`. Everything in it is model-controlled
+    /// (the name is at most 64 bytes, the arguments an object). Pending for good once the stream is
+    /// gone; dropping the future loses nothing.
+    pub async fn nested(&self) -> (u64, String, Value) {
+        let next = self.calls.lock().await.recv().await;
+        match next {
+            Some(c) => c,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Answers call `k` (a late answer for a command that hung up is ignored by the executor).
+    /// Best effort like [`Client::cancel`]: a command waits at most for its own timeout.
+    pub fn answer(&self, k: u64, model: &str, error: bool) {
+        self.tx.try_send(answer_line(k, model, error)).ok();
     }
 
     /// True once the executor violated the protocol, stopped answering a cancel, or its stream
@@ -424,6 +499,27 @@ impl Client {
             }
         }
     }
+}
+
+fn answer_line(k: u64, model: &str, error: bool) -> String {
+    json!({"answer": k, "model": model, "error": error}).to_string()
+}
+
+/// `None` when `line` is not a call; `Some(Err)` when it is one but malformed or too big.
+fn parse_call(line: &str) -> Option<Result<Nested, ()>> {
+    if !line.contains("\"call\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    v.get("call")?;
+    let one = || {
+        let k = v.get("call")?.as_u64()?;
+        let tool = v.get("tool")?.as_str().filter(|t| t.len() <= 64)?;
+        let args = v.get("args").filter(|a| a.is_object())?;
+        // The executor caps a request at `nested::MAX`; the rest of the line is its framing.
+        (line.len() <= nested::MAX + 1024).then(|| (k, tool.to_owned(), args.clone()))
+    };
+    Some(one().ok_or(()))
 }
 
 fn parse_reply(line: &str) -> Option<(u64, Output)> {
@@ -618,7 +714,7 @@ mod tests {
         let (_d, t) = tools();
         let (host_end, cell_end) = tokio::io::duplex(1 << 16);
         let (cr, cw) = tokio::io::split(cell_end);
-        let server = tokio::spawn(serve_with(cr, cw, t, 2));
+        let server = tokio::spawn(serve_with(cr, cw, t, 2, None));
         let (hr, mut hw) = tokio::io::split(host_end);
         let sleep = |id: u64| {
             format!(
@@ -661,6 +757,111 @@ mod tests {
             Some("ok")
         );
         assert_eq!(read_line(&mut r, 16).await.expect("eof"), None);
+    }
+
+    /// A command's `tool` call goes executor -> host -> executor -> command, over real loopback,
+    /// and only while a foreground command runs.
+    #[tokio::test]
+    async fn a_command_calls_a_tool_and_the_host_answers() {
+        let (_d, t) = tools();
+        let bound = Bound::bind().expect("bind");
+        let (_, env) = bound.env().expect("env");
+        let (host_end, cell_end) = tokio::io::duplex(1 << 16);
+        let (cr, cw) = tokio::io::split(cell_end);
+        tokio::spawn(serve_with(cr, cw, t, 4, Some(bound)));
+        let (hr, mut hw) = tokio::io::split(host_end);
+        // The command is not running yet: the executor refuses and forwards nothing.
+        let call = |env: String| {
+            tokio::task::spawn_blocking(move || {
+                let args = ["web_fetch".to_owned(), "url=a".to_owned()];
+                nested::run(&args, Some(&env), &mut std::io::empty())
+            })
+        };
+        let early = call(env.clone()).await.expect("join");
+        assert!(
+            early.1.contains("only inside a running foreground"),
+            "{early:?}"
+        );
+        let sleep = json!({"id": 1, "tool": "bash", "args": {"command": "sleep 3"}});
+        hw.write_all(format!("{sleep}\n").as_bytes())
+            .await
+            .expect("w");
+        // The command is registered a moment after its request: retry until it counts.
+        let caller = tokio::spawn(async move {
+            loop {
+                let got = call(env.clone()).await.expect("join");
+                if !got.1.contains("only inside a running foreground") {
+                    return got;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let mut r = BufReader::new(hr);
+        let line = tokio::time::timeout(Duration::from_secs(30), read_line(&mut r, MAX_LINE))
+            .await
+            .expect("a call line in time")
+            .expect("line")
+            .expect("not eof");
+        let v: Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(v["tool"], "web_fetch");
+        assert_eq!(v["args"], json!({"url": "a"}));
+        // An answer for a call nobody waits for is ignored; the right one reaches the command.
+        let forged = answer_line(9999, "x", false);
+        let real = answer_line(v["call"].as_u64().expect("k"), "page", false);
+        hw.write_all(format!("{forged}\n{real}\n").as_bytes())
+            .await
+            .expect("w");
+        assert_eq!(caller.await.expect("join"), (0, "page".to_owned()));
+    }
+
+    /// The client takes a call line into a bounded queue, answers the overflow itself, and
+    /// treats a malformed one as a lying executor.
+    #[tokio::test]
+    async fn host_side_calls_are_bounded_and_validated() {
+        let (host_end, cell_end) = tokio::io::duplex(1 << 16);
+        let (cr, mut cw) = tokio::io::split(cell_end);
+        let (hr, hw) = tokio::io::split(host_end);
+        let c = Client::new(hr, hw);
+        let total = NESTED_QUEUE + 2;
+        for k in 1..=total {
+            let line = json!({"call": k, "tool": "t", "args": {}});
+            cw.write_all(format!("{line}\n").as_bytes())
+                .await
+                .expect("w");
+        }
+        let mut r = BufReader::new(cr);
+        for _ in 0..2 {
+            let l = read_line(&mut r, MAX_LINE)
+                .await
+                .expect("line")
+                .expect("answer");
+            let v: Value = serde_json::from_str(&l).expect("json");
+            assert!(
+                v["answer"].as_u64().expect("k") > NESTED_QUEUE as u64,
+                "{l}"
+            );
+            assert_eq!(v["error"], true, "{l}");
+        }
+        assert_eq!(c.nested().await, (1, "t".to_owned(), json!({})));
+        assert!(!c.is_broken());
+        for bad in [
+            r#"{"call":"x","tool":"t","args":{}}"#,
+            r#"{"call":1,"tool":"t","args":[]}"#,
+        ] {
+            let (host_end, cell_end) = tokio::io::duplex(1 << 12);
+            let (_cr, mut cw) = tokio::io::split(cell_end);
+            let (hr, hw) = tokio::io::split(host_end);
+            let c = Client::new(hr, hw);
+            cw.write_all(format!("{bad}\n").as_bytes())
+                .await
+                .expect("w");
+            let o = c.run("read", json!({}), never()).await;
+            assert_eq!(o.model, "error: the cell executor stopped", "{bad}");
+            assert!(c.is_broken(), "{bad}");
+        }
+        let long = json!({"call": 1, "tool": "t".repeat(65), "args": {}}).to_string();
+        assert_eq!(parse_call(&long), Some(Err(())));
+        assert!(parse_call(r#"{"id":1,"model":"a \"call\" b"}"#).is_none());
     }
 
     #[test]

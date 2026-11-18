@@ -5,6 +5,19 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedModel {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Prefs {
@@ -24,6 +37,10 @@ pub(crate) struct Prefs {
     pub workspaces: Vec<String>,
     /// The command window's thread with the lead (a session of role `lead`).
     pub lead: Option<String>,
+    /// User-registered models (unlimited), shown and filtered in the composer.
+    pub models: Vec<SavedModel>,
+    /// Last 10 chosen models (newest first), shown with their provider in the model picker.
+    pub recent_models: Vec<SavedModel>,
 }
 
 impl Default for Prefs {
@@ -37,6 +54,8 @@ impl Default for Prefs {
             layouts: BTreeMap::new(),
             workspaces: Vec::new(),
             lead: None,
+            models: Vec::new(),
+            recent_models: Vec::new(),
         }
     }
 }
@@ -63,6 +82,21 @@ impl Prefs {
         self.workspaces.retain(|w| w != workspace);
         self.workspaces.insert(0, workspace.to_owned());
         self.workspaces.truncate(10);
+    }
+
+    /// Remembers a chosen model + provider as the most recent (ten are kept).
+    pub fn remember_model(&mut self, id: &str, provider: Option<&str>) {
+        self.recent_models
+            .retain(|m| !(m.id == id && m.provider.as_deref() == provider));
+        self.recent_models.insert(
+            0,
+            SavedModel {
+                id: id.to_owned(),
+                provider: provider.map(str::to_owned),
+                enabled: true,
+            },
+        );
+        self.recent_models.truncate(10);
     }
 }
 

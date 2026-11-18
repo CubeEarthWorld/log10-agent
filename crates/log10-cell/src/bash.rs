@@ -174,6 +174,14 @@ pub fn shipped_tools() -> Option<PathBuf> {
         .then_some(dir)
 }
 
+/// Whether the shipped `tool` command (a link to `log10`, see [`crate::nested`]) is there.
+pub fn tool_command() -> bool {
+    shipped_tools().is_some_and(|d| {
+        d.join(format!("tool{}", std::env::consts::EXE_SUFFIX))
+            .is_file()
+    })
+}
+
 /// Name of the folder next to `log10` that holds the shipped shell and commands.
 pub const TOOLS_DIR: &str = "tools";
 
@@ -308,13 +316,37 @@ fn head_text(b: &[u8]) -> String {
         Err(e) if e.error_len().is_none() => e.valid_up_to(),
         _ => b.len(),
     };
-    String::from_utf8_lossy(b.get(..end).unwrap_or_default()).into_owned()
+    decode(b.get(..end).unwrap_or_default())
+}
+
+/// Output as text: UTF-8 as it is. On Windows, bytes that are not UTF-8 are what a program wrote
+/// in the system code page (cp932 on a Japanese system: Python without UTF-8 mode, `cmd`), so
+/// they are decoded from it instead of becoming replacement characters. Binary output (it has
+/// NULs) stays lossy.
+pub(crate) fn decode(b: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(b) {
+        return s.to_owned();
+    }
+    if b.contains(&0) {
+        return String::from_utf8_lossy(b).into_owned();
+    }
+    // One program may write UTF-8 and the next the code page, so line by line.
+    b.split_inclusive(|c| *c == b'\n')
+        .map(|line| match std::str::from_utf8(line) {
+            Ok(s) => s.to_owned(),
+            #[cfg(windows)]
+            Err(_) => crate::windows::ansi_to_string(line)
+                .unwrap_or_else(|| String::from_utf8_lossy(line).into_owned()),
+            #[cfg(not(windows))]
+            Err(_) => String::from_utf8_lossy(line).into_owned(),
+        })
+        .collect()
 }
 
 /// The text of `b` from its first whole character.
 fn tail_text(b: &[u8]) -> String {
     let skip = b.iter().take(3).take_while(|x| **x & 0xC0 == 0x80).count();
-    String::from_utf8_lossy(b.get(skip..).unwrap_or_default()).into_owned()
+    decode(b.get(skip..).unwrap_or_default())
 }
 
 async fn cancelled(rx: &mut watch::Receiver<bool>) {
@@ -373,6 +405,8 @@ pub(crate) struct Procs {
     /// Background jobs (see `jobs.rs`).
     jobs: Mutex<Vec<jobs::Entry>>,
     next_job: AtomicU64,
+    /// Foreground commands running now: `tool` calls are served only while one runs.
+    pub(crate) foreground: std::sync::atomic::AtomicUsize,
     /// Counts background jobs whose output ended (the job exited); the executor tells the host.
     pub(crate) exits: Arc<tokio::sync::watch::Sender<u64>>,
     #[cfg(windows)]
@@ -387,6 +421,7 @@ impl Procs {
         Self {
             jobs: Mutex::new(Vec::new()),
             next_job: AtomicU64::new(1),
+            foreground: std::sync::atomic::AtomicUsize::new(0),
             exits: Arc::new(tokio::sync::watch::Sender::new(0)),
             #[cfg(windows)]
             job: crate::job::Job::new(true),
@@ -532,6 +567,9 @@ impl Tools {
                 .iter()
                 .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
         );
+        // Python reads and writes files in the system code page by default (cp932 on a Japanese
+        // Windows), while everything a model writes is UTF-8; the launcher's `env` may override.
+        c.env("PYTHONUTF8", "1");
         c.envs(self.env.iter().map(|(k, v)| (k, v)));
         c.stdin(if stdin.is_some() {
             Stdio::piped()
@@ -571,6 +609,11 @@ impl Tools {
         Ok((child, guard))
     }
 
+    /// True while a foreground command runs (background jobs do not count).
+    pub(crate) fn in_foreground(&self) -> bool {
+        self.procs.foreground.load(Ordering::Relaxed) > 0
+    }
+
     /// `job` reads or stops a background job, `background` starts one, no `command` lists them.
     pub(crate) async fn bash(&self, a: &Value, cancel: watch::Receiver<bool>) -> Res {
         if let Some(id) = opt_s(a, "job") {
@@ -608,6 +651,7 @@ impl Tools {
         secs: u64,
         mut cancel: watch::Receiver<bool>,
     ) -> Res {
+        let _running = crate::nested::Running::enter(&self.procs.foreground);
         let (mut child, guard) = self.start(run, stdin)?;
         let pid = child.id();
         let stem = format!(
@@ -680,7 +724,7 @@ impl Tools {
             let mut body = out.head;
             body.extend_from_slice(sep);
             body.extend(err.head);
-            let body = String::from_utf8_lossy(&body).into_owned();
+            let body = decode(&body);
             self.shape("bash", header, body).await
         } else {
             // Too long to hold: the model gets head and tail, the spool file has it all.
@@ -1205,6 +1249,47 @@ mod tests {
         assert!(o.starts_with("error: no job `nope`"), "{o}");
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stopping_finished_job_ends_its_surviving_child() {
+        let d = temp();
+        let t = Tools::new(d.path(), ".log10/out", Shell::powershell());
+        let child = d.path().join("child.ps1");
+        let ready = d.path().join("ready.txt");
+        let survived = d.path().join("survived.txt");
+        std::fs::write(
+            &child,
+            format!(
+                "Set-Content '{}' ready; Start-Sleep -Seconds 5; Set-Content '{}' yes",
+                ready.display(),
+                survived.display()
+            ),
+        )
+        .unwrap();
+        call(
+            &t,
+            "bash",
+            json!({"command": format!("Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{}'", child.display()), "background": true}),
+        )
+        .await;
+        assert!(
+            until(Duration::from_secs(15), || ready.exists()).await,
+            "child did not start"
+        );
+        let mut state = String::new();
+        for _ in 0..200 {
+            state = call(&t, "bash", json!({"job": "j1"})).await.model;
+            if state.contains("exit 0") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(state.contains("exit 0"), "{state}");
+        call(&t, "bash", json!({"job": "j1", "stop": true})).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(!survived.exists());
+    }
+
     #[tokio::test]
     async fn finished_background_job_reports_its_exit_code() {
         let (_d, t) = tools();
@@ -1319,6 +1404,34 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(last.contains("[granted][]"), "{last}");
+    }
+
+    /// Children run Python in UTF-8 mode, and the launcher may still override it.
+    #[tokio::test]
+    async fn children_get_python_utf8_mode_unless_the_launcher_says_otherwise() {
+        let (_d, t) = tools();
+        let cmd = if ps(&t) {
+            "'[' + $env:PYTHONUTF8 + ']'"
+        } else {
+            "echo [$PYTHONUTF8]"
+        };
+        let o = call(&t, "bash", json!({"command": cmd})).await.model;
+        assert!(o.contains("[1]"), "{o}");
+        let t = t.with_env([("PYTHONUTF8".to_owned(), "0".to_owned())]);
+        let o = call(&t, "bash", json!({"command": cmd})).await.model;
+        assert!(o.contains("[0]"), "{o}");
+    }
+
+    #[test]
+    fn output_is_text_in_utf8_or_the_system_code_page_never_guessed_for_binary() {
+        use super::decode;
+        assert_eq!(decode("新宿".as_bytes()), "新宿");
+        assert!(decode(b"a\0\xff").contains('\u{FFFD}'));
+        // cp932 bytes of 新宿, decodable only where the system code page is Japanese.
+        #[cfg(windows)]
+        if crate::windows::ansi_code_page() == 932 {
+            assert_eq!(decode(b"\x90\x56\x8f\x68"), "新宿");
+        }
     }
 
     /// L8: the job table is capped; finished jobs make room and their spool files are deleted.

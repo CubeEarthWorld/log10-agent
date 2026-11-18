@@ -19,6 +19,7 @@ unicode-normalization = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 url = "2.5"
 proptest = "1"
+redb = "2"
 trybuild = "1"
 
 # Every crate opts in with `[lints] workspace = true`.

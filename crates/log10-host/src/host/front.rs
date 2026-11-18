@@ -274,6 +274,55 @@ impl<S: Store, M: crate::model::Model> Control for Ctl<'_, S, M> {
         })
     }
 
+    fn set_effort(
+        &self,
+        _op: &Operator,
+        id: &SessionId,
+        effort: Option<&str>,
+    ) -> LocalBoxFuture<'_, Result<(), Error>> {
+        let (id, effort) = (id.clone(), effort.map(str::to_owned));
+        Box::pin(async move {
+            let live = self.0.get(&id)?;
+            let before = live.config()?;
+            let cfg = crate::session::Config {
+                effort,
+                ..before.clone()
+            };
+            self.0.record(&live, Some(before), cfg).await
+        })
+    }
+
+    fn set_provider(
+        &self,
+        _op: &Operator,
+        id: &SessionId,
+        provider: Option<&str>,
+    ) -> LocalBoxFuture<'_, Result<(), Error>> {
+        let (id, provider) = (id.clone(), provider.map(str::to_owned));
+        Box::pin(async move {
+            let live = self.0.get(&id)?;
+            let before = live.config()?;
+            let cfg = crate::session::Config {
+                provider,
+                ..before.clone()
+            };
+            self.0.record(&live, Some(before), cfg).await
+        })
+    }
+
+    fn set_approver(
+        &self,
+        op: &Operator,
+        id: &SessionId,
+        approver: log10_proto::Approver,
+    ) -> LocalBoxFuture<'_, Result<(), Error>> {
+        let (op, id) = (op.clone(), id.clone());
+        Box::pin(async move {
+            let mode = self.0.get(&id)?.config()?.mode;
+            self.0.set(&op, &id, mode, approver).await
+        })
+    }
+
     fn branch(
         &self,
         id: &SessionId,

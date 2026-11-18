@@ -184,6 +184,8 @@ impl<S: Store, M: Model> Host<S, M> {
             effort: None,
             max_output: Some(200),
             provider: None,
+            // The reviewer's rounds are a conversation of their own, beside the session's.
+            session: Some(format!("{}-review", root.id.0)),
         };
         let mut text = String::new();
         let mut usage = Usage::default();

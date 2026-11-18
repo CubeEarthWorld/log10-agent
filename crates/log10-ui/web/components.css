@@ -13,7 +13,7 @@ button,[role=tab],[role=switch],.choice{cursor:pointer}
 button:disabled{cursor:default}
 .selectable,.selectable *,textarea,.log-row pre,pre,code{-webkit-user-select:text;user-select:text;cursor:text}
 /* Controls */
-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid transparent;background:transparent;color:var(--muted);white-space:nowrap;
+button{display:inline-flex;align-items:center;justify-content:center;gap:var(--s2);border:1px solid transparent;background:transparent;color:var(--muted);white-space:nowrap;
   transition:background var(--dur-fast) var(--ease),color var(--dur-fast) var(--ease),border-color var(--dur-fast) var(--ease),opacity var(--dur-fast) var(--ease)}
 button:hover:not(:disabled){background:var(--surface2);color:var(--text)}
 button:active:not(:disabled){opacity:.8}
@@ -27,12 +27,15 @@ button:disabled,input:disabled,textarea:disabled{opacity:.45;pointer-events:none
 .icon-btn[data-kind=primary],.btn[data-kind=primary],.icon-button.primary,.pill.primary{background:var(--accent);color:var(--on-accent)}
 .icon-btn[data-kind=primary]:hover:not(:disabled),.btn[data-kind=primary]:hover:not(:disabled),.pill.primary:hover:not(:disabled){background:var(--accent);color:var(--on-accent);opacity:.88}
 .pill,.chip,.tab,.chip-choice{border-radius:var(--r-sm);padding:0 var(--s3);font-size:var(--type-12);font-weight:500;min-height:var(--control-h)}
-.pill,.chip-choice{background:var(--surface2);color:var(--text)}
-.chip{color:var(--muted);max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block}
+.pill,.chip-choice{background:var(--surface2);color:var(--text);border-color:var(--line)}
+.chip{color:var(--muted);max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-flex;align-items:center}
 .tab[aria-selected=true],.chip-choice[aria-pressed=true]{font-weight:600}
-/* D-GSEL31: one selected/current look app-wide, by hue, outline and weight (not by colour alone). */
-:is(.tab[aria-selected=true],.session-tab[aria-selected=true],.chip-choice[aria-pressed=true],.choice[aria-current=true],.row-button[aria-pressed=true],.session-row[aria-current=true],.attention-row[aria-current=true],.tool-item[aria-current=true],.scope-choice[aria-checked=true],.nav-item[aria-current=true],.model-choice[aria-checked=true],.tree-row[aria-current=true]){background:var(--selected);color:var(--selected-text);box-shadow:inset 0 0 0 1px var(--selected-line);font-weight:600}
-:is(.tab[aria-selected=true],.session-tab[aria-selected=true],.chip-choice[aria-pressed=true],.choice[aria-current=true],.row-button[aria-pressed=true],.session-row[aria-current=true],.attention-row[aria-current=true],.tool-item[aria-current=true],.scope-choice[aria-checked=true],.nav-item[aria-current=true],.model-choice[aria-checked=true],.tree-row[aria-current=true]):hover:not(:disabled){background:var(--selected);color:var(--selected-text)}
+/* Neutral shadcn/ui active pill for navigation tabs, sidebar chats, and search selection. */
+:is(.tab[aria-selected=true],.session-tab[aria-selected=true],.session-row[aria-current=true],.palette-item[aria-current=true]){background:var(--surface);color:var(--text);box-shadow:inset 0 0 0 1px var(--line);font-weight:600}
+:is(.tab[aria-selected=true],.session-tab[aria-selected=true],.session-row[aria-current=true],.palette-item[aria-current=true]):hover:not(:disabled){background:var(--surface);color:var(--text)}
+/* Highlighted semantic selection for toggles, choices, and tree/model items. */
+:is(.chip-choice[aria-pressed=true],.choice[aria-current=true],.row-button[aria-pressed=true],.attention-row[aria-current=true],.tool-item[aria-current=true],.scope-choice[aria-checked=true],.nav-item[aria-current=true],.model-choice[aria-checked=true],.tree-row[aria-current=true]){background:var(--selected);color:var(--selected-text);box-shadow:inset 0 0 0 1px var(--selected-line);font-weight:600}
+:is(.chip-choice[aria-pressed=true],.choice[aria-current=true],.row-button[aria-pressed=true],.attention-row[aria-current=true],.tool-item[aria-current=true],.scope-choice[aria-checked=true],.nav-item[aria-current=true],.model-choice[aria-checked=true],.tree-row[aria-current=true]):hover:not(:disabled){background:var(--selected);color:var(--selected-text)}
 button.switch{width:36px;height:20px;min-height:0;padding:0;border-radius:var(--r-pill);background:var(--line);position:relative;flex:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--text),transparent 85%)}
 button.switch::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--surface);box-shadow:var(--shadow);transition:transform var(--dur) var(--ease-out)}
 button.switch::before{content:"";position:absolute;inset:-4px}
@@ -42,26 +45,30 @@ button.switch:active{opacity:1}
 .meta,.hint,.row-meta{font-size:var(--type-11);color:var(--muted)}
 .hint{margin:var(--s2) 0}
 .command-summary{margin:var(--s1) 0;white-space:pre-line;overflow-wrap:anywhere}
-.badge{display:inline-flex;align-items:center;width:max-content;margin-left:var(--s2);padding:1px 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface2);color:var(--text);font-size:var(--type-11);font-weight:600;line-height:1.5}
+.badge{display:inline-flex;align-items:center;width:max-content;margin-left:var(--s1);padding:0 var(--s2);border:1px solid var(--line);border-radius:var(--r-pill);background:var(--surface2);color:var(--text);font-size:var(--type-11);font-weight:600;line-height:1.5}
 .spacer{flex:1}
 .actions{display:flex;flex-wrap:wrap;gap:var(--s2);margin:var(--s2) 0}
 .group{margin:0 0 var(--s4)}
-.group h3,.group-title{font-size:var(--type-11);font-weight:600;letter-spacing:.06em;color:var(--muted);margin:var(--s3) 0 var(--s2)}
+.group h3,.group-title{font-size:var(--type-11);font-weight:600;letter-spacing:.04em;color:var(--muted);margin:var(--s3) 0 var(--s2)}
 .btn{border-radius:var(--r-sm);padding:0 var(--s4);font-size:var(--type-12);font-weight:500;min-height:var(--control-h);background:var(--surface);border-color:var(--line);color:var(--text)}
 .btn[data-kind=quiet]{background:transparent;border-color:transparent;color:var(--muted)}
 .btn[aria-busy=true]{opacity:.7}
 .btn-label{overflow:hidden;text-overflow:ellipsis}
-.spinner{width:12px;height:12px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;animation:spin 1s linear infinite}
+.spinner{width:12px;height:12px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;animation:spin 1s linear infinite;flex:none}
 .badge[data-tone=accent]{color:var(--muted)}
-.badge[data-tone=warn]{color:var(--ask-text)}
+.badge[data-tone=warn]{color:var(--ask-text);border-color:var(--warn)}
 .badge[data-tone=done]{color:var(--muted)}
 .badge[data-tone=ok]{color:var(--ok)}
-.field-input{width:100%;resize:none;border:1px solid transparent;border-radius:var(--r-sm);padding:var(--s2) var(--s3);background:var(--surface2);color:var(--text);outline:none}
+.field-input{width:100%;resize:none;border:1px solid var(--line);border-radius:var(--r-sm);padding:var(--s2) var(--s3);background:var(--surface);color:var(--text);outline:none}
 .field-input[data-mono=true]{font:var(--type-13)/1.6 var(--mono)}
 .field-input:disabled{opacity:.5}
+.kbd{font:var(--type-11)/1.3 var(--mono);color:var(--muted);background:var(--surface);border:1px solid var(--line);border-radius:var(--r-sm);padding:0 var(--s1)}
+.segmented-tabs{display:inline-flex;align-items:center;gap:var(--s1);padding:var(--s1);border-radius:var(--r-sm);background:var(--surface2);border:1px solid var(--line)}
+.segmented-tab{min-height:1.85rem;padding:0 var(--s3);border-radius:var(--r-sm);font-size:var(--type-12);font-weight:500;color:var(--muted)}
+.segmented-tab[aria-selected=true]{background:var(--surface);color:var(--text);border-color:var(--line);font-weight:600}
 .tabs{display:flex;gap:var(--s1);margin-bottom:var(--s3)}
 .chips{display:flex;flex-wrap:wrap;gap:var(--s2)}
-.rows{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+.rows{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--s1)}
 .row{display:flex;align-items:center;gap:var(--s3);padding:var(--s2) var(--s3);border-radius:var(--r-row)}
 .row:hover{background:var(--surface2)}
 .row-text{flex:1;min-width:0;display:flex;flex-direction:column}
@@ -72,7 +79,7 @@ button.switch:active{opacity:1}
 .choice-meta{flex:1;font-size:var(--type-11);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .path{direction:ltr}
 .field{display:flex;align-items:center;justify-content:space-between;gap:var(--s3);font-size:var(--type-13);margin:var(--s2) 0}
-.field select{background:var(--surface2);border:0;border-radius:var(--r-pill);padding:4px 14px}
+.field select{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-sm);padding:var(--s1) var(--s3)}
 @keyframes fade-in{from{opacity:0}to{opacity:1}}
 @keyframes pop-in{from{opacity:0;transform:translateY(8px) scale(.97)}to{opacity:1;transform:none}}
 @keyframes spin{to{transform:rotate(360deg)}}

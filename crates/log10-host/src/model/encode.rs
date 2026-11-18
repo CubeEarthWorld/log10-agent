@@ -429,7 +429,9 @@ fn chat(
         Think::Off => head.push(("thinking", json!({"type": "disabled"}))),
         Think::Effort(e) => head.push(("reasoning_effort", json!(e))),
     }
-    if caps.prompt_cache_key {
+    if let Some(k) = super::http::session_key(p, settings.session.as_deref()) {
+        head.push(("prompt_cache_key", json!(k)));
+    } else if caps.prompt_cache_key {
         head.push(("prompt_cache_key", json!(cache_key(req))));
     }
     if let Ok(prov) = std::env::var("LOG10_OPENROUTER_PROVIDER")
@@ -588,7 +590,9 @@ fn responses(
         Think::Off => head.push(("reasoning", json!({"effort": "none"}))),
         Think::Effort(e) => head.push(("reasoning", json!({"effort": e}))),
     }
-    if caps.prompt_cache_key {
+    if let Some(k) = super::http::session_key(p, settings.session.as_deref()) {
+        head.push(("prompt_cache_key", json!(k)));
+    } else if caps.prompt_cache_key {
         head.push(("prompt_cache_key", json!(cache_key(req))));
     }
     if let Ok(prov) = std::env::var("LOG10_OPENROUTER_PROVIDER")
@@ -722,6 +726,7 @@ mod media_tests {
             effort: None,
             max_output: None,
             provider: None,
+            session: None,
         };
         let p = Provider::new(format, "http://x", "", "m");
         let bytes = encode(&req, &s, &p, &|b| (*b == blob).then(|| b"PNG!".to_vec()));
@@ -755,5 +760,83 @@ mod media_tests {
             "{r}"
         );
         assert!(body(Format::Responses, "application/pdf").contains(r#""type":"input_file""#));
+    }
+}
+
+#[cfg(test)]
+mod session_key_tests {
+    use super::*;
+
+    fn key(format: Format, url: &str, session: Option<&str>) -> Option<String> {
+        let req = Request {
+            system: "sys".into(),
+            tools: vec![],
+            messages: vec![],
+        };
+        let s = Settings {
+            model: "m".into(),
+            effort: None,
+            max_output: None,
+            provider: None,
+            session: session.map(Into::into),
+        };
+        let p = Provider::new(format, url, "", "m");
+        let v: Value = serde_json::from_slice(&encode(&req, &s, &p, &|_| None)).ok()?;
+        v.get("prompt_cache_key")?.as_str().map(Into::into)
+    }
+
+    #[test]
+    fn the_session_id_is_the_cache_key_at_the_hosts_that_take_it() {
+        for url in [
+            "https://api.openai.com/v1",
+            "https://api.together.xyz/v1",
+            "https://api.together.ai/v1",
+            "https://api.cerebras.ai/v1",
+            "https://api.mistral.ai/v1",
+            "https://api.moonshot.ai/v1",
+            "https://api.moonshot.cn/v1",
+            "https://api.kimi.com/coding/v1",
+        ] {
+            for f in [Format::Chat, Format::Responses] {
+                assert_eq!(key(f, url, Some("s1")).as_deref(), Some("s1"), "{url}");
+            }
+            // Never the Anthropic format.
+            assert_eq!(key(Format::Anthropic, url, Some("s1")), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn other_hosts_and_no_session_keep_their_bytes() {
+        let chat = "https://api.deepseek.com";
+        assert_eq!(key(Format::Chat, chat, Some("s1")), None);
+        assert_eq!(
+            key(
+                Format::Chat,
+                "https://notapi.openai.com.evil.test",
+                Some("s1")
+            ),
+            None
+        );
+        assert_eq!(key(Format::Chat, "https://api.openai.com/v1", None), None);
+        assert_eq!(
+            key(Format::Chat, "https://api.openai.com/v1", Some("")),
+            None
+        );
+        // Without a session the Responses key is still the system-and-tools hash.
+        let k = key(Format::Responses, "https://api.openai.com/v1", None);
+        assert_eq!(k.as_deref().map(str::len), Some(32));
+        assert_eq!(
+            key(Format::Responses, "https://x.test", Some("s1"))
+                .as_deref()
+                .map(str::len),
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn a_long_id_is_capped() {
+        let long = "k".repeat(2000);
+        let k = key(Format::Chat, "https://api.cerebras.ai/v1", Some(&long));
+        assert_eq!(k.map(|k| k.len()), Some(256));
     }
 }

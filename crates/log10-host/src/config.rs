@@ -42,8 +42,12 @@ pub struct FileConfig {
     pub effort: Option<String>,
 }
 
-/// Reads `home/config.json`; a missing file is the empty config. Errors never quote the file.
+/// Reads config from the DB (`home/log10.redb`), falling back to `home/config.json`.
 pub fn load(home: &Path) -> Result<FileConfig, String> {
+    if let Ok(Some(text)) = crate::db::get_setting(home, "config") {
+        return serde_json::from_str(&text)
+            .map_err(|e| format!("db config: invalid ({:?}, line {})", e.classify(), e.line()));
+    }
     let path = home.join("config.json");
     match std::fs::read(&path) {
         // serde's message can quote a value, so only its category and line are reported.
@@ -60,14 +64,14 @@ pub fn load(home: &Path) -> Result<FileConfig, String> {
     }
 }
 
-/// Writes `home/config.json` through a temp file and a rename, so a crash never leaves half a file.
-/// Errors carry the file name and the OS error kind, never the content.
+/// Writes config to the DB (`home/log10.redb`) and `home/config.json` atomically.
 pub fn save(home: &Path, cfg: &FileConfig) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("cannot write config.json: {}", e.kind());
-    let json = serde_json::to_vec_pretty(cfg).map_err(|_| "cannot encode config.json")?;
+    let json = serde_json::to_string_pretty(cfg).map_err(|_| "cannot encode config.json")?;
+    crate::db::set_setting(home, "config", &json)?;
     std::fs::create_dir_all(home).map_err(fail)?;
     let tmp = home.join("config.json.tmp");
-    std::fs::write(&tmp, json).map_err(fail)?;
+    std::fs::write(&tmp, json.as_bytes()).map_err(fail)?;
     std::fs::rename(&tmp, home.join("config.json")).map_err(fail)
 }
 
@@ -123,11 +127,48 @@ pub const PROVIDERS: &str = "providers.toml";
 struct Named {
     format: String,
     base_url: String,
+    #[serde(default)]
     api_key_env: String,
+    #[serde(default)]
+    key: Option<String>,
 }
 
-/// The named connections; none when the file is absent. Errors never quote the file.
-pub fn load_providers(home: &Path) -> Result<BTreeMap<String, ProviderConfig>, String> {
+fn normalize_base_url(format: &str, base_url: &str) -> String {
+    if format == "anthropic" && base_url.trim_end_matches('/') == "https://api.anthropic.com" {
+        "https://api.anthropic.com/v1".into()
+    } else {
+        base_url.to_owned()
+    }
+}
+
+fn load_provider_entries(
+    home: &Path,
+) -> Result<BTreeMap<String, (ProviderConfig, Source)>, String> {
+    let from_db = crate::db::list_providers(home)?;
+    if !from_db.is_empty() {
+        let mut out = BTreeMap::new();
+        for (name, row) in from_db {
+            if !row.enabled {
+                continue;
+            }
+            let base_url = normalize_base_url(&row.format, &row.base_url);
+            let cfg = ProviderConfig {
+                format: row.format,
+                base_url,
+                model: String::new(),
+                api_key_env: row.api_key_env,
+            };
+            cfg.format()
+                .map_err(|_| format!("db providers: `{name}` has an unknown format"))?;
+            let source = if !row.key.is_empty() {
+                Source::File(key_path(home, &row.key)?)
+            } else {
+                Source::Env
+            };
+            out.insert(name, (cfg, source));
+        }
+        return Ok(out);
+    }
     let path = home.join(PROVIDERS);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -138,17 +179,30 @@ pub fn load_providers(home: &Path) -> Result<BTreeMap<String, ProviderConfig>, S
         .map_err(|e| format!("{}: invalid at {:?}", path.display(), e.span()))?;
     let mut out = BTreeMap::new();
     for (name, n) in named {
+        let base_url = normalize_base_url(&n.format, &n.base_url);
         let cfg = ProviderConfig {
             format: n.format,
-            base_url: n.base_url,
+            base_url,
             model: String::new(),
             api_key_env: n.api_key_env,
         };
         cfg.format()
             .map_err(|_| format!("{}: `{name}` has an unknown format", path.display()))?;
-        out.insert(name, cfg);
+        let source = match n.key.as_deref().filter(|k| !k.is_empty()) {
+            Some(id) => Source::File(key_path(home, id)?),
+            None => Source::Env,
+        };
+        out.insert(name, (cfg, source));
     }
     Ok(out)
+}
+
+/// The named connections; none when the file is absent. Errors never quote the file.
+pub fn load_providers(home: &Path) -> Result<BTreeMap<String, ProviderConfig>, String> {
+    Ok(load_provider_entries(home)?
+        .into_iter()
+        .map(|(n, (c, _))| (n, c))
+        .collect())
 }
 
 /// A connection kept for the next send.
@@ -167,11 +221,12 @@ enum Source {
 pub struct ConfiguredModel {
     cfg: ProviderConfig,
     source: Source,
+    home: Option<PathBuf>,
     table: Table,
     tls: OnceLock<Arc<rustls::ClientConfig>>,
     conn: Arc<Mutex<Option<Conn>>>,
     /// The person's named connections, each with its own reused connection.
-    named: BTreeMap<String, (ProviderConfig, Shared)>,
+    named: BTreeMap<String, (ProviderConfig, Source, Shared)>,
 }
 
 impl ConfiguredModel {
@@ -179,6 +234,7 @@ impl ConfiguredModel {
         Self {
             cfg,
             source: Source::Env,
+            home: None,
             table: Table::builtin(),
             tls: OnceLock::new(),
             conn: Arc::new(Mutex::new(None)),
@@ -186,11 +242,13 @@ impl ConfiguredModel {
         }
     }
 
-    /// Adds the connections of `home/providers.toml` (their keys come from the environment).
+    /// Adds the connections of `home/providers.toml` (their keys come from `home/keys/<id>` or env).
     pub fn with_providers(mut self, home: &Path) -> Result<Self, String> {
-        self.named = load_providers(home)?
+        self.home = Some(home.to_path_buf());
+        self.table = Table::load(home)?;
+        self.named = load_provider_entries(home)?
             .into_iter()
-            .map(|(n, c)| (n, (c, Arc::new(Mutex::new(None)))))
+            .map(|(n, (c, s))| (n, (c, s, Arc::new(Mutex::new(None)))))
             .collect();
         Ok(self)
     }
@@ -198,6 +256,7 @@ impl ConfiguredModel {
     /// Reads the key from `home/keys/<id>` at send time instead of the environment, and takes
     /// the model constraints from `home/models.toml`.
     pub fn with_key_file(mut self, home: &Path, id: &str) -> Result<Self, String> {
+        self.home = Some(home.to_path_buf());
         self.source = Source::File(key_path(home, id)?);
         self.table = Table::load(home)?;
         Ok(self)
@@ -236,10 +295,24 @@ impl Model for ConfiguredModel {
         resolve: Resolve<'_>,
     ) -> Result<Receiver<Item>, Error> {
         let (c, source, conn) = match &settings.provider {
-            None => (&self.cfg, &self.source, &self.conn),
-            Some(n) => match self.named.get(n) {
-                Some((c, conn)) => (c, &Source::Env, conn),
-                None => {
+            None => (self.cfg.clone(), self.source.clone(), self.conn.clone()),
+            Some(n) => {
+                // Reload from disk when home is known so GUI edits take effect immediately.
+                let disk = self
+                    .home
+                    .as_deref()
+                    .and_then(|h| load_provider_entries(h).ok())
+                    .and_then(|mut entries| entries.remove(n));
+                if let Some((c, s)) = disk {
+                    let conn = self
+                        .named
+                        .get(n)
+                        .map(|(_, _, conn)| conn.clone())
+                        .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+                    (c, s, conn)
+                } else if let Some((c, s, conn)) = self.named.get(n) {
+                    (c.clone(), s.clone(), conn.clone())
+                } else {
                     let names: Vec<&str> = self.named.keys().map(String::as_str).collect();
                     return Err(ModelError::Fatal(format!(
                         "no provider `{n}` in {PROVIDERS}; configured: [{}]",
@@ -247,16 +320,19 @@ impl Model for ConfiguredModel {
                     ))
                     .into());
                 }
-            },
+            }
         };
         let key = match source {
+            Source::Env if c.api_key_env.is_empty() => String::new(),
             Source::Env => std::env::var(&c.api_key_env).map_err(|_| {
                 ModelError::Fatal(format!("environment variable {} is not set", c.api_key_env))
-            }),
+            })?,
             Source::File(p) => std::fs::read_to_string(p)
                 .map(|k| k.trim().to_owned())
-                .map_err(|e| ModelError::Fatal(format!("cannot read the key file ({})", e.kind()))),
-        }?;
+                .map_err(|e| {
+                    ModelError::Fatal(format!("cannot read the key file ({})", e.kind()))
+                })?,
+        };
         let provider =
             Provider::new(c.format()?, &c.base_url, &key, &c.model).with_table(self.table.clone());
         HttpModel::with_tls(provider, self.tls()?)
@@ -293,6 +369,7 @@ mod tests {
             effort: None,
             max_output: None,
             provider: None,
+            session: None,
         };
         let e = m
             .send(&req, &s, &|_| None)
@@ -445,6 +522,7 @@ mod tests {
                 effort: None,
                 max_output: None,
                 provider: p.map(str::to_owned),
+                session: None,
             };
             let req = &req;
             let m = &m;
@@ -497,6 +575,7 @@ mod tests {
             effort: None,
             max_output: None,
             provider: None,
+            session: None,
         };
         let e = m
             .send(&req, &s, &|_| None)

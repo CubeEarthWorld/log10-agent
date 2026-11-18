@@ -36,6 +36,7 @@ fn settings(f: Format) -> Settings {
         effort: Some("low".into()),
         max_output: None,
         provider: None,
+        session: None,
     }
 }
 
@@ -610,6 +611,7 @@ fn caps_table_keeps_forbidden_fields_off_the_wire() {
             effort: Some(effort.into()),
             max_output: None,
             provider: None,
+            session: None,
         };
         String::from_utf8(encode(&r, &s, &p, &res(&blobs))).unwrap()
     };
@@ -934,6 +936,7 @@ async fn live_anthropic_round_trip() {
         effort: None,
         max_output: None,
         provider: None,
+        session: None,
     };
     let req = tiny();
     let mut rx = with_retry(1, &tokio_sleep(), || m.send(&req, &s, &|_| None))

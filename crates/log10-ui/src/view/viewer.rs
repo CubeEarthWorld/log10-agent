@@ -153,7 +153,7 @@ fn ResultView(session: String, call: String) -> Element {
             div { span { class: "viewer-kind meta", {t("結果")} } span { class: "viewer-title", "{c.tool} {c.what}" } }
         }
         div { class: "viewer-document",
-            p { class: "meta", {tf("状態: {}", &[&format!("{:?}", c.status)])} }
+            p { class: "meta", {tf("状態: {}", &[&super::session::status_label(c.status)])} }
             pre { class: "viewer-page selectable", "{c.args}" }
             // shortcut: result bodies are blobs and the protocol has no command to fetch one yet;
             // show the body when it does.

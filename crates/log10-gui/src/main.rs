@@ -5,9 +5,17 @@
 #![forbid(unsafe_code)]
 
 mod assets;
+#[path = "../../log10-host/src/db.rs"]
+#[allow(dead_code, reason = "shared DB module with log10-host")]
+mod db;
 mod files;
 mod gate;
 mod link;
+#[cfg_attr(
+    not(any(windows, target_os = "linux")),
+    allow(dead_code, reason = "used by window")
+)]
+mod models;
 mod state;
 #[cfg(any(windows, target_os = "linux"))]
 mod window;

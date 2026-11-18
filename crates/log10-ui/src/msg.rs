@@ -28,6 +28,26 @@ pub struct SessionMeta {
     pub id: String,
     /// Seconds since the Unix epoch of the last write.
     pub modified: u64,
+    #[serde(default)]
+    pub workspace: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+/// One model discovered automatically from a provider's API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u32>,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub reasoning: bool,
 }
 
 /// Shell → page.
@@ -79,6 +99,24 @@ pub enum ToPage {
     /// The folder new sessions start in when the page names none.
     Workspace {
         path: String,
+    },
+    /// Models discovered for one provider (cached or live from its endpoint).
+    ProviderModels {
+        provider: String,
+        models: Vec<DiscoveredModel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Result of the native folder picker dialog (`None` if cancelled).
+    PickedFolder {
+        path: Option<String>,
+    },
+    /// Subdirectories of `path` for in-app project folder browsing.
+    Dirs {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        dirs: Vec<String>,
     },
 }
 
@@ -135,6 +173,20 @@ pub enum FromPage {
         url: String,
     },
     ListSessions,
+    /// Fetch model lists from one provider (`Some(name)`) or all enabled/configured providers (`None`).
+    FetchModels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
+    /// Open the OS native folder selection dialog.
+    PickFolder {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial: Option<String>,
+    },
+    /// List child directories of `path` (or the default workspace/home when empty).
+    ListDirs {
+        path: String,
+    },
 }
 
 #[cfg(test)]
@@ -170,6 +222,26 @@ mod tests {
                 text: Some("x".into()),
                 error: None,
             },
+            ToPage::ProviderModels {
+                provider: "openai".into(),
+                models: vec![DiscoveredModel {
+                    id: "gpt-4o".into(),
+                    label: Some("GPT-4o".into()),
+                    context_window: Some(128_000),
+                    max_output: Some(16_384),
+                    vision: true,
+                    reasoning: false,
+                }],
+                error: None,
+            },
+            ToPage::PickedFolder {
+                path: Some("C:/proj".into()),
+            },
+            ToPage::Dirs {
+                path: "C:/proj".into(),
+                parent: Some("C:/".into()),
+                dirs: vec!["C:/proj/src".into()],
+            },
         ];
         for m in to {
             let back: ToPage = serde_json::from_str(&serde_json::to_string(&m)?)?;
@@ -191,6 +263,27 @@ mod tests {
             read,
             FromPage::Read {
                 file: FileRef::Home("settings.json".into())
+            }
+        );
+        let fetch: FromPage = serde_json::from_str(r#"{"t":"fetch_models","provider":"openai"}"#)?;
+        assert_eq!(
+            fetch,
+            FromPage::FetchModels {
+                provider: Some("openai".into())
+            }
+        );
+        let pick: FromPage = serde_json::from_str(r#"{"t":"pick_folder","initial":"C:/proj"}"#)?;
+        assert_eq!(
+            pick,
+            FromPage::PickFolder {
+                initial: Some("C:/proj".into())
+            }
+        );
+        let dirs: FromPage = serde_json::from_str(r#"{"t":"list_dirs","path":"C:/proj"}"#)?;
+        assert_eq!(
+            dirs,
+            FromPage::ListDirs {
+                path: "C:/proj".into()
             }
         );
         Ok(())

@@ -6,6 +6,7 @@ pub mod b64;
 pub mod catalog;
 pub mod cell;
 pub mod config;
+pub mod db;
 pub mod egress;
 pub mod env;
 pub mod error;

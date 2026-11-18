@@ -1,6 +1,8 @@
 # Builds the Windows distribution in dist\ (design §3.2, §3.4):
 #   dist\log10.exe          the CLI (exec, serve, trust, doctor; it is also the cell executor)
 #   dist\tools\             the cell's shell: brush + uutils, coreutils also under each name
+#   dist\tools\tool.exe    a hard link to log10.exe: the `tool` command (run as `tool`, log10 is
+#                          the client that calls the session's tools from a shell command)
 #   dist\log10-gui.exe      when -Gui is given (the GUI starts the log10.exe beside it)
 #
 # The shell comes from -Tools (default m0\tools\bin, built by hand in M0) until a build step
@@ -58,5 +60,7 @@ foreach ($n in $names) {
     New-Item -ItemType HardLink -Path "$Out\tools\$n.exe" -Target "$Out\tools\coreutils.exe" | Out-Null
     $made++
 }
-Write-Output "dist: $Out ($prof); tools: brush, grep, sed, find, xargs, coreutils + $made linked names"
+# `log10` run under the name `tool` is the in-cell command that calls the session's tools.
+New-Item -ItemType HardLink -Path "$Out\tools\tool.exe" -Target "$Out\log10.exe" | Out-Null
+Write-Output "dist: $Out ($prof); tools: brush, grep, sed, find, xargs, coreutils + $made linked names, tool"
 Write-Output "next: $Out\log10.exe trust FOLDER   (once per folder; it grants the cell this dist folder)"

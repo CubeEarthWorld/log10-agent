@@ -80,9 +80,34 @@ impl Table {
         Self(parse(BUILTIN, "builtin models.toml").unwrap_or_default())
     }
 
-    /// The shipped table with the home file's entries added; a missing file adds nothing.
+    /// Cached discovery metadata, overridden by the shipped table, overridden by `home/models.toml`.
     pub fn load(home: &Path) -> Result<Self, String> {
-        let mut t = Self::builtin();
+        let mut map = BTreeMap::new();
+        if let Ok(cache) = crate::db::list_model_cache(home) {
+            for m in cache.into_values().flatten() {
+                let attachments = if m.vision {
+                    vec![
+                        "image/png".into(),
+                        "image/jpeg".into(),
+                        "image/gif".into(),
+                        "image/webp".into(),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                map.insert(
+                    m.id,
+                    Info {
+                        window: m.context_window.unwrap_or(0),
+                        max_output: m.max_output,
+                        attachments,
+                        ..Info::default()
+                    },
+                );
+            }
+        }
+        map.extend(Self::builtin().0);
+        let mut t = Self(map);
         let path = home.join(FILE);
         match std::fs::read_to_string(&path) {
             Ok(s) => t.0.extend(parse(&s, &path.display().to_string())?),

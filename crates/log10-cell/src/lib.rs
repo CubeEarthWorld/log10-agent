@@ -10,6 +10,7 @@ mod files;
 mod job;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod nested;
 pub mod plan;
 #[cfg(windows)]
 mod relay;
@@ -20,7 +21,7 @@ pub mod windows;
 
 mod gitguard;
 pub mod ipc;
-pub use bash::{ENV_ALLOW, ENV_TOOLCHAIN, Shell, TOOLS_DIR, shipped_tools};
+pub use bash::{ENV_ALLOW, ENV_TOOLCHAIN, Shell, TOOLS_DIR, shipped_tools, tool_command};
 pub use gitguard::{Change, ChangeKind, GitGuard, Stopped, host_git, snapshot};
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};

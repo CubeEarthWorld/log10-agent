@@ -42,6 +42,7 @@ pub fn fixed_bytes(system: &str, tools: &[serde_json::Value]) -> [(Format, usize
         effort: None,
         max_output: None,
         provider: None,
+        session: None,
     };
     [Format::Anthropic, Format::Chat, Format::Responses].map(|f| {
         let p = Provider::new(f, "https://x.invalid", "", "m");
@@ -61,6 +62,9 @@ pub struct Settings {
     pub max_output: Option<u32>,
     /// The connection the session names (`providers.toml`); `None` is the default one.
     pub provider: Option<String>,
+    /// The conversation this request belongs to, stable across its requests. Sent where the
+    /// provider routes by it (OpenCode's `x-opencode-session`, which OpenCode Go requires).
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,7 +250,8 @@ impl Model for HttpModel {
             return Err(Error::NotFound(format!("blob {hex}.. not found")));
         }
         let body = encode(req, settings, &self.provider, resolve);
-        http::open(&self.provider, &self.tls, body, &self.conn).await
+        let session = settings.session.as_deref();
+        http::open(&self.provider, &self.tls, body, session, &self.conn).await
     }
 
     fn search_schemas(&self) -> bool {

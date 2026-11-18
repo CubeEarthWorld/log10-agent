@@ -28,7 +28,93 @@ const SHELL_IDS: u64 = 1 << 62;
 
 enum Ev {
     Link(Out),
+    Models(ToPage),
     Page(String),
+}
+
+fn unquote_toml(s: &str) -> String {
+    let s = s.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else if let Some(inner) = s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner.to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+fn quote_toml(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn parse_providers_toml(text: &str) -> std::collections::BTreeMap<String, crate::db::ProviderRow> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur = crate::db::ProviderRow {
+        format: "chat".into(),
+        base_url: String::new(),
+        api_key_env: String::new(),
+        key: String::new(),
+        enabled: true,
+    };
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if let Some(n) = cur_name.take() {
+                out.insert(n, cur.clone());
+            }
+            let n = unquote_toml(name.trim());
+            if !n.is_empty() {
+                cur_name = Some(n);
+                cur = crate::db::ProviderRow {
+                    format: "chat".into(),
+                    base_url: String::new(),
+                    api_key_env: String::new(),
+                    key: String::new(),
+                    enabled: true,
+                };
+            }
+        } else if let Some((k, v)) = line.split_once('=')
+            && cur_name.is_some()
+        {
+            let trimmed = v.trim();
+            match k.trim() {
+                "format" => cur.format = unquote_toml(trimmed),
+                "base_url" => cur.base_url = unquote_toml(trimmed),
+                "api_key_env" => cur.api_key_env = unquote_toml(trimmed),
+                "key" => cur.key = unquote_toml(trimmed),
+                "enabled" => cur.enabled = trimmed != "false",
+                _ => {}
+            }
+        }
+    }
+    if let Some(n) = cur_name {
+        out.insert(n, cur);
+    }
+    out
+}
+
+fn providers_to_toml(map: &std::collections::BTreeMap<String, crate::db::ProviderRow>) -> String {
+    let mut out = String::new();
+    for (name, r) in map {
+        out.push_str(&format!("[{name}]\n"));
+        out.push_str(&format!("format = {}\n", quote_toml(&r.format)));
+        out.push_str(&format!("base_url = {}\n", quote_toml(&r.base_url)));
+        if !r.api_key_env.is_empty() {
+            out.push_str(&format!("api_key_env = {}\n", quote_toml(&r.api_key_env)));
+        }
+        if !r.key.is_empty() {
+            out.push_str(&format!("key = {}\n", quote_toml(&r.key)));
+        }
+        if !r.enabled {
+            out.push_str("enabled = false\n");
+        }
+        out.push('\n');
+    }
+    out
 }
 
 fn app_page(url: &str) -> bool {
@@ -50,6 +136,8 @@ struct Shell {
     nonces: u64,
     answers: u64,
     host: UnboundedSender<String>,
+    models: UnboundedSender<crate::models::FetchReq>,
+    async_tx: Option<tao::event_loop::EventLoopProxy<Ev>>,
     gui: GuiState,
     state_path: PathBuf,
     /// Where sessions start when the page names no existing folder.
@@ -111,6 +199,19 @@ impl Shell {
                 self.push(ToPage::Workspace {
                     path: self.workspace.clone(),
                 });
+                self.push(ToPage::Sessions {
+                    list: files::sessions(&self.home),
+                });
+                if let Ok(cache) = crate::db::list_model_cache(&self.home) {
+                    for (provider, models) in cache {
+                        self.push(ToPage::ProviderModels {
+                            provider,
+                            models: models.into_iter().map(crate::models::to_ui_model).collect(),
+                            error: None,
+                        });
+                    }
+                }
+                self.models.send(crate::models::FetchReq::All).ok();
             }
             FromPage::Command { id, cmd } => match cmd {
                 Command::Hello { .. } | Command::Answer { .. } => self.push(ToPage::Refused {
@@ -136,7 +237,7 @@ impl Shell {
                         workspace: existing_dir(&workspace)
                             .unwrap_or_else(|| self.workspace.clone()),
                         env: Vec::new(),
-                        cell: "os".into(),
+                        cell: "host".into(),
                         exec: false,
                     },
                 ),
@@ -161,17 +262,96 @@ impl Shell {
             }
             FromPage::Ack => self.in_flight = self.in_flight.saturating_sub(1),
             FromPage::Read { file } => {
-                let (text, error) =
-                    match files::resolve(&file, &self.home, false).and_then(|p| files::read(&p)) {
+                let (text, error) = match &file {
+                    FileRef::Home(p) if p == "config.json" => {
+                        match crate::db::get_setting(&self.home, "config") {
+                            Ok(Some(t)) => (Some(t), None),
+                            Ok(None) => match files::resolve(&file, &self.home, false)
+                                .and_then(|p| files::read(&p))
+                            {
+                                Ok(t) => (t, None),
+                                Err(e) => (None, Some(e)),
+                            },
+                            Err(e) => (None, Some(e)),
+                        }
+                    }
+                    FileRef::Home(p) if p == GUI_FILE => {
+                        match crate::db::get_setting(&self.home, "gui") {
+                            Ok(Some(t)) => (Some(t), None),
+                            Ok(None) => match files::resolve(&file, &self.home, false)
+                                .and_then(|p| files::read(&p))
+                            {
+                                Ok(t) => (t, None),
+                                Err(e) => (None, Some(e)),
+                            },
+                            Err(e) => (None, Some(e)),
+                        }
+                    }
+                    FileRef::Home(p) if p == "providers.toml" => {
+                        match crate::db::list_providers(&self.home) {
+                            Ok(map) if !map.is_empty() => (Some(providers_to_toml(&map)), None),
+                            Ok(_) => match files::resolve(&file, &self.home, false)
+                                .and_then(|p| files::read(&p))
+                            {
+                                Ok(t) => (t, None),
+                                Err(e) => (None, Some(e)),
+                            },
+                            Err(e) => (None, Some(e)),
+                        }
+                    }
+                    _ => match files::resolve(&file, &self.home, false)
+                        .and_then(|p| files::read(&p))
+                    {
                         Ok(t) => (t, None),
                         Err(e) => (None, Some(e)),
-                    };
+                    },
+                };
                 self.push(ToPage::File { file, text, error });
             }
             FromPage::Propose { file, text } => match files::resolve(&file, &self.home, true) {
                 Ok(path) => {
-                    let nonce = self.writes.propose(file.clone(), path, text, now);
-                    self.push(ToPage::Proposed { file, nonce });
+                    // Provider and key settings save immediately to the Rust DB / key store.
+                    match &file {
+                        FileRef::Home(p) if p == "providers.toml" => {
+                            let map = parse_providers_toml(&text);
+                            match crate::db::replace_providers(&self.home, &map) {
+                                Ok(()) => {
+                                    self.push(ToPage::Written { file });
+                                    self.models.send(crate::models::FetchReq::All).ok();
+                                }
+                                Err(reason) => self.push(ToPage::Refused { reason }),
+                            }
+                        }
+                        FileRef::Home(p) if p == "config.json" => {
+                            if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                                self.push(ToPage::Refused {
+                                    reason: "JSON として読めません".into(),
+                                });
+                            } else {
+                                match crate::db::set_setting(&self.home, "config", &text) {
+                                    Ok(()) => {
+                                        self.push(ToPage::Written { file });
+                                        self.models.send(crate::models::FetchReq::All).ok();
+                                    }
+                                    Err(reason) => self.push(ToPage::Refused { reason }),
+                                }
+                            }
+                        }
+                        FileRef::Home(p) if p.starts_with("keys/") => {
+                            let key_id = p.trim_start_matches("keys/").to_owned();
+                            match files::write(&path, &text) {
+                                Ok(()) => {
+                                    self.push(ToPage::Written { file });
+                                    self.models.send(crate::models::FetchReq::One(key_id)).ok();
+                                }
+                                Err(reason) => self.push(ToPage::Refused { reason }),
+                            }
+                        }
+                        _ => {
+                            let nonce = self.writes.propose(file.clone(), path, text, now);
+                            self.push(ToPage::Proposed { file, nonce });
+                        }
+                    }
                 }
                 Err(reason) => self.push(ToPage::Refused { reason }),
             },
@@ -181,9 +361,15 @@ impl Shell {
             },
             FromPage::WriteGui { text } => {
                 let file = FileRef::Home(GUI_FILE.into());
-                match files::write(&self.home.join(GUI_FILE), &text) {
-                    Ok(()) => self.push(ToPage::Written { file }),
-                    Err(reason) => self.push(ToPage::Refused { reason }),
+                if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                    self.push(ToPage::Refused {
+                        reason: "JSON として読めません".into(),
+                    });
+                } else {
+                    match crate::db::set_setting(&self.home, "gui", &text) {
+                        Ok(()) => self.push(ToPage::Written { file }),
+                        Err(reason) => self.push(ToPage::Refused { reason }),
+                    }
                 }
             }
             FromPage::Open { url } => {
@@ -194,6 +380,30 @@ impl Shell {
             FromPage::ListSessions => {
                 let list = files::sessions(&self.home);
                 self.push(ToPage::Sessions { list });
+            }
+            FromPage::FetchModels { provider } => {
+                let req = match provider {
+                    Some(p) => crate::models::FetchReq::One(p),
+                    None => crate::models::FetchReq::All,
+                };
+                self.models.send(req).ok();
+            }
+            FromPage::PickFolder { initial } => {
+                if let Some(proxy) = self.async_tx.clone() {
+                    std::thread::Builder::new()
+                        .name("log10-folder".into())
+                        .spawn(move || {
+                            let path = files::pick_folder_blocking(initial.as_deref());
+                            proxy
+                                .send_event(Ev::Models(ToPage::PickedFolder { path }))
+                                .ok();
+                        })
+                        .ok();
+                }
+            }
+            FromPage::ListDirs { path } => {
+                let (path, parent, dirs) = files::list_dirs(&path, &self.workspace);
+                self.push(ToPage::Dirs { path, parent, dirs });
             }
         }
     }
@@ -296,9 +506,14 @@ pub(crate) fn run(home: PathBuf, explicit_home: bool) -> Result<(), String> {
     let host = link::start(home.clone(), explicit_home, move |out| {
         proxy.send_event(Ev::Link(out)).ok();
     })?;
+    let proxy_models = event_loop.create_proxy();
+    let models = crate::models::start(home.clone(), move |msg| {
+        proxy_models.send_event(Ev::Models(msg)).ok();
+    })?;
     let workspace = std::env::current_dir()
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let async_tx = Some(event_loop.create_proxy());
     let mut shell = Shell {
         queue: VecDeque::new(),
         in_flight: 0,
@@ -308,6 +523,8 @@ pub(crate) fn run(home: PathBuf, explicit_home: bool) -> Result<(), String> {
         nonces: 0,
         answers: 0,
         host,
+        models,
+        async_tx,
         gui,
         state_path,
         workspace,
@@ -378,6 +595,7 @@ pub(crate) fn run(home: PathBuf, explicit_home: bool) -> Result<(), String> {
         let now = Instant::now();
         match event {
             Event::UserEvent(Ev::Page(json)) => shell.page(&json, now),
+            Event::UserEvent(Ev::Models(msg)) => shell.push(msg),
             Event::UserEvent(Ev::Link(out)) => {
                 shell.host_event(out, now);
                 if std::mem::take(&mut shell.alert) && !window.is_focused() {
@@ -423,6 +641,7 @@ mod tests {
 
     fn shell() -> (Shell, tokio::sync::mpsc::UnboundedReceiver<String>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (models, _models_rx) = tokio::sync::mpsc::unbounded_channel();
         let s = Shell {
             queue: VecDeque::new(),
             in_flight: 0,
@@ -432,6 +651,8 @@ mod tests {
             nonces: 0,
             answers: 0,
             host: tx,
+            models,
+            async_tx: None,
             gui: GuiState::default(),
             state_path: std::env::temp_dir().join("log10-gui-window-test.json"),
             workspace: "/w".into(),
@@ -465,7 +686,7 @@ mod tests {
             } => {
                 assert_eq!(
                     (workspace.as_str(), env.len(), cell.as_str(), exec),
-                    ("/w", 0, "os", false)
+                    ("/w", 0, "host", false)
                 );
             }
             other => panic!("{other:?}"),

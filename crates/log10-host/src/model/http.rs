@@ -96,10 +96,11 @@ pub(super) async fn open(
     p: &Provider,
     tls: &Arc<rustls::ClientConfig>,
     body: Vec<u8>,
+    session: Option<&str>,
     cache: &Arc<Mutex<Option<Conn>>>,
 ) -> Result<mpsc::Receiver<Item>, Error> {
     let t = target(p)?;
-    let req = request(p, &t, body)?;
+    let req = request(p, &t, body, session)?;
     if let Some(mut sender) = cache.lock().await.take()
         && let Ok(Ok(resp)) = timeout(HEADERS, sender.send_request(req.clone())).await
     {
@@ -123,7 +124,57 @@ pub(super) async fn open(
     }
 }
 
-fn request(p: &Provider, t: &Target, body: Vec<u8>) -> Result<http::Request<Full<Bytes>>, Error> {
+/// `host` is `domain` or a subdomain of it.
+fn on(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// The header a provider takes a per-conversation id in, by its host: it routes the request to
+/// the replica holding the conversation's prompt cache. OpenCode Go refuses a request without
+/// it; the others document it as optional (docs read 2026-11-18, not every one tried live).
+/// Providers that take the id in the request body are `session_key`.
+fn session_header(host: &str) -> Option<&'static str> {
+    [
+        ("opencode.ai", "x-opencode-session"),
+        ("openrouter.ai", "x-session-id"),
+        ("x.ai", "x-grok-conv-id"),
+        ("fireworks.ai", "x-session-affinity"),
+    ]
+    .into_iter()
+    .find_map(|(d, h)| on(host, d).then_some(h))
+}
+
+/// Hosts that take the conversation id as the body field `prompt_cache_key` (their prompt-caching
+/// docs: OpenAI, Together, Cerebras, Mistral, Kimi; names from the docs, none tried live).
+const KEY_HOSTS: [&str; 8] = [
+    "api.openai.com",
+    "api.together.xyz",
+    "api.together.ai",
+    "api.cerebras.ai",
+    "api.mistral.ai",
+    "api.moonshot.ai",
+    "api.moonshot.cn",
+    "api.kimi.com",
+];
+
+/// The `prompt_cache_key` value for this provider and session: the session id (capped; Cerebras
+/// refuses over 1024 characters), only for a host in `KEY_HOSTS`. The same on every request of
+/// a conversation.
+pub(super) fn session_key(p: &Provider, session: Option<&str>) -> Option<String> {
+    let s = session.filter(|s| !s.is_empty())?;
+    let t = target(p).ok()?;
+    KEY_HOSTS
+        .iter()
+        .any(|d| on(&t.host, d))
+        .then(|| s.chars().take(256).collect())
+}
+
+fn request(
+    p: &Provider,
+    t: &Target,
+    body: Vec<u8>,
+    session: Option<&str>,
+) -> Result<http::Request<Full<Bytes>>, Error> {
     let mut b = http::Request::builder()
         .method("POST")
         .uri(t.path.as_str())
@@ -143,6 +194,10 @@ fn request(p: &Provider, t: &Target, body: Vec<u8>) -> Result<http::Request<Full
     }
     if p.format == Format::Anthropic {
         b = b.header("anthropic-version", "2023-06-01");
+    }
+    if let (Some(name), Some(s)) = (session_header(&t.host), session) {
+        let v = HeaderValue::from_str(s).map_err(|_| fatal("session id is not a valid header"))?;
+        b = b.header(name, v);
     }
     b.body(Full::new(Bytes::from(body)))
         .map_err(|e| fatal(format!("request: {e}")))
@@ -305,6 +360,56 @@ async fn pump(
             Err(e) => {
                 emit(&tx, &mut first, Err(e)).await;
                 return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_session_header_goes_only_to_providers_that_take_one() {
+        let head = |url: &str, name: &str, s: Option<&str>| {
+            let p = Provider::new(Format::Chat, url, "k", "m");
+            let r = request(&p, &target(&p).unwrap(), Vec::new(), s).unwrap();
+            r.headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        let go = "https://opencode.ai/inference/go/openai/v1";
+        assert_eq!(
+            head(go, "x-opencode-session", Some("s1")).as_deref(),
+            Some("s1")
+        );
+        assert_eq!(head(go, "x-opencode-session", None), None);
+        let or = "https://openrouter.ai/api/v1";
+        assert_eq!(head(or, "x-session-id", Some("s1")).as_deref(), Some("s1"));
+        let xai = "https://api.x.ai/v1";
+        assert_eq!(
+            head(xai, "x-grok-conv-id", Some("s1")).as_deref(),
+            Some("s1")
+        );
+        let fw = "https://api.fireworks.ai/inference/v1";
+        assert_eq!(
+            head(fw, "x-session-affinity", Some("s1")).as_deref(),
+            Some("s1")
+        );
+        // Others get nothing, and a look-alike host is not a subdomain.
+        for u in [
+            "https://api.openai.com/v1",
+            "https://notopencode.ai/v1",
+            "https://evilx.ai/v1",
+        ] {
+            for n in [
+                "x-opencode-session",
+                "x-session-id",
+                "x-grok-conv-id",
+                "x-session-affinity",
+            ] {
+                assert_eq!(head(u, n, Some("s1")), None, "{u} {n}");
             }
         }
     }

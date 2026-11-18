@@ -12,6 +12,7 @@ use crate::shape::shape;
 use crate::store::Store;
 use crate::tool::{Cx, Output, Registry, Tool};
 use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use log10_kernel::attention::{Attention, Pending};
 use log10_kernel::batch;
 use log10_kernel::decide::{Decision, Verdict, strictness};
@@ -41,6 +42,8 @@ mod agents;
 pub use admit::{ATTACH_MAX, accepted};
 pub use agents::BUDGET_SPENT;
 pub(crate) mod front;
+#[cfg(test)]
+mod nested_tests;
 mod notice;
 mod review;
 
@@ -274,6 +277,9 @@ async fn run_tool(
             ..Output::ok("cancelled")
         })
 }
+
+/// Tool calls one command may have running at once (`tool` in a shell command).
+const MAX_NESTED: usize = 8;
 
 /// How long a cancelled call may take to stop by itself before the Host abandons it.
 const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1251,6 +1257,7 @@ impl<S: Store, M: Model> Host<S, M> {
             effort: c.effort.or_else(|| self.effort.clone()),
             max_output: None,
             provider: c.provider,
+            session: Some(live.id.0.clone()),
         };
         let seed = live.entries.borrow().len() as u64;
         let resolve = |b: &Blob| blobs.get(b).cloned();
@@ -1639,12 +1646,43 @@ impl<S: Store, M: Model> Host<S, M> {
             cell: live.cell.as_ref(),
             cancel: live.cancel.subscribe(),
         };
-        let mut out = run_tool(
+        let run = run_tool(
             live.cancelled(),
             tool.deadline(),
             tool.run(args.clone(), grants, cx),
-        )
-        .await;
+        );
+        // A call that touches the whole cell is a command, which may call tools itself. The core
+        // knows no tool by name: the barrier touch is what says so.
+        let command = touches
+            .iter()
+            .any(|t| t.target.0 == "cell:" && t.class == log10_proto::Class::Change);
+        let mut nested = Vec::new();
+        let mut out = if command {
+            self.serving(live, run, &mut nested).await
+        } else {
+            run.await
+        };
+        if !nested.is_empty() {
+            let mut count: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+            for (n, o) in &nested {
+                let c = count.entry(n).or_default();
+                c.0 += 1;
+                c.1 += usize::from(o.status != Outcome::Ok);
+                out.labels = out.labels.join(&o.labels);
+            }
+            let list: Vec<String> = count
+                .iter()
+                .map(|(n, (calls, failed))| match failed {
+                    0 => format!("{} ×{calls}", n.escape_default()),
+                    f => format!("{} ×{calls} ({f} failed)", n.escape_default()),
+                })
+                .collect();
+            // The audit trail: what the command called is in no other entry of the log.
+            out.model.push_str(&format!(
+                "\n[tools called from the command: {}]",
+                list.join(", ")
+            ));
+        }
         // Pure file: touches cannot trigger network egress, so they must not steal a concurrent
         // call's relayed rule digests or EXTERNAL label.
         let relayed = if touches.iter().any(|t| !t.target.0.starts_with("file:")) {
@@ -1662,6 +1700,122 @@ impl<S: Store, M: Model> Host<S, M> {
         }
         let out = shape(out, &spill_name(&live.id, &call.id), live.cell.as_ref()).await;
         (out, rules)
+    }
+
+    /// Runs `command` (a call that is a shell command in the cell) and meanwhile serves the tools
+    /// it calls with `tool`, each as [`Host::nested_call`]; `done` gets (name, output) of those
+    /// that finished. Calls still running when the command ends are dropped.
+    async fn serving(
+        &self,
+        live: &Live,
+        command: impl std::future::Future<Output = Output>,
+        done: &mut Vec<(String, Output)>,
+    ) -> Output {
+        let Ok(role) = live.config().map(|c| c.role) else {
+            return command.await;
+        };
+        let cat = self.catalog(&live.effective.borrow(), &role);
+        let mut command = std::pin::pin!(command);
+        let mut busy = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                out = &mut command => return out,
+                (k, tool, args) = live.cell.nested() => {
+                    if busy.len() >= MAX_NESTED {
+                        let e = format!("error: more than {MAX_NESTED} tool calls at once");
+                        live.cell.answer(k, e, true);
+                        continue;
+                    }
+                    let cat = &cat;
+                    busy.push(async move {
+                        let o = self.nested_call(live, cat, &tool, args).await;
+                        (k, tool, o)
+                    });
+                }
+                Some((k, tool, o)) = busy.next(), if !busy.is_empty() => {
+                    live.cell.answer(k, o.model.clone(), o.status != Outcome::Ok);
+                    done.push((tool, o));
+                }
+            }
+        }
+    }
+
+    /// A call a command made with `tool NAME ...`: resolved and gated like the model's own, but
+    /// never asked (the command is waiting), and its output goes to the command whole, not shaped.
+    async fn nested_call(&self, live: &Live, cat: &Catalog, name: &str, args: Value) -> Output {
+        let c = Call {
+            id: CallId(String::new()),
+            tool: name.to_owned(),
+            args: Json(args.to_string()),
+        };
+        // A nested call never loads a tool into the model's list: what it adds is dropped.
+        let mut loaded: Vec<String> = session::fold(&live.entries.borrow())
+            .loaded
+            .into_iter()
+            .collect();
+        let (tool, name, args, touches) = match self.prepare(&c, cat, &mut loaded) {
+            Prep::Done(o) => return o,
+            Prep::Run {
+                tool,
+                name,
+                args,
+                touches,
+            } => (tool, name, args, touches),
+        };
+        if tool.deadline().is_none() {
+            return Output::error(format!(
+                "error: `{name}` waits on a person or a child session; call it directly, not from a command"
+            ));
+        }
+        if touches.iter().any(|t| t.target.0.starts_with("cell:")) {
+            return Output::error(format!(
+                "error: `{name}` works in the cell; do it in the command itself"
+            ));
+        }
+        let mut grants = Vec::with_capacity(touches.len());
+        let mut outside = Vec::new();
+        for t in &touches {
+            match self
+                .authorize_with(live, &tool.spec().paths, &name, t, &args, None, false)
+                .await
+            {
+                Ok((g, used)) => {
+                    grants.push(g);
+                    if t.target.domain() == Domain::Outside {
+                        outside.extend(used);
+                    }
+                }
+                Err(why) => return denied(why),
+            }
+        }
+        // Like `authorize_touch`: the command's Result then carries `external` and these rules.
+        if touches.iter().any(|t| t.target.domain() == Domain::Outside) {
+            live.relayed
+                .borrow_mut()
+                .get_or_insert_with(Vec::new)
+                .extend(outside);
+        }
+        let cx = Cx {
+            session: &live.id,
+            cell: live.cell.as_ref(),
+            cancel: live.cancel.subscribe(),
+        };
+        let mut out = run_tool(
+            live.cancelled(),
+            tool.deadline(),
+            tool.run(args, grants, cx),
+        )
+        .await;
+        if out.model.len() > log10_cell::nested::MAX {
+            out.status = Outcome::Error;
+            out.model = "error: result over 1 MiB".to_owned();
+        }
+        if !out.attachments.is_empty() {
+            let n = out.attachments.len();
+            out.model
+                .push_str(&format!("\n[{n} attachment(s) not passed to the command]"));
+        }
+        out
     }
 
     async fn commit(
@@ -1849,6 +2003,23 @@ impl<S: Store, M: Model> Host<S, M> {
         args: &Value,
         by: Option<&Operator>,
     ) -> Result<(Grant, Vec<String>), String> {
+        self.authorize_with(live, paths, name, touch, args, by, true)
+            .await
+    }
+
+    /// [`Host::authorize_by`]; with `may_ask` false a touch that would need a confirmation is
+    /// refused instead (no card is made).
+    #[allow(clippy::too_many_arguments, reason = "the gate's one extra switch")]
+    async fn authorize_with(
+        &self,
+        live: &Live,
+        paths: &[String],
+        name: &str,
+        touch: &Touch,
+        args: &Value,
+        by: Option<&Operator>,
+        may_ask: bool,
+    ) -> Result<(Grant, Vec<String>), String> {
         let subject = Subject::new(
             name,
             touch,
@@ -1912,6 +2083,14 @@ impl<S: Store, M: Model> Host<S, M> {
         )
         .map_err(refused)?;
         let used = pending.verdict().used().to_vec();
+        // shortcut: nested calls never ask (a command's timeout keeps running while a person
+        // decides), upgrade when asks can be withdrawn per request
+        if !may_ask {
+            return Err(format!(
+                "denied: `{name}` on {} needs a confirmation; call it directly, not from a command",
+                touch.target.0
+            ));
+        }
         self.ask(live, cfg.approver, instance, pending, by, (name, args))
             .await
             .map(|g| (g, used))

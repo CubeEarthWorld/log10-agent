@@ -3065,6 +3065,7 @@ name = "log10-cell"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "getrandom 0.4.3",
  "ignore",
  "landlock",
  "libc",
@@ -3122,12 +3123,22 @@ dependencies = [
 name = "log10-gui"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "log10-proto",
  "log10-ui",
+ "redb",
+ "rustls",
+ "rustls-rustcrypto",
  "serde",
  "serde_json",
  "tao",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots",
  "wry",
 ]
 
@@ -3147,6 +3158,7 @@ dependencies = [
  "log10-kernel",
  "log10-proto",
  "proptest",
+ "redb",
  "rustls",
  "rustls-rustcrypto",
  "serde",
@@ -4344,6 +4356,15 @@ name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
+
+[[package]]
+name = "redb"
+version = "2.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d64e07496d293ad8ed401c4d193d5b9f0f97671fbd5bf21d691a0c7d2c53dc8"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "redox_syscall"

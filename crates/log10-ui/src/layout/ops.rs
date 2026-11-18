@@ -375,6 +375,17 @@ pub(crate) fn activate(d: &Desktop, pane: PaneId, index: usize) -> Result<Deskto
     p.active = index;
     Ok(next)
 }
+/// Activate the tab holding `view` (`Absent` when `view` is not in `d`).
+pub(crate) fn focus(d: &Desktop, view: &ViewRef) -> Result<Desktop, LayoutError> {
+    let (pane, tab) = locate(&d.root, view).ok_or(LayoutError::Absent)?;
+    activate(d, PaneId(pane as u16), tab)
+}
+/// Whether `view` is currently the active tab of its pane.
+pub(crate) fn is_active(d: &Desktop, view: &ViewRef) -> bool {
+    panes(&d.root)
+        .iter()
+        .any(|p| p.tabs.get(p.active) == Some(view))
+}
 /// New measured size and text-size factor; minima scale with `scale`. Invalid values keep the old ones.
 pub(crate) fn resize(d: &Desktop, bounds: Size, scale: f64) -> Desktop {
     let mut next = Desktop {
@@ -758,6 +769,18 @@ mod tests {
         assert_eq!(p.tabs[p.active], active);
         assert_eq!(activate(&d, PaneId(1), 9), Err(LayoutError::Shape));
         assert_eq!(activate(&d, PaneId(9), 0), Err(LayoutError::NoPane));
+    }
+    #[test]
+    fn focus_activates_an_already_open_tab() {
+        let r = reg();
+        let d = open(&desk(1280., 752.), &r, &sess(1)).unwrap();
+        let d = open(&d, &r, &sess(2)).unwrap();
+        assert!(is_active(&d, &sess(2)));
+        assert!(!is_active(&d, &sess(1)));
+        let focused = focus(&d, &sess(1)).unwrap();
+        assert!(is_active(&focused, &sess(1)));
+        assert!(!is_active(&focused, &sess(2)));
+        assert_eq!(focus(&d, &sess(9)), Err(LayoutError::Absent));
     }
     #[test]
     fn dock_zones_keep_all_views_and_never_overlap() {

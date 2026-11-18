@@ -24,6 +24,9 @@ type Seen = RefCell<HashMap<(String, String), blake3::Hash>>;
 pub const UNCHANGED: &str =
     "[unchanged since your last read with these arguments; that content is still above]";
 
+/// The one sentence the model gets about `tool` (the fixed prefix has a token budget).
+const TOOL_NOTE: &str = "your other tools are not commands, but `tool NAME key=value` (or `tool NAME '{json}'`) runs one from a command and prints its result: pipe, loop or branch on results there instead of spending a round on each";
+
 #[derive(Default)]
 pub struct Files {
     seen: Rc<Seen>,
@@ -118,11 +121,13 @@ impl Files {
         let note = log10_cell::Shell::for_cell(self.confined).note();
         let scratch =
             scratch.then_some("scratch=.log10/tmp (not part of the project; no cleanup needed)");
-        let text = match (note, scratch) {
-            (Some(n), Some(s)) => format!("{n}; {s}"),
-            (n, s) => n.map(str::to_owned).or(s.map(str::to_owned))?,
-        };
-        Some(Part::Text(format!("<shell>{text}</shell>")))
+        let tool = log10_cell::tool_command().then_some(TOOL_NOTE);
+        let text = [note, scratch, tool]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ");
+        (!text.is_empty()).then(|| Part::Text(format!("<shell>{text}</shell>")))
     }
 }
 

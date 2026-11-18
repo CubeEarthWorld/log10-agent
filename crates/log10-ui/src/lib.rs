@@ -23,6 +23,8 @@ mod theme;
 #[cfg(test)]
 mod tokens;
 #[cfg(feature = "view")]
+mod ui;
+#[cfg(feature = "view")]
 mod view;
 
 #[cfg(feature = "view")]

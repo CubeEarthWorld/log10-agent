@@ -271,6 +271,164 @@ struct ServeModel {
     cached: std::cell::RefCell<Option<(String, Rc<ConfiguredModel>)>>,
 }
 
+const BUILTIN_ENV_PROVIDERS: &[(&str, &str, &str, &str)] = &[
+    (
+        "anthropic",
+        "anthropic",
+        "https://api.anthropic.com/v1",
+        "ANTHROPIC_API_KEY",
+    ),
+    (
+        "openai",
+        "responses",
+        "https://api.openai.com/v1",
+        "OPENAI_API_KEY",
+    ),
+    (
+        "gemini",
+        "chat",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "GEMINI_API_KEY",
+    ),
+    (
+        "openrouter",
+        "chat",
+        "https://openrouter.ai/api/v1",
+        "OPENROUTER_API_KEY",
+    ),
+    (
+        "opencode",
+        "chat",
+        "https://opencode.ai/zen/v1",
+        "OPENCODE_API_KEY",
+    ),
+    (
+        "deepseek",
+        "chat",
+        "https://api.deepseek.com/v1",
+        "DEEPSEEK_API_KEY",
+    ),
+    (
+        "groq",
+        "chat",
+        "https://api.groq.com/openai/v1",
+        "GROQ_API_KEY",
+    ),
+    ("xai", "chat", "https://api.x.ai/v1", "XAI_API_KEY"),
+    (
+        "mistral",
+        "chat",
+        "https://api.mistral.ai/v1",
+        "MISTRAL_API_KEY",
+    ),
+    (
+        "together",
+        "chat",
+        "https://api.together.xyz/v1",
+        "TOGETHER_API_KEY",
+    ),
+    (
+        "fireworks",
+        "chat",
+        "https://api.fireworks.ai/inference/v1",
+        "FIREWORKS_API_KEY",
+    ),
+    (
+        "perplexity",
+        "chat",
+        "https://api.perplexity.ai",
+        "PERPLEXITY_API_KEY",
+    ),
+];
+
+fn fallback_gui_provider(
+    home: &Path,
+    settings: &log10_host::model::Settings,
+) -> Result<Provider, String> {
+    let cache = log10_host::db::list_model_cache(home).unwrap_or_default();
+    let db_providers = log10_host::db::list_providers(home).unwrap_or_default();
+    let pick_model = |prov: &str| {
+        if !settings.model.is_empty() {
+            settings.model.clone()
+        } else {
+            cache
+                .get(prov)
+                .and_then(|v| v.first())
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| "default".into())
+        }
+    };
+    if let Some(req_name) = settings.provider.as_deref() {
+        if let Some(row) = db_providers.get(req_name).filter(|r| r.enabled) {
+            return Ok(Provider {
+                cfg: ProviderConfig {
+                    format: row.format.clone(),
+                    base_url: row.base_url.clone(),
+                    model: pick_model(req_name),
+                    api_key_env: row.api_key_env.clone(),
+                },
+                effort: None,
+                home: Some(home.to_path_buf()),
+                key: (!row.key.is_empty()).then(|| row.key.clone()),
+            });
+        }
+        if !db_providers.contains_key(req_name)
+            && let Some((name, fmt, url, env_name)) = BUILTIN_ENV_PROVIDERS
+                .iter()
+                .find(|(n, _, _, e)| *n == req_name && var(e).is_some())
+        {
+            return Ok(Provider {
+                cfg: ProviderConfig {
+                    format: (*fmt).into(),
+                    base_url: (*url).into(),
+                    model: pick_model(name),
+                    api_key_env: (*env_name).into(),
+                },
+                effort: None,
+                home: Some(home.to_path_buf()),
+                key: None,
+            });
+        }
+    }
+    if let Some((name, row)) = db_providers
+        .iter()
+        .find(|(_, r)| {
+            r.enabled
+                && (!r.key.is_empty() || var(&r.api_key_env).is_some() || r.api_key_env.is_empty())
+        })
+        .or_else(|| db_providers.iter().find(|(_, r)| r.enabled))
+    {
+        return Ok(Provider {
+            cfg: ProviderConfig {
+                format: row.format.clone(),
+                base_url: row.base_url.clone(),
+                model: pick_model(name),
+                api_key_env: row.api_key_env.clone(),
+            },
+            effort: None,
+            home: Some(home.to_path_buf()),
+            key: (!row.key.is_empty()).then(|| row.key.clone()),
+        });
+    }
+    if let Some((name, fmt, url, env_name)) = BUILTIN_ENV_PROVIDERS
+        .iter()
+        .find(|(n, _, _, e)| !db_providers.get(*n).is_some_and(|r| !r.enabled) && var(e).is_some())
+    {
+        return Ok(Provider {
+            cfg: ProviderConfig {
+                format: (*fmt).into(),
+                base_url: (*url).into(),
+                model: pick_model(name),
+                api_key_env: (*env_name).into(),
+            },
+            effort: None,
+            home: Some(home.to_path_buf()),
+            key: None,
+        });
+    }
+    Err("set LOG10_PROVIDER (or configure a provider in Settings)".into())
+}
+
 impl log10_host::model::Model for ServeModel {
     async fn send(
         &self,
@@ -279,11 +437,34 @@ impl log10_host::model::Model for ServeModel {
         resolve: log10_host::model::Resolve<'_>,
     ) -> Result<tokio::sync::mpsc::Receiver<log10_host::model::Item>, log10_host::error::Error>
     {
-        let p = provider(self.model_flag.as_deref(), Some(&self.home))
-            .map_err(log10_host::error::Error::Config)?;
+        let mut eff_settings = settings.clone();
+        let p = match provider(self.model_flag.as_deref(), Some(&self.home)) {
+            Ok(p) => {
+                if let Some(req_name) = settings.provider.as_deref()
+                    && !config::load_providers(&self.home).is_ok_and(|m| m.contains_key(req_name))
+                    && let Ok(fb) = fallback_gui_provider(&self.home, settings)
+                {
+                    eff_settings.provider = None;
+                    fb
+                } else {
+                    p
+                }
+            }
+            Err(_) => {
+                let fb = fallback_gui_provider(&self.home, settings)
+                    .map_err(log10_host::error::Error::Config)?;
+                eff_settings.provider = None;
+                fb
+            }
+        };
+        let db_stamp = std::fs::metadata(self.home.join(log10_host::db::FILE))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
         let sig = format!(
-            "{}|{}|{}|{}|{:?}",
-            p.cfg.format, p.cfg.base_url, p.cfg.model, p.cfg.api_key_env, p.key
+            "{}|{}|{}|{}|{:?}|{}",
+            p.cfg.format, p.cfg.base_url, p.cfg.model, p.cfg.api_key_env, p.key, db_stamp
         );
         let m = {
             let mut slot = self.cached.borrow_mut();
@@ -297,7 +478,13 @@ impl log10_host::model::Model for ServeModel {
                 m
             }
         };
-        m.send(req, settings, resolve).await
+        m.send(req, &eff_settings, resolve).await
+    }
+
+    fn providers(&self) -> Vec<String> {
+        config::load_providers(&self.home)
+            .map(|m| m.into_keys().collect())
+            .unwrap_or_default()
     }
 }
 
@@ -701,6 +888,17 @@ fn say(out: &mut impl Write, s: String) -> Result<i32, String> {
 }
 
 fn main() -> ExitCode {
+    // Run as `tool` (a link to this program, see scripts/package.ps1): the in-cell command that
+    // calls the session's tools. Before anything else: no runtime, no home, no parsing.
+    let exe = std::env::current_exe().ok();
+    if exe
+        .as_deref()
+        .and_then(|p| p.file_stem())
+        .is_some_and(|s| s.eq_ignore_ascii_case("tool"))
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        std::process::exit(log10_cell::nested::client_main(&args));
+    }
     // The stdout lock is taken per command, never held across a runtime: the executor's tokio
     // writes stdout from blocking threads, which need that lock.
     let ran = match args::parse(std::env::args().skip(1)) {

@@ -10,8 +10,9 @@ use crate::text::{complete, cut, last_token, spans};
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
 use log10_proto::{
-    Admin, CardKind, CardView, Choice, Command, EXTERNAL, Entry, InstanceKey, InstanceView, Item,
-    Json, Mode, Outcome, Part, Scope, SessionId, Speaker, State, Topic, TurnEnd,
+    Admin, Approver, CardKind, CardView, Choice, Command, EXTERNAL, Entry, InstanceKey,
+    InstanceView, Item, Json, Mode, Outcome, Part, Scope, SessionId, Speaker, State, Topic,
+    TurnEnd,
 };
 
 #[component]
@@ -41,10 +42,20 @@ pub(super) fn SessionWindow(id: String) -> Element {
     let config = items.iter().rev().find_map(|i| match &i.entry {
         Entry::Admin(Admin::Config {
             mode,
+            approver,
             model,
             workspace,
+            effort,
+            provider,
             ..
-        }) => Some((*mode, model.clone(), workspace.clone())),
+        }) => Some((
+            *mode,
+            *approver,
+            model.clone(),
+            workspace.clone(),
+            effort.clone(),
+            provider.clone(),
+        )),
         _ => None,
     });
     let cards: Vec<CardView> =
@@ -108,14 +119,25 @@ fn ItemView(item: Item) -> Element {
                     Part::Attachment { name, .. } => text.push_str(&tf("［添付: {}］", &[name])),
                 }
             }
+            // Hide the internal LLM system context (`<env>...<tools>...`) injected at session start.
+            if matches!(&speaker, Speaker::System { from } if from == "host")
+                && text.trim_start().starts_with("<env>")
+            {
+                return rsx! {};
+            }
             let kind = if matches!(speaker, Speaker::Operator { .. }) {
                 "you"
             } else {
                 "said"
             };
             rsx! {
-                div { class: "g-item", "data-kind": kind,
-                    span { class: "meta", "{who(&speaker)}" }
+                div {
+                    class: "g-item",
+                    "data-kind": kind,
+                    aria_label: (kind == "you").then_some(t("あなた")),
+                    if kind != "you" {
+                        span { class: "meta", "{who(&speaker)}" }
+                    }
                     if kind == "you" {
                         div { class: "g-text", "{text}" }
                     } else {
@@ -133,6 +155,7 @@ fn ItemView(item: Item) -> Element {
         Entry::Fold { summary } => rsx! {
             div { class: "g-item", "data-kind": "admin", {tf("要約: {}", &[&cut(&summary, 200)])} }
         },
+        Entry::Admin(Admin::Config { .. }) => rsx! {},
         Entry::Admin(a) => {
             let line = match a {
                 Admin::Answer {
@@ -144,9 +167,6 @@ fn ItemView(item: Item) -> Element {
                     "答え: {} {} · {}",
                     &[&scope_key.tool, &choice_label(choice), &scope_label(scope)],
                 ),
-                Admin::Config { mode, model, .. } => {
-                    tf("設定: {} · {}", &[&mode_label(mode), &model])
-                }
                 other => cut(&format!("{other:?}"), 120),
             };
             rsx! { div { class: "g-item", "data-kind": "admin", "{line}" } }
@@ -154,7 +174,7 @@ fn ItemView(item: Item) -> Element {
     }
 }
 
-fn status_label(s: Option<Outcome>) -> String {
+pub(super) fn status_label(s: Option<Outcome>) -> String {
     match s {
         None => t("実行中"),
         Some(Outcome::Ok) => t("完了"),
@@ -176,12 +196,14 @@ fn ToolLine(session: String, calls: Vec<CallView>) -> Element {
     rsx! {
         div { class: "g-item", "data-kind": "tools",
             button {
-                class: "row-button",
+                class: "row-button tool-summary",
                 aria_expanded: open(),
                 "data-tone": failed.then_some("bad"),
                 onclick: move |_| open.toggle(),
-                "⋯ {tools_line(&calls)}  "
+                crate::ui::Icon { name: crate::ui::IconName::Terminal }
+                span { class: "tool-summary-text", "{tools_line(&calls)}" }
                 span { class: "meta", {tf("{}回", &[&calls.len()])} }
+                crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
             }
             if open() {
                 div { class: "tool-list",
@@ -242,11 +264,29 @@ pub(super) fn scope_label(s: Scope) -> String {
     }
 }
 
-fn mode_label(m: Mode) -> String {
+fn perm_label(m: Mode, a: Approver) -> String {
+    match (m, a) {
+        (Mode::ReadOnly, _) => t("読取"),
+        (Mode::Normal, Approver::Reviewer) => t("自動"),
+        (Mode::Normal, _) => t("確認"),
+        (Mode::Full, _) => t("フルアクセス"),
+    }
+}
+
+pub(super) fn mode_label(m: Mode) -> String {
     match m {
         Mode::ReadOnly => t("読取"),
         Mode::Normal => t("確認"),
-        Mode::Full => t("全権"),
+        Mode::Full => t("フルアクセス"),
+    }
+}
+
+pub(super) fn approver_label(a: Approver) -> String {
+    match a {
+        Approver::Human => t("人"),
+        Approver::Reviewer => t("審査役"),
+        Approver::Developer => t("開発者"),
+        Approver::None => t("なし"),
     }
 }
 
@@ -620,19 +660,31 @@ fn say(session: &SessionId, text: &str, tools: &[String]) -> Command {
 /// tools filtered as you type (↑↓, Tab or Enter, Esc closes), a recognised `/name` is blue, the
 /// left chip switches the mode, the model chip switches the model, Ctrl+. stops the turn. The IME
 /// owns every key while it composes.
+type ComposerConfig = (
+    Mode,
+    Approver,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
 #[component]
 fn Composer(
     id: String,
     tools: Vec<String>,
     running: bool,
-    config: Option<(Mode, String, String)>,
+    config: Option<ComposerConfig>,
 ) -> Element {
     let ctx = use_context::<Ctx>();
     let mut pick = use_signal(|| 0_usize);
     let mut closed = use_signal(|| false);
     let mut models = use_signal(|| false);
-    let mut model_text = use_signal(String::new);
+    let mut perms = use_signal(|| false);
+    let mut choosing_ws = use_signal(|| false);
+    let model_text = use_signal(String::new);
     let mut attached = use_signal(Vec::<(String, String, log10_proto::Blob)>::new);
+    use_hook(move || ctx.read(crate::msg::FileRef::Home("providers.toml".into())));
     let mut drafts = ctx.drafts;
     let t_ = drafts.read().get(&id).cloned().unwrap_or_default();
     let matches: Vec<String> = match last_token(&t_).strip_prefix('/') {
@@ -659,13 +711,15 @@ fn Composer(
     });
     let keys = matches.clone();
     let (stop_id, cur) = (sid.clone(), t_.clone());
-    let (mode, model, ws) = config.unwrap_or((Mode::Normal, String::new(), String::new()));
-    // The chip cycles 読取 → 確認; 全権 is chosen from the list and confirmed (ui.md §2).
-    let next_mode = match mode {
-        Mode::ReadOnly => "normal",
-        _ => "read_only",
-    };
-    let (mode_id, model_id, stop2, queue_id) = (sid.clone(), sid.clone(), sid.clone(), sid.clone());
+    let (mode, approver, model, ws, effort, provider) = config.unwrap_or((
+        Mode::Normal,
+        Approver::Human,
+        String::new(),
+        String::new(),
+        None,
+        None,
+    ));
+    let (model_id, stop2, queue_id) = (sid.clone(), sid.clone(), sid.clone());
     let pending = ctx
         .turns
         .read()
@@ -674,9 +728,69 @@ fn Composer(
         .unwrap_or_default();
     let can_edit = t_.is_empty() && attached.read().is_empty();
     let complete_first = open && !known(t_.trim().trim_start_matches('/'));
-    let ws_short = cut(ws.rsplit(['/', '\\']).next().unwrap_or(&ws), 20);
     let mut full_armed = use_signal(|| false);
+    let stopping = ctx.is_stopping(&sid);
+    let can_send = !t_.trim().is_empty() || !attached.read().is_empty();
+    let send_now = {
+        let sid = sid.clone();
+        let tools = tools.clone();
+        let value = t_.clone();
+        move |interrupt: bool| {
+            if *ctx.link.peek() != Link::Up {
+                ctx.say(t("再接続中です。下書きは残っています。"));
+                return;
+            }
+            let files = std::mem::take(&mut *attached.write());
+            let text = value.trim().to_owned();
+            if text.is_empty() && files.is_empty() {
+                return;
+            }
+            let command = if files.is_empty() {
+                say(&sid, &text, &tools)
+            } else {
+                let mut parts = Vec::new();
+                if !text.is_empty() {
+                    parts.push(Part::Text(text.clone()));
+                }
+                for (name, media, blob) in &files {
+                    parts.push(Part::Attachment {
+                        name: name.clone(),
+                        media: media.clone(),
+                        blob: *blob,
+                    });
+                }
+                Command::Submit {
+                    session: sid.clone(),
+                    parts,
+                }
+            };
+            ctx.enqueue(
+                &sid,
+                Queued {
+                    text,
+                    files,
+                    command,
+                },
+                interrupt,
+            );
+            set.call(String::new());
+        }
+    };
+    let mut send_enter = send_now.clone();
+    let mut send_click = send_now;
     rsx! {
+        if running {
+            div {
+                class: "status-line",
+                "data-phase": if stopping { "stopping" } else { "thinking" },
+                role: "status",
+                "aria-live": "polite",
+                span { class: "spinner", aria_hidden: "true" }
+                span { class: "status-text",
+                    {if stopping { t("停止中…（もう一度「止める」で画面を解放）") } else { t("応答中") }}
+                }
+            }
+        }
         div {
             class: "composer",
             title: t("ここに落とすと添付"),
@@ -763,25 +877,8 @@ fn Composer(
                                     if let Some(c) = keys.get(sel) {
                                         set.call(complete(&t_, c));
                                     }
-                                } else if *ctx.link.peek() != Link::Up {
-                                    ctx.say(t("再接続中です。下書きは残っています。"));
-                                } else if !t_.trim().is_empty() || !attached.read().is_empty() {
-                                    let files = std::mem::take(&mut *attached.write());
-                            let text = t_.trim().to_owned();
-                            let command = if files.is_empty() {
-                                say(&sid, &text, &tools)
-                            } else {
-                                let mut parts = Vec::new();
-                                if !text.is_empty() {
-                                    parts.push(Part::Text(text.clone()));
-                                }
-                                for (name, media, blob) in &files {
-                                    parts.push(Part::Attachment { name: name.clone(), media: media.clone(), blob: *blob });
-                                }
-                                Command::Submit { session: sid.clone(), parts }
-                            };
-                            ctx.enqueue(&sid, Queued { text, files, command }, ctrl);
-                            set.call(String::new());
+                                } else {
+                                    send_enter(ctrl);
                                 }
                             }
                             _ => {}
@@ -832,76 +929,759 @@ fn Composer(
                 }
             }
             div { class: "composer-bottom",
-                label { class: "chip", title: t("ファイルを添付"),
-                    {t("添付")}
+                label { class: "icon-btn composer-attach", title: t("ファイルを添付"), aria_label: t("ファイルを添付"),
+                    crate::ui::Icon { name: crate::ui::IconName::Plus }
                     input {
                         r#type: "file",
                         multiple: true,
-                        style: "display:none",
                         onchange: move |e| attach_files(ctx, attached, e.files()),
                     }
                 }
                 button {
-                    class: "chip-choice",
-                    "data-tone": (mode == Mode::Full).then_some("bad"),
-                    title: t("押すとモードを回す（読取 → 確認）"),
-                    onclick: move |_| ctx.front(&mode_id, format!("/mode {next_mode}")),
-                    "{mode_label(mode)}"
-                }
-                button {
-                    class: "chip",
+                    class: "chip chip-select",
                     aria_expanded: models(),
-                    onclick: move |_| models.toggle(),
-                    {if model.is_empty() { t("モデル") } else { model.clone() }}
+                    onclick: move |_| {
+                        perms.set(false);
+                        choosing_ws.set(false);
+                        models.toggle();
+                    },
+                    {
+                        let m_label = match (&provider, model.is_empty()) {
+                            (_, true) => t("モデル"),
+                            (Some(p), false) => format!("{p} / {model}"),
+                            (None, false) => model.clone(),
+                        };
+                        let e_label = effort.clone().unwrap_or_else(|| t("既定"));
+                        rsx! {
+                            span { "{m_label} · {e_label}" }
+                            crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
+                        }
+                    }
                 }
-                if !ws.is_empty() {
-                    span { class: "chip", title: "{ws}", "{ws_short}" }
+                {
+                    let eff_ws = if ws.is_empty() {
+                        ctx.workspace.read().clone()
+                    } else {
+                        ws.clone()
+                    };
+                    let eff_ws_label = if eff_ws.is_empty() {
+                        t("プロジェクトを選択")
+                    } else {
+                        cut(
+                            eff_ws
+                                .rsplit(['/', '\\'])
+                                .find(|s| !s.is_empty())
+                                .unwrap_or(&eff_ws),
+                            20,
+                        )
+                    };
+                    rsx! {
+                        button {
+                            class: "chip chip-select",
+                            title: "{eff_ws}",
+                            aria_expanded: choosing_ws(),
+                            onclick: move |_| {
+                                models.set(false);
+                                perms.set(false);
+                                choosing_ws.toggle();
+                            },
+                            crate::ui::Icon { name: crate::ui::IconName::Folder }
+                            span { "{eff_ws_label}" }
+                            crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
+                        }
+                    }
                 }
                 span { class: "spacer" }
+                button {
+                    class: "chip-choice chip-select",
+                    "data-tone": (mode == Mode::Full).then_some("bad"),
+                    aria_expanded: perms(),
+                    onclick: move |_| {
+                        models.set(false);
+                        choosing_ws.set(false);
+                        perms.toggle();
+                    },
+                    crate::ui::Icon { name: crate::ui::IconName::Lock }
+                    "{perm_label(mode, approver)}"
+                    crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
+                }
                 if running {
                     button {
-                        class: "btn stop-button",
+                        class: "row-button stop-button",
+                        r#type: "button",
+                        title: tf("止める（{}）", &[&ctx.prefs.read().key("stop")]),
                         onclick: move |_| {
                             ctx.stop(&stop2);
                         },
-                        {tf("止める（{}）", &[&ctx.prefs.read().key("stop")])}
+                        crate::ui::Icon { name: crate::ui::IconName::Stop }
+                        {if stopping { t("強制終了") } else { t("止める") }}
+                    }
+                }
+                if !running || can_send {
+                    crate::ui::IconButton {
+                        icon: crate::ui::IconName::Send,
+                        label: t("送信"),
+                        primary: true,
+                        disabled: !can_send || !ctx.up(),
+                        onclick: move |_| send_click(false),
+                    }
+                }
+            }
+            if perms() {
+                div {
+                    class: "menu-backdrop",
+                    onclick: move |_| {
+                        perms.set(false);
+                        full_armed.set(false);
+                    },
+                }
+                div { class: "composer-picker", role: "dialog",
+                    div { class: "actions",
+                        button {
+                            class: "chip-choice",
+                            "aria-pressed": mode == Mode::ReadOnly,
+                            onclick: {
+                                let id = sid.clone();
+                                move |_| {
+                                    ctx.front(&id, "/mode read_only".into());
+                                    perms.set(false);
+                                }
+                            },
+                            {t("読取")}
+                        }
+                        button {
+                            class: "chip-choice",
+                            "aria-pressed": mode == Mode::Normal && approver != Approver::Reviewer,
+                            onclick: {
+                                let id = sid.clone();
+                                move |_| {
+                                    ctx.front(&id, "/approver human".into());
+                                    ctx.front(&id, "/mode normal".into());
+                                    perms.set(false);
+                                }
+                            },
+                            {t("確認")}
+                        }
+                        button {
+                            class: "chip-choice",
+                            "aria-pressed": mode == Mode::Normal && approver == Approver::Reviewer,
+                            onclick: {
+                                let id = sid.clone();
+                                move |_| {
+                                    ctx.front(&id, "/approver reviewer".into());
+                                    ctx.front(&id, "/mode normal".into());
+                                    perms.set(false);
+                                }
+                            },
+                            {t("自動")}
+                        }
+                        button {
+                            class: "btn",
+                            "data-tone": "bad",
+                            onclick: {
+                                let id = sid.clone();
+                                move |_| {
+                                    if full_armed() {
+                                        ctx.front(&id, "/mode full".into());
+                                        perms.set(false);
+                                        full_armed.set(false);
+                                    } else {
+                                        full_armed.set(true);
+                                    }
+                                }
+                            },
+                            if full_armed() { {t("もう一度押すとフルアクセスになる")} } else { {t("フルアクセス")} }
+                        }
                     }
                 }
             }
             if models() {
+                div {
+                    class: "menu-backdrop",
+                    onclick: move |_| {
+                        models.set(false);
+                        full_armed.set(false);
+                    },
+                }
                 div { class: "composer-picker", role: "dialog",
-                    input {
-                        class: "field-input",
-                        aria_label: t("モデルの名前"),
-                        placeholder: t("モデルの名前を入れて Enter"),
-                        value: "{model_text}",
-                        oninput: move |e| model_text.set(e.value()),
-                        onkeydown: move |e: KeyboardEvent| {
-                            if e.key() == Key::Enter && !e.is_composing() && !model_text().trim().is_empty() {
-                                ctx.front(&model_id, format!("/model {}", model_text().trim()));
-                                models.set(false);
-                            }
-                        },
-                    }
-                    button {
-                        class: "btn",
-                        "data-tone": "bad",
-                        onclick: {
-                            let id = sid.clone();
-                            move |_| {
-                                if full_armed() {
-                                    ctx.front(&id, "/mode full".into());
+                    {
+                        let pick_id = sid.clone();
+                        let enter_id = model_id.clone();
+                        let effort_id = sid.clone();
+                        let full_id = sid.clone();
+                        let enter_prov = provider.clone();
+                        rsx! {
+                            ModelPickerBody {
+                                model_text,
+                                effort: effort.clone(),
+                                full_armed,
+                                on_pick: move |(mid, prov): (String, Option<String>)| {
+                                    let p_cmd = prov.as_deref().unwrap_or("default");
+                                    ctx.front(&pick_id, format!("/provider {p_cmd}"));
+                                    ctx.front(&pick_id, format!("/model {mid}"));
+                                    let mut p = ctx.prefs.peek().clone();
+                                    p.remember_model(&mid, prov.as_deref());
+                                    ctx.set_prefs(p);
                                     models.set(false);
-                                    full_armed.set(false);
-                                } else {
-                                    full_armed.set(true);
-                                }
+                                },
+                                on_enter_raw: move |mid: String| {
+                                    ctx.front(&enter_id, format!("/model {mid}"));
+                                    let mut p = ctx.prefs.peek().clone();
+                                    p.remember_model(&mid, enter_prov.as_deref());
+                                    ctx.set_prefs(p);
+                                    models.set(false);
+                                },
+                                on_effort: move |lvl: &'static str| {
+                                    ctx.front(&effort_id, format!("/effort {lvl}"));
+                                },
+                                on_full: move |_| {
+                                    ctx.front(&full_id, "/mode full".into());
+                                    models.set(false);
+                                },
                             }
-                        },
-                        if full_armed() { {t("もう一度押すと全権になる")} } else { {t("全権にする")} }
+                        }
                     }
                 }
             }
+            if choosing_ws() {
+                super::desk::WorkspaceChooser {
+                    recent: ctx.prefs.read().workspaces.clone(),
+                    upward: true,
+                    switch_session: true,
+                    done: move |_| choosing_ws.set(false),
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ModelPickerBody(
+    model_text: Signal<String>,
+    effort: Option<String>,
+    mut full_armed: Signal<bool>,
+    on_pick: EventHandler<(String, Option<String>)>,
+    on_enter_raw: EventHandler<String>,
+    on_effort: EventHandler<&'static str>,
+    on_full: EventHandler<()>,
+) -> Element {
+    let ctx = use_context::<Ctx>();
+    let needle = model_text().trim().to_lowercase();
+    let prefs = ctx.prefs.read().clone();
+    let prov_text = ctx
+        .files
+        .read()
+        .get(&crate::msg::FileRef::Home("providers.toml".into()))
+        .and_then(|f| f.text.clone())
+        .unwrap_or_default();
+    let parsed_providers = super::settings::parse_providers(&prov_text);
+    let provider_active = |prov: Option<&str>| match prov {
+        None => true,
+        Some(p) => parsed_providers
+            .iter()
+            .find(|x| x.name == p)
+            .is_none_or(|x| x.enabled),
+    };
+    let all_models = super::settings::effective_models(&ctx, None);
+    let recent: Vec<_> = prefs
+        .recent_models
+        .iter()
+        .take(10)
+        .filter(|m| provider_active(m.provider.as_deref()))
+        .filter(|m| {
+            needle.is_empty()
+                || m.id.to_lowercase().contains(&needle)
+                || m.provider
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&needle)
+        })
+        .cloned()
+        .collect();
+    let available: Vec<_> = all_models
+        .iter()
+        .filter(|m| m.enabled)
+        .filter(|m| {
+            needle.is_empty()
+                || m.id.to_lowercase().contains(&needle)
+                || m.label
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&needle)
+                || m.provider
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&needle)
+        })
+        .take(100)
+        .cloned()
+        .collect();
+    let is_loading = !ctx.catalog_loading.read().is_empty();
+    rsx! {
+        div { class: "composer-search",
+            input {
+                class: "field-input",
+                aria_label: t("モデルの絞り込み・名前入力"),
+                placeholder: t("モデルを絞り込む、または手動追加して Enter"),
+                value: "{model_text}",
+                oninput: move |e| model_text.set(e.value()),
+                onkeydown: move |e: KeyboardEvent| {
+                    if e.key() == Key::Enter && !e.is_composing() && !model_text().trim().is_empty() {
+                        on_enter_raw.call(model_text().trim().to_owned());
+                    }
+                },
+            }
+            button {
+                class: "btn",
+                disabled: is_loading,
+                onclick: move |_| ctx.refresh_models(None),
+                {t("再取得")}
+            }
+        }
+        if is_loading {
+            p { class: "meta", {t("モデル一覧を取得中…")} }
+        }
+        if !recent.is_empty() {
+            p { class: "meta", {t("最近使ったモデル（最大 10 件）")} }
+            div { class: "tool-list", role: "listbox",
+                for (idx, m) in recent.into_iter().enumerate() {
+                    {
+                        let meta_info = all_models
+                            .iter()
+                            .find(|x| x.id == m.id && x.provider == m.provider)
+                            .map(|x| super::settings::model_badges(x.context_window, x.reasoning, x.vision))
+                            .unwrap_or_default();
+                        let mid = m.id.clone();
+                        let prov = m.provider.clone();
+                        rsx! {
+                            button {
+                                key: "r-{idx}-{m.id}",
+                                class: "tool-item",
+                                role: "option",
+                                onclick: move |_| on_pick.call((mid.clone(), prov.clone())),
+                                span { class: "meta", {m.provider.clone().unwrap_or_else(|| t("既定"))} }
+                                code { "{m.id}" }
+                                if !meta_info.is_empty() {
+                                    span { class: "meta", "{meta_info}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !available.is_empty() {
+            p { class: "meta", {t("利用可能なモデル")} }
+            div { class: "tool-list", role: "listbox",
+                for (idx, m) in available.into_iter().enumerate() {
+                    {
+                        let badges = super::settings::model_badges(m.context_window, m.reasoning, m.vision);
+                        let mid = m.id.clone();
+                        let prov = m.provider.clone();
+                        rsx! {
+                            button {
+                                key: "a-{idx}-{m.id}",
+                                class: "tool-item",
+                                role: "option",
+                                onclick: move |_| on_pick.call((mid.clone(), prov.clone())),
+                                span { class: "meta", {m.provider.clone().unwrap_or_else(|| t("既定"))} }
+                                code { "{m.id}" }
+                                if !badges.is_empty() {
+                                    span { class: "meta", "{badges}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        div { class: "actions",
+            for lvl in ["default", "low", "medium", "high", "off"] {
+                button {
+                    key: "{lvl}",
+                    class: "chip-choice",
+                    "aria-pressed": if lvl == "default" { effort.is_none() } else { effort.as_deref() == Some(lvl) },
+                    onclick: move |_| on_effort.call(lvl),
+                    {if lvl == "default" { t("Effort: 既定") } else { lvl.to_owned() }}
+                }
+            }
+        }
+        button {
+            class: "btn",
+            "data-tone": "bad",
+            onclick: move |_| {
+                if full_armed() {
+                    on_full.call(());
+                    full_armed.set(false);
+                } else {
+                    full_armed.set(true);
+                }
+            },
+            if full_armed() { {t("もう一度押すと全権になる")} } else { {t("全権にする")} }
+        }
+    }
+}
+
+/// Always-visible composer for a blank/new session (Claude/Gemini/ChatGPT style).
+#[component]
+pub(super) fn NewSessionComposer() -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut text = use_signal(String::new);
+    let mut models = use_signal(|| false);
+    let model_text = use_signal(String::new);
+    let mut chosen_provider = use_signal(|| None::<String>);
+    let mut chosen_model = use_signal(String::new);
+    let mut chosen_effort = use_signal(|| None::<String>);
+    let mut chosen_mode = use_signal(|| Mode::Normal);
+    let mut chosen_approver = use_signal(|| Approver::Human);
+    let mut perms = use_signal(|| false);
+    let mut choosing_ws = use_signal(|| false);
+    let mut full_armed = use_signal(|| false);
+    let mut attached = use_signal(Vec::<(String, String, log10_proto::Blob)>::new);
+    use_hook(move || ctx.read(crate::msg::FileRef::Home("providers.toml".into())));
+    let can_send = !text().trim().is_empty() || !attached.read().is_empty();
+    let ws = ctx.workspace.read().clone();
+    let ws_short = cut(
+        ws.rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or(&ws),
+        20,
+    );
+    let prefs = ctx.prefs.read().clone();
+    let available = super::settings::effective_models(&ctx, None);
+    let default_pick = prefs
+        .recent_models
+        .iter()
+        .find(|r| {
+            r.provider.as_deref().is_none_or(|p| {
+                available
+                    .iter()
+                    .any(|m| m.enabled && m.provider.as_deref() == Some(p))
+            })
+        })
+        .map(|r| (r.id.clone(), r.provider.clone()))
+        .or_else(|| {
+            available
+                .iter()
+                .find(|m| m.enabled)
+                .map(|m| (m.id.clone(), m.provider.clone()))
+        });
+    let default_for_send = default_pick.clone();
+    let send_now = move || {
+        if *ctx.link.peek() != Link::Up {
+            ctx.say(t("再接続中です。下書きは残っています。"));
+            return;
+        }
+        let body = text().trim().to_owned();
+        let files = std::mem::take(&mut *attached.write());
+        if body.is_empty() && files.is_empty() {
+            return;
+        }
+        let eff_model = if !chosen_model().is_empty() {
+            chosen_model()
+        } else {
+            default_for_send
+                .as_ref()
+                .map(|(m, _)| m.clone())
+                .unwrap_or_default()
+        };
+        let eff_provider = if !chosen_model().is_empty() {
+            chosen_provider()
+        } else {
+            chosen_provider().or_else(|| default_for_send.as_ref().and_then(|(_, p)| p.clone()))
+        };
+        let mut queue = Vec::new();
+        if let Some(p) = eff_provider {
+            let cmd = format!("/provider {p}");
+            queue.push(Queued {
+                text: cmd.clone(),
+                files: Vec::new(),
+                command: Command::Submit {
+                    session: SessionId(String::new()),
+                    parts: vec![Part::Text(cmd)],
+                },
+            });
+        }
+        if let Some(e) = chosen_effort() {
+            let cmd = format!("/effort {e}");
+            queue.push(Queued {
+                text: cmd.clone(),
+                files: Vec::new(),
+                command: Command::Submit {
+                    session: SessionId(String::new()),
+                    parts: vec![Part::Text(cmd)],
+                },
+            });
+        }
+        let mut parts = Vec::new();
+        if !body.is_empty() {
+            parts.push(Part::Text(body.clone()));
+        }
+        for (name, media, blob) in &files {
+            parts.push(Part::Attachment {
+                name: name.clone(),
+                media: media.clone(),
+                blob: *blob,
+            });
+        }
+        queue.push(Queued {
+            text: body,
+            files,
+            command: Command::Submit {
+                session: SessionId(String::new()),
+                parts,
+            },
+        });
+        ctx.new_session_with(
+            eff_model,
+            Some(chosen_mode()),
+            Some(chosen_approver()),
+            queue,
+        );
+        text.set(String::new());
+    };
+    let mut send_enter = send_now.clone();
+    let mut send_click = send_now;
+    let (disp_prov, disp_model) = if chosen_model().is_empty() {
+        default_pick
+            .as_ref()
+            .map_or((chosen_provider(), String::new()), |(m, p)| {
+                (p.clone(), m.clone())
+            })
+    } else {
+        (chosen_provider(), chosen_model())
+    };
+    let m_label = match (disp_prov, disp_model.is_empty()) {
+        (_, true) => t("モデル"),
+        (Some(p), false) => format!("{p} / {disp_model}"),
+        (None, false) => disp_model,
+    };
+    let e_label = chosen_effort().unwrap_or_else(|| t("既定"));
+    let recent_ws = prefs.workspaces.clone();
+    let ws_label = if ws.is_empty() {
+        t("プロジェクトを選択")
+    } else {
+        ws_short.clone()
+    };
+    rsx! {
+        div { class: "conversation new-session-empty",
+            div { class: "welcome-hero",
+                div { class: "welcome-icon",
+                    crate::ui::Icon { name: crate::ui::IconName::Sparkles }
+                }
+                h1 { class: "welcome-title", {t("何をお手伝いしましょうか？")} }
+                p { class: "welcome-sub", {t("コードの調査・編集・コマンド実行まで、プロジェクトを選んでそのまま話しかけられます。")} }
+            }
+            div {
+                class: "composer",
+                title: t("ここに落とすと添付"),
+                ondragover: move |e| e.prevent_default(),
+                ondrop: move |e| {
+                    e.prevent_default();
+                    attach_files(ctx, attached, e.files());
+                },
+                onpaste: move |e| {
+                    let files = pasted_files(&e);
+                    if !files.is_empty() {
+                        e.prevent_default();
+                        attach_files(ctx, attached, files);
+                    }
+                },
+                div { class: "g-field",
+                    textarea {
+                        rows: 3,
+                        aria_label: t("メッセージ"),
+                        placeholder: t("メッセージ（/ で道具）"),
+                        value: "{text}",
+                        oninput: move |e| text.set(e.value()),
+                        onkeydown: move |e: KeyboardEvent| {
+                            if e.is_composing() {
+                                return;
+                            }
+                            if e.key() == Key::Enter && !e.modifiers().shift() {
+                                e.prevent_default();
+                                send_enter();
+                            }
+                        },
+                    }
+                }
+                if !attached.read().is_empty() {
+                    div { class: "composer-bottom",
+                        for (i, (name, _, _)) in attached.read().iter().enumerate() {
+                            button {
+                                key: "{i}-{name}",
+                                class: "chip",
+                                title: t("クリックで添付を外す"),
+                                onclick: move |_| { attached.write().remove(i); },
+                                "{name} ×"
+                            }
+                        }
+                    }
+                }
+                div { class: "composer-bottom",
+                    label { class: "icon-btn composer-attach", title: t("ファイルを添付"), aria_label: t("ファイルを添付"),
+                        crate::ui::Icon { name: crate::ui::IconName::Plus }
+                        input {
+                            r#type: "file",
+                            multiple: true,
+                            onchange: move |e| attach_files(ctx, attached, e.files()),
+                        }
+                    }
+                    button {
+                        class: "chip chip-select",
+                        aria_expanded: models(),
+                        onclick: move |_| {
+                            perms.set(false);
+                            choosing_ws.set(false);
+                            models.toggle();
+                        },
+                        span { "{m_label} · {e_label}" }
+                        crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
+                    }
+                    button {
+                        class: "chip chip-select",
+                        title: "{ws}",
+                        aria_expanded: choosing_ws(),
+                        onclick: move |_| {
+                            models.set(false);
+                            perms.set(false);
+                            choosing_ws.toggle();
+                        },
+                        crate::ui::Icon { name: crate::ui::IconName::Folder }
+                        span { "{ws_label}" }
+                        crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
+                    }
+                    span { class: "spacer" }
+                    button {
+                        class: "chip-choice chip-select",
+                        "data-tone": (chosen_mode() == Mode::Full).then_some("bad"),
+                        aria_expanded: perms(),
+                        onclick: move |_| {
+                            models.set(false);
+                            choosing_ws.set(false);
+                            perms.toggle();
+                        },
+                        crate::ui::Icon { name: crate::ui::IconName::Lock }
+                        "{perm_label(chosen_mode(), chosen_approver())}"
+                        crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
+                    }
+                    crate::ui::IconButton {
+                        icon: crate::ui::IconName::Send,
+                        label: t("送信"),
+                        primary: true,
+                        disabled: !can_send || !ctx.up(),
+                        onclick: move |_| send_click(),
+                    }
+                }
+                if perms() {
+                    div {
+                        class: "menu-backdrop",
+                        onclick: move |_| {
+                            perms.set(false);
+                            full_armed.set(false);
+                        },
+                    }
+                    div { class: "composer-picker", role: "dialog",
+                        div { class: "actions",
+                            button {
+                                class: "chip-choice",
+                                "aria-pressed": chosen_mode() == Mode::ReadOnly,
+                                onclick: move |_| {
+                                    chosen_mode.set(Mode::ReadOnly);
+                                    chosen_approver.set(Approver::Human);
+                                    perms.set(false);
+                                },
+                                {t("読取")}
+                            }
+                            button {
+                                class: "chip-choice",
+                                "aria-pressed": chosen_mode() == Mode::Normal && chosen_approver() != Approver::Reviewer,
+                                onclick: move |_| {
+                                    chosen_mode.set(Mode::Normal);
+                                    chosen_approver.set(Approver::Human);
+                                    perms.set(false);
+                                },
+                                {t("確認")}
+                            }
+                            button {
+                                class: "chip-choice",
+                                "aria-pressed": chosen_mode() == Mode::Normal && chosen_approver() == Approver::Reviewer,
+                                onclick: move |_| {
+                                    chosen_mode.set(Mode::Normal);
+                                    chosen_approver.set(Approver::Reviewer);
+                                    perms.set(false);
+                                },
+                                {t("自動")}
+                            }
+                            button {
+                                class: "btn",
+                                "data-tone": "bad",
+                                onclick: move |_| {
+                                    if full_armed() {
+                                        chosen_mode.set(Mode::Full);
+                                        chosen_approver.set(Approver::Human);
+                                        perms.set(false);
+                                        full_armed.set(false);
+                                    } else {
+                                        full_armed.set(true);
+                                    }
+                                },
+                                if full_armed() { {t("もう一度押すとフルアクセスになる")} } else { {t("フルアクセス")} }
+                            }
+                        }
+                    }
+                }
+            if models() {
+                div {
+                    class: "menu-backdrop",
+                    onclick: move |_| {
+                        models.set(false);
+                        full_armed.set(false);
+                    },
+                }
+                div { class: "composer-picker", role: "dialog",
+                    ModelPickerBody {
+                        model_text,
+                        effort: chosen_effort(),
+                        full_armed,
+                        on_pick: move |(mid, prov): (String, Option<String>)| {
+                            chosen_provider.set(prov.clone());
+                            chosen_model.set(mid.clone());
+                            let mut p = ctx.prefs.peek().clone();
+                            p.remember_model(&mid, prov.as_deref());
+                            ctx.set_prefs(p);
+                            models.set(false);
+                        },
+                        on_enter_raw: move |mid: String| {
+                            chosen_model.set(mid.clone());
+                            let mut p = ctx.prefs.peek().clone();
+                            p.remember_model(&mid, chosen_provider().as_deref());
+                            ctx.set_prefs(p);
+                            models.set(false);
+                        },
+                        on_effort: move |lvl: &'static str| {
+                            chosen_effort.set((lvl != "default").then(|| lvl.to_owned()));
+                        },
+                        on_full: move |_| {
+                            chosen_mode.set(Mode::Full);
+                            chosen_approver.set(Approver::Human);
+                            models.set(false);
+                        },
+                    }
+                }
+            }
+            if choosing_ws() {
+                super::desk::WorkspaceChooser {
+                    recent: recent_ws,
+                    upward: true,
+                    switch_session: false,
+                    done: move |_| choosing_ws.set(false),
+                }
+            }
+        }
         }
     }
 }

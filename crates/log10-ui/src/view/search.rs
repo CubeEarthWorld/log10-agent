@@ -53,10 +53,21 @@ pub(super) fn Search() -> Element {
         }
     }
     for s in ctx.sessions.read().iter() {
-        if (needle.is_empty() || s.id.to_lowercase().contains(&needle))
+        if (needle.is_empty()
+            || s.title.to_lowercase().contains(&needle)
+            || s.id.to_lowercase().contains(&needle))
             && !hits.iter().any(|(h, _)| *h == s.id)
         {
-            hits.push((s.id.clone(), t("保存されたセッション")));
+            let sub = if s.workspace.is_empty() {
+                t("保存されたセッション")
+            } else {
+                s.workspace
+                    .rsplit(['/', '\\'])
+                    .find(|p| !p.is_empty())
+                    .unwrap_or(&s.workspace)
+                    .to_owned()
+            };
+            hits.push((s.id.clone(), sub));
         }
     }
     hits.truncate(50);
@@ -68,8 +79,12 @@ pub(super) fn Search() -> Element {
         overlay.set(Overlay::None);
     };
     rsx! {
-        div { class: "approval-modal", onclick: move |_| overlay.set(Overlay::None),
-            div { class: "approval-dock g-search", role: "dialog", aria_label: t("検索"), onclick: move |e| e.stop_propagation(),
+        crate::ui::Modal {
+            title: t("検索"),
+            kind: "palette",
+            close_label: t("閉じる"),
+            onclose: move |_| overlay.set(Overlay::None),
+            div { class: "palette",
                 input {
                     class: "field-input",
                     autofocus: true,
@@ -98,20 +113,25 @@ pub(super) fn Search() -> Element {
                     },
                 }
                 p { class: "meta", {tf("{} 件", &[&hits.len()])} }
-                div { class: "tool-list", role: "listbox",
+                div { class: "palette-list", role: "listbox",
                     for (i , (id , what)) in hits.into_iter().enumerate() {
-                        button {
-                            key: "{id}",
-                            class: "tool-item",
-                            role: "option",
-                            aria_selected: i == sel(),
-                            "aria-current": i == sel(),
-                            onclick: {
-                                let id = id.clone();
-                                move |_| go(id.clone())
-                            },
-                            code { "{cut(&id, 24)}" }
-                            span { class: "meta", "{what}" }
+                        {
+                            let title_text = super::desk::session_title(&ctx, &id);
+                            rsx! {
+                                button {
+                                    key: "{id}",
+                                    class: "palette-item",
+                                    role: "option",
+                                    aria_selected: i == sel(),
+                                    "aria-current": i == sel(),
+                                    onclick: {
+                                        let id = id.clone();
+                                        move |_| go(id.clone())
+                                    },
+                                    span { class: "palette-title", "{cut(&title_text, 36)}" }
+                                    span { class: "meta", "{what}" }
+                                }
+                            }
                         }
                     }
                 }

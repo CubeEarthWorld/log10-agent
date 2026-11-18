@@ -3,7 +3,7 @@
 //! commands. Nothing here computes Host state.
 use crate::contrib::{COMMAND, SESSION, VIEWER, view_decls};
 use crate::layout::{self, Desktop, Size, ViewRef};
-use crate::msg::{FileRef, FromPage, Link, SessionMeta, ToPage};
+use crate::msg::{DiscoveredModel, FileRef, FromPage, Link, SessionMeta, ToPage};
 use crate::prefs::{self, Prefs, t};
 use crate::store::{Effect, Slot, topic_of};
 use dioxus::prelude::*;
@@ -144,7 +144,7 @@ pub(crate) enum Overlay {
 }
 
 #[derive(Clone)]
-struct Queued {
+pub(crate) struct Queued {
     text: String,
     files: Vec<(String, String, log10_proto::Blob)>,
     command: Command,
@@ -156,6 +156,13 @@ struct Turns {
     pending: VecDeque<Queued>,
     /// Cancel was sent and the turn has not ended yet.
     stopping: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DirListing {
+    pub path: String,
+    pub parent: Option<String>,
+    pub dirs: Vec<String>,
 }
 
 /// Shared by every window. All fields are signals, so the context is `Copy`.
@@ -174,6 +181,13 @@ pub(crate) struct Ctx {
     pub prefs: Signal<Prefs>,
     pub files: Signal<HashMap<FileRef, FileView>>,
     pub sessions: Signal<Vec<SessionMeta>>,
+    /// Automatically discovered model catalogs per provider.
+    pub catalog: Signal<BTreeMap<String, Vec<DiscoveredModel>>>,
+    pub catalog_errors: Signal<BTreeMap<String, String>>,
+    pub catalog_loading: Signal<HashSet<String>>,
+    pub dir_listing: Signal<Option<DirListing>>,
+    pub pending_ws_switch: Signal<bool>,
+    pub sidebar_collapsed: Signal<bool>,
     /// The field new sessions start in.
     pub workspace: Signal<String>,
     pub overlay: Signal<Overlay>,
@@ -234,6 +248,11 @@ impl Ctx {
             s.stopping = false;
         }
         self.next_turn(session);
+    }
+
+    /// Whether the first Cancel has been sent for this session and we're waiting for the Host.
+    pub fn is_stopping(&self, session: &SessionId) -> bool {
+        self.turns.read().get(session).is_some_and(|s| s.stopping)
     }
 
     /// Stop: the first press asks the Host to cancel; a second press while the Host has not
@@ -324,7 +343,15 @@ impl Ctx {
     }
 
     pub fn open_view(self, view: ViewRef) {
-        match layout::open(&self.desk.peek(), &view_decls(), &view) {
+        let res = {
+            let cur = self.desk.peek();
+            match layout::open(&cur, &view_decls(), &view) {
+                Ok(d) => Ok(d),
+                Err(layout::LayoutError::Present) => layout::focus(&cur, &view),
+                Err(e) => Err(e),
+            }
+        };
+        match res {
             Ok(d) => self.set_desk(d),
             Err(e) => self.say(format!("{}: {e:?}", t("窓を開けません"))),
         }
@@ -342,6 +369,33 @@ impl Ctx {
             contrib: COMMAND,
             key: None,
         });
+    }
+
+    pub fn toggle_command(self) {
+        let is_open = self
+            .desk
+            .peek()
+            .views()
+            .iter()
+            .any(|v| v.contrib == COMMAND);
+        if is_open {
+            let res = {
+                let cur = self.desk.peek();
+                layout::close(
+                    &cur,
+                    &view_decls(),
+                    &ViewRef {
+                        contrib: COMMAND,
+                        key: None,
+                    },
+                )
+            };
+            if let Ok(next) = res {
+                self.set_desk(next);
+            }
+        } else {
+            self.open_command();
+        }
     }
 
     /// Opens a viewer tab (the same content reuses its tab).
@@ -368,6 +422,88 @@ impl Ctx {
         post(&FromPage::Read { file });
     }
 
+    pub fn refresh_models(mut self, provider: Option<String>) {
+        match &provider {
+            Some(p) => {
+                self.catalog_loading.write().insert(p.clone());
+            }
+            None => {
+                let mut loading = self.catalog_loading.write();
+                loading.insert("*".into());
+                let keys: Vec<String> = self.catalog.peek().keys().cloned().collect();
+                loading.extend(keys);
+            }
+        }
+        post(&FromPage::FetchModels { provider });
+    }
+
+    pub fn browse_dir(self, path: String) {
+        post(&FromPage::ListDirs { path });
+    }
+
+    pub fn pick_folder(mut self, switch_session: bool) {
+        let cur = self.workspace.peek().clone();
+        self.pending_ws_switch.set(switch_session);
+        post(&FromPage::PickFolder {
+            initial: (!cur.is_empty()).then_some(cur),
+        });
+    }
+
+    pub fn select_workspace(mut self, w: String, switch_session: bool) {
+        self.workspace.set(w.clone());
+        if !w.is_empty() {
+            let mut p = self.prefs.peek().clone();
+            p.remember(&w);
+            self.set_prefs(p);
+        }
+        if switch_session {
+            let views = self.desk.peek().views();
+            let existing = views.into_iter().find_map(|v| {
+                if v.contrib != SESSION {
+                    return None;
+                }
+                let k = v.key?;
+                let sid = SessionId(k.to_string());
+                let slot_ws = self
+                    .slots
+                    .peek()
+                    .get(&Topic::Session(sid.clone()))
+                    .and_then(|sl| match &sl.peek().state {
+                        Some(log10_proto::State::Session(items)) => {
+                            items.iter().rev().find_map(|i| match &i.entry {
+                                log10_proto::Entry::Admin(log10_proto::Admin::Config {
+                                    workspace,
+                                    ..
+                                }) => Some(workspace.clone()),
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    });
+                let matches = if w.is_empty() {
+                    slot_ws.as_deref().is_some_and(str::is_empty)
+                } else {
+                    slot_ws.as_deref().is_some_and(|s| desk::same_ws(s, &w))
+                };
+                matches.then_some(sid)
+            });
+            if let Some(sid) = existing {
+                self.open_session(&sid);
+            } else if self.up() {
+                self.new_session();
+            } else {
+                let blank = ViewRef {
+                    contrib: SESSION,
+                    key: None,
+                };
+                let res = layout::focus(&self.desk.peek(), &blank);
+                if let Ok(d) = res {
+                    self.set_desk(d);
+                }
+            }
+        }
+    }
+
     pub fn propose(mut self, file: FileRef, text: String) {
         if let Some(f) = self.files.write().get_mut(&file) {
             f.written = false;
@@ -387,10 +523,42 @@ impl Ctx {
     }
 
     /// A new session in the chosen field; its tab opens when the Host accepts it.
-    pub fn new_session(mut self) {
+    pub fn new_session(self) {
+        self.new_session_with(String::new(), None, None, Vec::new());
+    }
+
+    /// Starts a new session with initial model/mode/approver and optional queued commands/message.
+    pub fn new_session_with(
+        mut self,
+        model: String,
+        mode: Option<log10_proto::Mode>,
+        approver: Option<log10_proto::Approver>,
+        queued: Vec<Queued>,
+    ) {
         let id = SessionId(format!("g{}", pipe::log10_stamp()));
         let ws = self.workspace.peek().clone();
-        let n = self.send(start(&id, &ws, "general"));
+        if !queued.is_empty() {
+            let mut turns = self.turns.write();
+            let state = turns.entry(id.clone()).or_default();
+            for q in queued {
+                state.pending.push_back(q);
+            }
+        }
+        let mut cmd = start(&id, &ws, "general");
+        if let Command::Start {
+            model: ref mut m,
+            mode: ref mut md,
+            approver: ref mut ap,
+            ..
+        } = cmd
+        {
+            *m = model;
+            *md = mode;
+            if approver.is_some() {
+                *ap = approver;
+            }
+        }
+        let n = self.send(cmd);
         self.starting.write().insert(n, id);
         if !ws.is_empty() {
             let mut p = self.prefs.peek().clone();
@@ -530,6 +698,7 @@ impl Ctx {
                 self.drafts.set(saved.drafts);
                 self.viewers.set(saved.viewers);
                 self.read(FileRef::Home("gui.json".into()));
+                self.read(FileRef::Home("providers.toml".into()));
                 self.sync();
             }
             ToPage::File { file, text, error } => {
@@ -581,6 +750,38 @@ impl Ctx {
                     self.workspace.set(path);
                 }
             }
+            ToPage::ProviderModels {
+                provider,
+                models,
+                error,
+            } => {
+                let mut loading = self.catalog_loading.write();
+                loading.remove(&provider);
+                loading.remove("*");
+                drop(loading);
+                let mut errs = self.catalog_errors.write();
+                match error {
+                    Some(e) => {
+                        errs.insert(provider.clone(), e);
+                    }
+                    None => {
+                        errs.remove(&provider);
+                    }
+                }
+                drop(errs);
+                self.catalog.write().insert(provider, models);
+            }
+            ToPage::PickedFolder { path } => {
+                let switch = *self.pending_ws_switch.peek();
+                self.pending_ws_switch.set(false);
+                if let Some(w) = path {
+                    self.select_workspace(w, switch);
+                }
+            }
+            ToPage::Dirs { path, parent, dirs } => {
+                self.dir_listing
+                    .set(Some(DirListing { path, parent, dirs }));
+            }
         }
     }
 
@@ -601,6 +802,8 @@ impl Ctx {
                 (Ok(()), Some(session)) => {
                     self.started.write().insert(session.clone());
                     self.open_session(&session);
+                    self.next_turn(&session);
+                    post(&FromPage::ListSessions);
                 }
                 (Err(e), _) => self.say(e.clone()),
                 _ => {}
@@ -641,6 +844,24 @@ fn start(id: &SessionId, workspace: &str, role: &str) -> Command {
     }
 }
 
+fn initial_desk(bounds: Size) -> Desktop {
+    let mut d = layout::product_default(bounds);
+    if let Ok(closed) = layout::close(
+        &d,
+        &view_decls(),
+        &ViewRef {
+            contrib: COMMAND,
+            key: None,
+        },
+    ) {
+        d = closed;
+    }
+    if let Ok(sized) = layout::set_split(&d, &view_decls(), &layout::SplitPath(Vec::new()), 240.) {
+        d = sized;
+    }
+    d
+}
+
 #[component]
 fn App() -> Element {
     let ctx = use_context_provider(|| Ctx {
@@ -649,13 +870,19 @@ fn App() -> Element {
         subscribed: Signal::new(HashSet::new()),
         started: Signal::new(HashSet::new()),
         nonces: Signal::new(HashMap::new()),
-        desk: Signal::new(layout::product_default(Size { w: 1280., h: 800. })),
+        desk: Signal::new(initial_desk(Size { w: 1280., h: 800. })),
         drafts: Signal::new(BTreeMap::new()),
         viewers: Signal::new(BTreeMap::new()),
         toast: Signal::new(None),
         prefs: Signal::new(Prefs::default()),
         files: Signal::new(HashMap::new()),
         sessions: Signal::new(Vec::new()),
+        catalog: Signal::new(BTreeMap::new()),
+        catalog_errors: Signal::new(BTreeMap::new()),
+        catalog_loading: Signal::new(HashSet::new()),
+        dir_listing: Signal::new(None),
+        pending_ws_switch: Signal::new(false),
+        sidebar_collapsed: Signal::new(false),
         workspace: Signal::new(String::new()),
         overlay: Signal::new(Overlay::None),
         next_id: Signal::new(0),
@@ -720,11 +947,17 @@ fn App() -> Element {
             match ctx.link.read().clone() {
                 Link::Up => rsx! {},
                 Link::Connecting => rsx! {
-                    div { class: "notice g-link", role: "status", {t("Host に接続しています…")} }
+                    header { class: "topbar",
+                        div { class: "host-state", role: "status",
+                            span { class: "fact", {t("Host に接続しています…")} }
+                        }
+                    }
                 },
                 Link::Down { reason } => rsx! {
-                    div { class: "notice g-link", role: "status",
-                        {prefs::tf("再接続中（下書きは残ります）: {}", &[&reason])}
+                    header { class: "topbar",
+                        div { class: "host-state", role: "status",
+                            span { class: "fact waiting", {prefs::tf("再接続中（下書きは残ります）: {}", &[&reason])} }
+                        }
                     }
                 },
             }
@@ -738,10 +971,14 @@ fn App() -> Element {
                 }
             }
             if let Some(msg) = toast() {
-                div { class: "toasts", role: "status",
-                    div { class: "toast", "data-severity": "warn",
-                        div { class: "toast-text", span { class: "toast-title", "{msg}" } }
-                        button { class: "icon-btn", aria_label: t("閉じる"), onclick: move |_| toast.set(None), "×" }
+                div { class: "toasts", "aria-live": "polite",
+                    div { class: "toast", "data-severity": "warn", role: "alert",
+                        div { class: "toast-text", span { class: "toast-title selectable", "{msg}" } }
+                        crate::ui::IconButton {
+                            icon: crate::ui::IconName::Close,
+                            label: t("閉じる"),
+                            onclick: move |_| toast.set(None),
+                        }
                     }
                 }
             }

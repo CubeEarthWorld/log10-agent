@@ -813,7 +813,7 @@ fn no_tool_names_in_host_production_code() {
     let mut hits = Vec::new();
     for p in all {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        if name == "tests.rs" || name == "testutil.rs" {
+        if ["tests.rs", "testutil.rs", "nested_tests.rs"].contains(&name.as_str()) {
             continue;
         }
         let text = std::fs::read_to_string(&p).unwrap();

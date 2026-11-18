@@ -29,7 +29,12 @@ fn plain(p: &str) -> Option<Vec<&str>> {
 /// Home files the screen may read (and, through a confirmation, write).
 fn home_file(p: &str, write: bool) -> bool {
     match plain(p).as_deref() {
-        Some(["config.json" | "settings.json" | "models.toml" | "AGENTS.md" | "theme.css"]) => true,
+        Some(
+            [
+                "config.json" | "settings.json" | "providers.toml" | "models.toml" | "AGENTS.md"
+                | "theme.css",
+            ],
+        ) => true,
         Some(["gui.json"]) => true,
         Some(["roles", f]) => f.ends_with(".toml"),
         Some(["roles", _, "AGENTS.md"]) => true,
@@ -160,6 +165,66 @@ impl Writes {
     }
 }
 
+fn format_title(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined.chars().take(60).collect()
+}
+
+fn session_summary(path: &Path) -> (String, String) {
+    use std::io::{BufRead, BufReader};
+    let head_title = std::fs::read_to_string(path.with_extension("head"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !t.starts_with('/'))
+                .map(format_title)
+        })
+        .unwrap_or_default();
+    let Ok(f) = std::fs::File::open(path) else {
+        return (String::new(), head_title);
+    };
+    let mut ws = String::new();
+    let mut title = String::new();
+    for line in BufReader::new(f).lines().take(60).flatten() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let entry_v = v.get("e").unwrap_or(&v);
+        if let Some(w) = entry_v
+            .get("admin")
+            .and_then(|a| a.get("config"))
+            .and_then(|c| c.get("workspace"))
+            .and_then(serde_json::Value::as_str)
+        {
+            ws = w.to_owned();
+        }
+        if title.is_empty()
+            && let Ok(log10_proto::Entry::Said {
+                speaker: log10_proto::Speaker::Operator { .. } | log10_proto::Speaker::Party { .. },
+                parts,
+                ..
+            }) = serde_json::from_value::<log10_proto::Entry>(entry_v.clone())
+        {
+            for p in parts {
+                if let log10_proto::Part::Text(s) = p {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('/') {
+                        title = format_title(trimmed);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if title.is_empty() {
+        title = head_title;
+    }
+    (ws, title)
+}
+
 /// Stored sessions (`home/store/sessions/*.jsonl`), newest first, at most 500.
 pub(crate) fn sessions(home: &Path) -> Vec<SessionMeta> {
     let Ok(dir) = std::fs::read_dir(home.join("store").join("sessions")) else {
@@ -176,7 +241,13 @@ pub(crate) fn sessions(home: &Path) -> Vec<SessionMeta> {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
-            Some(SessionMeta { id, modified })
+            let (workspace, title) = session_summary(&e.path());
+            Some(SessionMeta {
+                id,
+                modified,
+                workspace,
+                title,
+            })
         })
         .collect();
     list.sort_by_key(|s| std::cmp::Reverse(s.modified));
@@ -207,6 +278,98 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
         c
     };
     cmd.spawn().map(drop).map_err(|e| e.to_string())
+}
+
+fn clean_dir_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+}
+
+/// Lists non-hidden child directories of `path` (or `fallback` / user home when empty).
+pub(crate) fn list_dirs(path: &str, fallback: &str) -> (String, Option<String>, Vec<String>) {
+    let home = || {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let target = [path, fallback]
+        .into_iter()
+        .find(|p| !p.trim().is_empty() && Path::new(p).is_dir())
+        .map(PathBuf::from)
+        .unwrap_or_else(home);
+    let real = std::fs::canonicalize(&target).unwrap_or(target);
+    let clean = clean_dir_path(&real);
+    let p = Path::new(&clean);
+    let parent = p
+        .parent()
+        .filter(|par| !par.as_os_str().is_empty() && *par != p)
+        .map(clean_dir_path);
+    let mut dirs: Vec<String> = std::fs::read_dir(p)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| clean_dir_path(&e.path()))
+        .collect();
+    dirs.sort_by_key(|a| a.to_lowercase());
+    dirs.truncate(200);
+    (clean, parent, dirs)
+}
+
+/// Opens the OS native folder selection dialog and blocks until dismissed.
+#[cfg_attr(
+    not(any(windows, target_os = "linux")),
+    allow(dead_code, reason = "used by desktop window")
+)]
+pub(crate) fn pick_folder_blocking(initial: Option<&str>) -> Option<String> {
+    let init = initial.filter(|p| !p.is_empty() && Path::new(p).is_dir());
+    #[cfg(windows)]
+    let out = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+            Add-Type -AssemblyName System.Windows.Forms; \
+            $f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; \
+            $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+            $d.Description = 'プロジェクトフォルダを選択'; \
+            $d.ShowNewFolderButton = $true; \
+            if ($env:LOG10_INITIAL_DIR -and (Test-Path -LiteralPath $env:LOG10_INITIAL_DIR)) { $d.SelectedPath = $env:LOG10_INITIAL_DIR }; \
+            if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Write($d.SelectedPath) }; \
+            $f.Dispose()";
+        let mut c = std::process::Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script]);
+        c.creation_flags(CREATE_NO_WINDOW);
+        if let Some(dir) = init {
+            c.env("LOG10_INITIAL_DIR", dir);
+        }
+        c.output().ok()?
+    };
+    #[cfg(not(windows))]
+    let out = {
+        let mut z = std::process::Command::new("zenity");
+        z.args(["--file-selection", "--directory"]);
+        if let Some(dir) = init {
+            z.arg(format!("--filename={dir}/"));
+        }
+        match z.output() {
+            Ok(o) => o,
+            Err(_) => {
+                let mut k = std::process::Command::new("kdialog");
+                k.arg("--getexistingdirectory");
+                if let Some(dir) = init {
+                    k.arg(dir);
+                }
+                k.output().ok()?
+            }
+        }
+    };
+    if !out.status.success() {
+        return None;
+    }
+    let picked = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!picked.is_empty() && Path::new(&picked).is_dir()).then_some(picked)
 }
 
 #[cfg(test)]
@@ -276,5 +439,70 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert!(open_url("javascript:alert(1)").is_err());
         assert!(open_url("https://a b").is_err());
+    }
+
+    #[test]
+    fn sessions_reads_workspace_from_wrapped_log_entry() {
+        let dir = std::env::temp_dir().join(format!("log10-sessions-{}", std::process::id()));
+        let sdir = dir.join("store").join("sessions");
+        std::fs::create_dir_all(&sdir).unwrap();
+        let slash = serde_json::json!({
+            "e": log10_proto::Entry::Said {
+                speaker: log10_proto::Speaker::Operator {
+                    id: log10_proto::OperatorId("op".into()),
+                    role: log10_proto::RoleName("general".into()),
+                },
+                parts: vec![log10_proto::Part::Text("/provider opencode".into())],
+                labels: log10_proto::Labels::default(),
+            },
+            "h": "01"
+        });
+        let ask = serde_json::json!({
+            "e": log10_proto::Entry::Said {
+                speaker: log10_proto::Speaker::Operator {
+                    id: log10_proto::OperatorId("op".into()),
+                    role: log10_proto::RoleName("general".into()),
+                },
+                parts: vec![log10_proto::Part::Text("Fix   the layout\nnow".into())],
+                labels: log10_proto::Labels::default(),
+            },
+            "h": "02"
+        });
+        std::fs::write(
+            sdir.join("s1.jsonl"),
+            format!(
+                "{{\"e\":{{\"admin\":{{\"config\":{{\"workspace\":\"C:/proj\"}}}}}},\"h\":\"00\"}}\n{slash}\n{ask}\n"
+            ),
+        )
+        .unwrap();
+        let list = sessions(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "s1");
+        assert_eq!(list[0].workspace, "C:/proj");
+        assert_eq!(list[0].title, "Fix the layout now");
+    }
+
+    #[test]
+    fn list_dirs_returns_sorted_non_hidden_subdirs_and_parent() {
+        let dir = std::env::temp_dir().join(format!("log10-dirs-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("beta")).unwrap();
+        std::fs::create_dir_all(dir.join("alpha")).unwrap();
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        std::fs::write(dir.join("file.txt"), "x").unwrap();
+        let (path, parent, dirs) = list_dirs(&dir.to_string_lossy(), "");
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(parent.is_some());
+        assert!(path.ends_with(&format!("log10-dirs-{}", std::process::id())));
+        let names: Vec<_> = dirs
+            .iter()
+            .filter_map(|d| {
+                Path::new(d)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(names, ["alpha", "beta"]);
     }
 }

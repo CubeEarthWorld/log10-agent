@@ -139,6 +139,17 @@ fn try_classify(home: &Path, dir: &Path) -> io::Result<Access> {
     if !fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
         return Ok(Access::Unavailable("not a folder".into()));
     }
+    // An MSYS/Cygwin runtime cannot start inside an AppContainer: its programs exit with a code
+    // and no message (Git's `usr\bin`: awk, diff, tar, ...). Better missing, and said so, than
+    // present and silently dead.
+    if ["msys-2.0.dll", "cygwin1.dll"]
+        .iter()
+        .any(|d| dir.join(d).is_file())
+    {
+        return Ok(Access::Unavailable(
+            "MSYS/Cygwin programs cannot start in the cell".into(),
+        ));
+    }
     if acl::allows_read(dir, &Sid::parse(acl::ALL_APP_PACKAGES)?)? {
         return Ok(Access::Visible);
     }
@@ -206,9 +217,12 @@ pub(crate) fn prepare(home: &Path, path: &OsStr) -> io::Result<(OsString, Vec<To
             t.access = Access::Unavailable(format!("copy failed: {e}"));
         }
     }
-    let on_path = dirs.iter().map(|t| match &t.access {
-        Access::Copied { copy, .. } => copy.clone(),
-        _ => t.dir.clone(),
+    // An unavailable folder stays off the cell's PATH: some are readable yet hold programs that
+    // die silently (MSYS), and the rest cannot be read at all, so a lookup finds nothing there.
+    let on_path = dirs.iter().filter_map(|t| match &t.access {
+        Access::Copied { copy, .. } => Some(copy.clone()),
+        Access::Unavailable(_) => None,
+        _ => Some(t.dir.clone()),
     });
     let path = std::env::join_paths(on_path).map_err(io::Error::other)?;
     Ok((path, dirs))
@@ -331,6 +345,18 @@ mod tests {
 
     fn temp() -> tempfile::TempDir {
         tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir")
+    }
+
+    #[test]
+    fn an_msys_runtime_folder_is_unavailable_even_when_the_cell_could_read_it() {
+        let d = temp();
+        let msys = d.path().join("usr-bin");
+        fs::create_dir(&msys).expect("mkdir");
+        fs::write(msys.join("awk.exe"), "").expect("write");
+        fs::write(msys.join("msys-2.0.dll"), "").expect("write");
+        assert!(matches!(classify(d.path(), &msys), Access::Unavailable(r) if r.contains("MSYS")));
+        let path = std::env::join_paths([&msys]).expect("path");
+        assert_eq!(unavailable_commands(d.path(), &path), ["awk"]);
     }
 
     #[test]

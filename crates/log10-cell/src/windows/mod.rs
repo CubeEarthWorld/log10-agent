@@ -102,6 +102,43 @@ pub(crate) fn in_appcontainer() -> bool {
     ok != 0 && is_ac != 0
 }
 
+/// The system (ANSI) code page: what programs write in when they are not told to use UTF-8.
+pub fn ansi_code_page() -> u32 {
+    // SAFETY: no arguments, no pointers.
+    unsafe { windows_sys::Win32::Globalization::GetACP() }
+}
+
+/// `b` in the ANSI code page; `None` when it is not valid in it.
+pub fn ansi_to_string(b: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{CP_ACP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+    let len = i32::try_from(b.len()).ok()?;
+    // SAFETY: the first call reads `len` bytes of `b` and writes nothing (no output buffer); the
+    // second writes at most `n` u16 into `w`, which holds `n`.
+    let n = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            MB_ERR_INVALID_CHARS,
+            b.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let mut w = vec![0u16; usize::try_from(n).ok().filter(|n| *n > 0)?];
+    // SAFETY: as above.
+    let n = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            MB_ERR_INVALID_CHARS,
+            b.as_ptr(),
+            len,
+            w.as_mut_ptr(),
+            n,
+        )
+    };
+    String::from_utf16(w.get(..usize::try_from(n).ok()?)?).ok()
+}
+
 /// Environment variable naming the egress pipe inside the cell.
 pub const PROXY_ENV: &str = "LOG10_PROXY_PIPE";
 /// Host variables that only describe the machine; copied when present.

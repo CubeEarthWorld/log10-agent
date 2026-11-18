@@ -18,6 +18,9 @@ use std::rc::Rc;
 enum Kind {
     Model,
     Mode,
+    Approver,
+    Effort,
+    Provider,
     Resume,
     Branch,
     Compact,
@@ -67,6 +70,24 @@ impl Extension for Front {
                 "Set the mode: /mode read_only|normal|full",
                 Some(("mode", "string")),
                 Kind::Mode,
+            ),
+            tool(
+                "approver",
+                "Set the approver: /approver human|reviewer",
+                Some(("approver", "string")),
+                Kind::Approver,
+            ),
+            tool(
+                "effort",
+                "Set reasoning effort: /effort low|medium|high|off|default",
+                Some(("effort", "string")),
+                Kind::Effort,
+            ),
+            tool(
+                "provider",
+                "Switch provider connection: /provider <name|default>",
+                Some(("provider", "string")),
+                Kind::Provider,
             ),
             tool(
                 "resume",
@@ -124,6 +145,39 @@ impl FrontTool {
                     Ok(()) => Output::ok(format!("mode: {m:?}")),
                     Err(e) => fail(e),
                 },
+            },
+            Kind::Approver => {
+                match text(args, "approver").and_then(|s| match s.to_ascii_lowercase().as_str() {
+                    "human" => Some(log10_proto::Approver::Human),
+                    "reviewer" | "auto" => Some(log10_proto::Approver::Reviewer),
+                    _ => None,
+                }) {
+                    None => usage("/approver human|reviewer"),
+                    Some(a) => match c.set_approver(op, cx.session, a).await {
+                        Ok(()) => Output::ok(format!("approver: {a:?}")),
+                        Err(e) => fail(e),
+                    },
+                }
+            }
+            Kind::Effort => match text(args, "effort") {
+                None => usage("/effort low|medium|high|off|default"),
+                Some(e) => {
+                    let next = (!matches!(e, "default" | "reset")).then_some(e);
+                    match c.set_effort(op, cx.session, next).await {
+                        Ok(()) => Output::ok(format!("effort: {}", next.unwrap_or("default"))),
+                        Err(e) => fail(e),
+                    }
+                }
+            },
+            Kind::Provider => match text(args, "provider") {
+                None => usage("/provider <name|default>"),
+                Some(p) => {
+                    let next = (!matches!(p, "default" | "reset")).then_some(p);
+                    match c.set_provider(op, cx.session, next).await {
+                        Ok(()) => Output::ok(format!("provider: {}", next.unwrap_or("default"))),
+                        Err(e) => fail(e),
+                    }
+                }
             },
             Kind::Branch => {
                 let at = args.get("at").and_then(|v| {

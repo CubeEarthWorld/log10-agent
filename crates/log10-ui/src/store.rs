@@ -299,7 +299,10 @@ mod tests {
         );
         assert!(s.partial.is_empty());
         assert_eq!(s.ended, Some(TurnEnd::Done));
-        assert_eq!(topic_of(&Event::Lagged { topic: t.clone() }), Some(t.clone()));
+        assert_eq!(
+            topic_of(&Event::Lagged { topic: t.clone() }),
+            Some(t.clone())
+        );
         // A Host lost mid-stream sends no TurnDone; the snapshot after reconnecting clears it.
         s.apply(
             &t,

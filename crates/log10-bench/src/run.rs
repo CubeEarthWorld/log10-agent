@@ -164,6 +164,7 @@ async fn run_cell<M: Model>(
             effort: c.o.effort.clone(),
             max_output: None,
             provider: None,
+            session: None,
         },
     };
     for t in tasks {

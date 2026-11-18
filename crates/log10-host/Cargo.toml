@@ -17,6 +17,7 @@ futures-util = { workspace = true }
 tokio = { version = "1", default-features = false, features = ["macros", "sync", "rt", "time", "io-util", "fs", "net", "process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+redb = { workspace = true }
 blake3 = { workspace = true }
 # Model wires. No ring/aws-lc/openssl.
 hyper = { version = "1", default-features = false, features = ["http1", "client"] }

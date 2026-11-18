@@ -169,6 +169,30 @@ pub trait Control {
         id: &SessionId,
         model: &str,
     ) -> LocalBoxFuture<'_, Result<(), Error>>;
+    fn set_effort(
+        &self,
+        _op: &Operator,
+        _id: &SessionId,
+        _effort: Option<&str>,
+    ) -> LocalBoxFuture<'_, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn set_provider(
+        &self,
+        _op: &Operator,
+        _id: &SessionId,
+        _provider: Option<&str>,
+    ) -> LocalBoxFuture<'_, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn set_approver(
+        &self,
+        _op: &Operator,
+        _id: &SessionId,
+        _approver: log10_proto::Approver,
+    ) -> LocalBoxFuture<'_, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
     /// A new session whose log is this one's before `at` (the whole log when `None`).
     fn branch(
         &self,

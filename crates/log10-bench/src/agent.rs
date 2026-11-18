@@ -295,6 +295,7 @@ mod tests {
             effort: None,
             max_output: None,
             provider: None,
+            session: None,
         };
         let spec = |name: &str| {
             serde_json::json!({

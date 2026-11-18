@@ -4,7 +4,7 @@
 .backdrop{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:var(--scrim);animation:fade-in var(--dur) var(--ease-out)}
 .backdrop:hover:not(:disabled){background:var(--scrim)}
 .modal{position:relative;width:min(640px,100%);max-height:min(86vh,720px);display:flex;flex-direction:column;background:var(--surface);color:var(--text);
-  border-radius:var(--radius-window);box-shadow:var(--shadow-modal);animation:pop-in var(--dur) var(--ease-out)}
+  border:1px solid var(--line);border-radius:var(--radius-window);box-shadow:var(--shadow-modal);animation:pop-in var(--dur) var(--ease-out)}
 .modal[data-kind=session]{width:min(440px,100%)}
 .modal-header{display:flex;align-items:center;padding:var(--s4) var(--s4) var(--s2) var(--s5)}
 .modal-header h2{flex:1;margin:0;font-size:var(--type-16);font-weight:650}

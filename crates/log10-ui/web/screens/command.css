@@ -23,12 +23,9 @@
 .bubble[data-kind=orchestrator]{background:var(--surface)}
 .bubble[data-state=running]{border-color:var(--accent);--ring:var(--accent)}
 .bubble[data-state=waiting]{border-color:var(--warn);--ring:var(--warn)}
-/* Running and waiting sessions breathe: a ring that only fades and scales (no layout, no repaint). */
-.bubble[data-state=running]::after,.bubble[data-state=waiting]::after{content:"";position:absolute;inset:-5px;border-radius:50%;border:2px solid var(--ring);pointer-events:none;animation:breathe 2.4s ease-in-out infinite}
-.bubble[data-state=done]{border-color:var(--done);box-shadow:0 0 12px 1px var(--done)}
-.bubble[data-state=failed]{border-color:var(--bad);color:var(--bad);box-shadow:0 0 10px 1px color-mix(in srgb,var(--bad),transparent 55%)}
+.bubble[data-state=done]{border-color:var(--done)}
+.bubble[data-state=failed]{border-color:var(--bad);color:var(--bad)}
 .bubble[aria-current=true]{outline:2px solid var(--selected-line);outline-offset:3px}
-@keyframes breathe{0%,100%{opacity:.1;transform:scale(.94)}50%{opacity:.6;transform:scale(1.06)}}
 .overview:empty{display:none}
 .overview{overflow:auto;flex:0 1 auto;padding:var(--s2) var(--s3)}
 .attention-row{display:flex;align-items:center;border-radius:var(--r-row)}

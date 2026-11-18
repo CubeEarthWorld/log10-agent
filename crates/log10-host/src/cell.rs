@@ -40,6 +40,13 @@ pub trait Cell {
     fn stop(&self) -> LocalBoxFuture<'_, std::io::Result<log10_cell::Stopped>> {
         Box::pin(async { Err(std::io::Error::other("this cell cannot be stopped")) })
     }
+    /// The next call a command in the cell made to one of the session's tools (`tool NAME ...`):
+    /// (number, tool, arguments), all model-controlled. Pending for good in a cell without it.
+    fn nested(&self) -> LocalBoxFuture<'_, (u64, String, Value)> {
+        Box::pin(std::future::pending())
+    }
+    /// Answers call `k` of [`Cell::nested`].
+    fn answer(&self, _k: u64, _model: String, _error: bool) {}
 }
 
 /// A cell whose executor speaks `log10_cell::exec` on the other end of `client`. `root` is the
@@ -228,6 +235,14 @@ impl Cell for ExecCell {
             tokio::fs::write(dir.join(name), bytes).await?;
             Ok(format!("attachments/{name}"))
         })
+    }
+
+    fn nested(&self) -> LocalBoxFuture<'_, (u64, String, Value)> {
+        Box::pin(self.client.nested())
+    }
+
+    fn answer(&self, k: u64, model: String, error: bool) {
+        self.client.answer(k, &model, error);
     }
 
     fn stop(&self) -> LocalBoxFuture<'_, std::io::Result<log10_cell::Stopped>> {

@@ -8,7 +8,31 @@ use crate::fleet::{Dot, Stage, stages, totals};
 use crate::prefs::{t, tf};
 use crate::text::cut;
 use dioxus::prelude::*;
-use log10_proto::{CardView, Run, SessionId, State, Status, Topic};
+use log10_proto::{CardView, Run, SessionId, State, Status, Tier, Topic};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmdTab {
+    Overview,
+    Lead,
+}
+
+fn tier_label(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Lead => "lead",
+        Tier::Work => "work",
+        Tier::Scout => "scout",
+    }
+}
+
+fn task_status_label(status: Status) -> String {
+    match status {
+        Status::Submitted => t("待機"),
+        Status::Working => t("実行中"),
+        Status::Completed => t("完了"),
+        Status::Failed => t("失敗"),
+        Status::Canceled => t("取消"),
+    }
+}
 
 fn clock(ms: u64) -> String {
     let s = ms / 1000;
@@ -22,6 +46,7 @@ fn yen(micros: u64) -> String {
 #[component]
 pub(super) fn CommandWindow() -> Element {
     let ctx = use_context::<Ctx>();
+    let mut tab = use_signal(|| CmdTab::Overview);
     let mut cards: Vec<CardView> =
         ctx.slot(&Topic::Attention)
             .map_or(Vec::new(), |s| match &s.read().state {
@@ -52,35 +77,87 @@ pub(super) fn CommandWindow() -> Element {
         .collect();
     recent.sort_by_key(|(_, e)| std::cmp::Reverse(*e));
     recent.truncate(8);
+    let waiting_cards = cards.len();
+    let is_empty = waiting_cards == 0 && runs.is_empty() && recent.is_empty();
     rsx! {
         div { class: "g-command",
-            div { class: "actions",
-                span { class: "fact", {tf("稼働 {}", &[&running])} }
-                span { class: "fact", {tf("費用 {}", &[&yen(cost)])} }
-                // shortcut: the protocol has no pause/stop command for runs yet; enable when it does.
-                button { class: "btn", disabled: true, title: t("Host に一時停止の操作がまだありません"), {t("すべて一時停止")} }
+            div { class: "command-head",
+                div { class: "command-stats",
+                    span { class: "fact", {tf("稼働 {}", &[&running])} }
+                    span { class: "fact", {tf("費用 {}", &[&yen(cost)])} }
+                    span {
+                        class: "fact",
+                        "data-tone": (waiting_cards > 0).then_some("warn"),
+                        {tf("承認待ち {}", &[&waiting_cards])}
+                    }
+                }
+                div { class: "segmented-tabs", role: "tablist",
+                    button {
+                        class: "segmented-tab",
+                        role: "tab",
+                        aria_selected: tab() == CmdTab::Overview,
+                        onclick: move |_| tab.set(CmdTab::Overview),
+                        {t("概要")}
+                    }
+                    button {
+                        class: "segmented-tab",
+                        role: "tab",
+                        aria_selected: tab() == CmdTab::Lead,
+                        onclick: move |_| tab.set(CmdTab::Lead),
+                        {t("リーダー")}
+                    }
+                }
             }
-            div { class: "g-command-cols",
-                div { class: "g-thread",
-                    match lead {
-                        Some(id) => rsx! { SessionWindow { key: "{id}", id } },
-                        None => rsx! {
-                            p { class: "hint", {t("リーダーとの会話はまだありません。")} }
-                            button { class: "btn", disabled: !ctx.up(), onclick: move |_| ctx.new_lead(), {t("リーダーと話し始める")} }
-                        },
+            match tab() {
+                CmdTab::Overview => rsx! {
+                    div { class: "g-side",
+                        if is_empty {
+                            div { class: "command-empty-card",
+                                p { class: "empty-hint", {t("承認待ちや進行中の作戦はありません。")} }
+                            }
+                        } else {
+                            if !cards.is_empty() {
+                                Waiting { cards }
+                            }
+                            if !runs.is_empty() {
+                                h3 { class: "group-title", {tf("作戦 {}", &[&runs.len()])} }
+                                for r in runs {
+                                    RunRow { key: "{r.run.0}", run: r, waiting: waiting_roots.clone() }
+                                }
+                            }
+                            if !recent.is_empty() {
+                                h3 { class: "group-title", {t("最近の完了")} }
+                                div { class: "rows",
+                                    for (name , ms) in recent {
+                                        div { class: "row",
+                                            span { class: "row-title", "{cut(&name, 40)}" }
+                                            span { class: "meta", "{clock(ms)}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-                div { class: "g-side",
-                    Waiting { cards }
-                    h3 { class: "group-title", {tf("作戦 {}", &[&runs.len()])} }
-                    for r in runs {
-                        RunRow { key: "{r.run.0}", run: r, waiting: waiting_roots.clone() }
+                },
+                CmdTab::Lead => rsx! {
+                    div { class: "g-thread",
+                        match lead {
+                            Some(id) => rsx! { SessionWindow { key: "{id}", id } },
+                            None => rsx! {
+                                div { class: "command-empty-card",
+                                    p { class: "hint", {t("リーダーとの会話はまだありません。")} }
+                                    button {
+                                        class: "btn",
+                                        "data-kind": "primary",
+                                        disabled: !ctx.up(),
+                                        onclick: move |_| ctx.new_lead(),
+                                        {t("リーダーと話し始める")}
+                                    }
+                                }
+                            },
+                        }
                     }
-                    h3 { class: "group-title", {t("最近の完了")} }
-                    for (name , ms) in recent {
-                        p { class: "meta", "{cut(&name, 40)} · {clock(ms)}" }
-                    }
-                }
+                },
             }
         }
     }
@@ -186,7 +263,7 @@ fn AgentList(run: Run) -> Element {
                     button {
                         class: "row-button",
                         onclick: move |_| ctx.open_session(&task.session),
-                        "{cut(&task.name, 40)} · 段 {task.phase} · {task.tier:?} {cut(&task.model, 30)} · {task.status:?} · {task.tokens} tok · {clock(task.elapsed_ms)}"
+                        "{cut(&task.name, 40)} · 段 {task.phase} · {tier_label(task.tier)} {cut(&task.model, 30)} · {task_status_label(task.status)} · {task.tokens} tok · {clock(task.elapsed_ms)}"
                     }
                 }
             },
@@ -210,10 +287,7 @@ fn StageRow(run: String, stage: Stage) -> Element {
     let dots: Vec<Dot> = stage.dots.iter().map(|(d, _)| *d).collect();
     let has_running = dots.contains(&Dot::Running);
     let mut pulse = use_signal(|| false);
-    use_effect(move || {
-        if !has_running {
-            return;
-        }
+    use_hook(move || {
         use wasm_bindgen::JsCast;
         use wasm_bindgen::closure::Closure;
         let Some(win) = web_sys::window() else { return };
