@@ -5,23 +5,32 @@ use crate::log::{Row, changes_at, rows};
 use crate::msg::FileRef;
 use crate::prefs::{t, tf};
 use dioxus::prelude::*;
-use log10_proto::{Admin, Entry, Item, Seq, SessionId, State, Topic};
+use log10_proto::{Admin, Item, Seq, SessionId, State, Topic};
 
-fn items(ctx: &Ctx, session: &str) -> Option<Vec<Item>> {
+/// The session's items, read inside the slot guard: `f` returns the owned result so the
+/// whole log is never cloned out just to be scanned.
+fn with_items<T>(ctx: &Ctx, session: &str, f: impl FnOnce(&[Item]) -> T) -> Option<T> {
     let slot = ctx.slot(&Topic::Session(SessionId(session.to_owned())))?;
     let s = slot.read();
     match &s.state {
-        Some(State::Session(items)) => Some(items.clone()),
+        Some(State::Session(items)) => Some(f(items)),
         _ => None,
     }
+}
+
+/// The result viewer's one pretty-printed args body (the session view keeps the raw text).
+fn pretty_args(raw: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_else(|_| raw.to_owned()))
+        .unwrap_or_else(|_| raw.to_owned())
 }
 
 fn workspace(items: &[Item]) -> String {
     items
         .iter()
         .rev()
-        .find_map(|i| match &i.entry {
-            Entry::Admin(Admin::Config { workspace, .. }) => Some(workspace.clone()),
+        .find_map(|i| match i.entry.admin() {
+            Some(Admin::Config { workspace, .. }) => Some(workspace.clone()),
             _ => None,
         })
         .unwrap_or_default()
@@ -42,6 +51,7 @@ pub(super) fn ViewerWindow(id: String) -> Element {
         Some(Viewer::Desktop) => {
             rsx! { p { class: "hint", {t("デスクトップの画面は X3 で入ります。")} } }
         }
+        Some(Viewer::Stats { session }) => rsx! { super::stats_panel::StatsTab { session } },
         None => rsx! { p { class: "hint", {t("この窓の中身は、もうありません。")} } },
     }
 }
@@ -50,7 +60,7 @@ pub(super) fn ViewerWindow(id: String) -> Element {
 fn not_open(ctx: Ctx, session: String) -> Element {
     rsx! {
         p { class: "hint", {t("このセッションを開くと表示されます。")} }
-        button { class: "btn", onclick: move |_| ctx.open_session(&SessionId(session.clone())), {t("セッションを開く")} }
+        crate::ui::Button { onclick: move |_| ctx.open_session(&SessionId(session.clone())), {t("セッションを開く")} }
     }
 }
 
@@ -74,7 +84,7 @@ fn FileView(workspace: String, path: String) -> Element {
             } else if let Some(text) = view.text {
                 pre { class: "viewer-page selectable",
                     for (n , line) in text.lines().enumerate() {
-                        span { class: "meta", "{n + 1:>5}  " }
+                        span { class: "meta tnum", "{n + 1:>5}  " }
                         "{line}\n"
                     }
                 }
@@ -90,11 +100,11 @@ fn FileView(workspace: String, path: String) -> Element {
 #[component]
 fn DiffView(session: String, seq: u64) -> Element {
     let ctx = use_context::<Ctx>();
-    let Some(items) = items(&ctx, &session) else {
+    let Some((ws, files)) = with_items(&ctx, &session, |items| {
+        (workspace(items), changes_at(items, Seq(seq)))
+    }) else {
         return not_open(ctx, session);
     };
-    let ws = workspace(&items);
-    let files = changes_at(&items, Seq(seq));
     rsx! {
         div { class: "viewer-head",
             div { span { class: "viewer-kind meta", {t("変更")} } span { class: "viewer-title", {tf("{} ファイル", &[&files.len()])} } }
@@ -103,12 +113,11 @@ fn DiffView(session: String, seq: u64) -> Element {
             for f in files {
                 section { key: "{f.path}", class: "group",
                     div { class: "actions",
-                        h3 { class: "group-title", "data-tone": f.autorun.then_some("bad"), "{f.path}  +{f.added} −{f.removed}" }
+                        h3 { class: "group-title tnum", "data-tone": f.autorun.then_some("bad"), "{f.path}  +{f.added} −{f.removed}" }
                         if f.autorun {
-                            span { class: "badge", "data-tone": "warn", {t("自動で動くファイル")} }
+                            crate::ui::Badge { tone: crate::ui::BadgeTone::Warn, {t("自動で動くファイル")} }
                         }
-                        button {
-                            class: "btn",
+                        crate::ui::Button {
                             onclick: {
                                 let v = Viewer::File { workspace: ws.clone(), path: f.path.clone() };
                                 move |_| ctx.open_viewer(v.clone())
@@ -117,7 +126,7 @@ fn DiffView(session: String, seq: u64) -> Element {
                         }
                         // shortcut: the Host has no command to restore one file yet (gitguard, C7);
                         // enable this when it does.
-                        button { class: "btn", disabled: true, title: t("Host に戻す操作がまだありません"), {t("戻す")} }
+                        crate::ui::Button { disabled: true, title: t("Host に戻す操作がまだありません"), onclick: move |_| {}, {t("戻す")} }
                     }
                     for (i , (old , new)) in f.hunks.iter().enumerate() {
                         pre { key: "{i}", class: "viewer-page",
@@ -138,14 +147,15 @@ fn DiffView(session: String, seq: u64) -> Element {
 #[component]
 fn ResultView(session: String, call: String) -> Element {
     let ctx = use_context::<Ctx>();
-    let Some(items) = items(&ctx, &session) else {
+    let Some(c) = with_items(&ctx, &session, |items| {
+        rows(items, true).into_iter().find_map(|r| match r {
+            Row::Tools { calls, .. } => calls.into_iter().find(|c| c.id.0 == call),
+            _ => None,
+        })
+    }) else {
         return not_open(ctx, session);
     };
-    let found = rows(&items, true).into_iter().find_map(|r| match r {
-        Row::Tools { calls, .. } => calls.into_iter().find(|c| c.id.0 == call),
-        _ => None,
-    });
-    let Some(c) = found else {
+    let Some(c) = c else {
         return rsx! { p { class: "hint", {t("この呼び出しは見つかりません。")} } };
     };
     rsx! {
@@ -154,7 +164,7 @@ fn ResultView(session: String, call: String) -> Element {
         }
         div { class: "viewer-document",
             p { class: "meta", {tf("状態: {}", &[&super::session::status_label(c.status)])} }
-            pre { class: "viewer-page selectable", "{c.args}" }
+            pre { class: "viewer-page selectable", "{pretty_args(&c.args)}" }
             // shortcut: result bodies are blobs and the protocol has no command to fetch one yet;
             // show the body when it does.
             p { class: "hint", {t("結果の本文は、Host から取る操作ができてから出ます。")} }

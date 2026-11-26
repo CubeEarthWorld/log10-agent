@@ -1,4 +1,4 @@
-//! v1 UI primitives (shadcn/ui style, matching `components.css` and `screens/*.css`).
+//! Shared UI primitives (Lumen Blocks API/ARIA structure, styled via `tokens.css` & `components.css`).
 use dioxus::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,40 @@ pub(crate) enum IconName {
     Terminal,
     Sparkles,
     Paperclip,
+}
+
+impl IconName {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Close => "close",
+            Self::Send => "send",
+            Self::Stop => "stop",
+            Self::Steer => "steer",
+            Self::Settings => "settings",
+            Self::Folder => "folder",
+            Self::Plus => "plus",
+            Self::Menu => "menu",
+            Self::Fit => "fit",
+            Self::ZoomIn => "zoom-in",
+            Self::ZoomOut => "zoom-out",
+            Self::Eye => "eye",
+            Self::Check => "check",
+            Self::Question => "question",
+            Self::Pencil => "pencil",
+            Self::Archive => "archive",
+            Self::Restore => "restore",
+            Self::Trash => "trash",
+            Self::More => "more",
+            Self::Lock => "lock",
+            Self::Slash => "slash",
+            Self::ChevronDown => "chevron-down",
+            Self::PanelLeft => "panel-left",
+            Self::Search => "search",
+            Self::Terminal => "terminal",
+            Self::Sparkles => "sparkles",
+            Self::Paperclip => "paperclip",
+        }
+    }
 }
 
 fn shape(name: IconName) -> &'static str {
@@ -82,8 +116,83 @@ fn shape(name: IconName) -> &'static str {
 #[component]
 pub(crate) fn Icon(name: IconName) -> Element {
     rsx! {
-        svg { class: "icon", view_box: "0 0 24 24", "aria-hidden": "true",
+        svg {
+            class: "icon",
+            "data-name": name.as_str(),
+            view_box: "0 0 24 24",
+            "aria-hidden": "true",
             path { d: shape(name) }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(dead_code, reason = "Lumen Blocks button variants")]
+pub(crate) enum ButtonVariant {
+    #[default]
+    Secondary,
+    Primary,
+    Ghost,
+    Destructive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(dead_code, reason = "Lumen Blocks button sizes")]
+pub(crate) enum ButtonSize {
+    #[default]
+    Md,
+    Sm,
+}
+
+#[component]
+#[allow(dead_code, reason = "shared Lumen Blocks Button component")]
+pub(crate) fn Button(
+    #[props(default)] variant: ButtonVariant,
+    #[props(default)] size: ButtonSize,
+    #[props(default)] disabled: bool,
+    #[props(default)] busy: bool,
+    #[props(default)] title: Option<String>,
+    #[props(default)] class: &'static str,
+    onclick: EventHandler<MouseEvent>,
+    children: Element,
+) -> Element {
+    let kind = match variant {
+        ButtonVariant::Primary => Some("primary"),
+        ButtonVariant::Ghost => Some("quiet"),
+        ButtonVariant::Destructive => Some("destructive"),
+        ButtonVariant::Secondary => None,
+    };
+    let variant_attr = match variant {
+        ButtonVariant::Primary => "default",
+        ButtonVariant::Secondary => "outline",
+        ButtonVariant::Ghost => "ghost",
+        ButtonVariant::Destructive => "destructive",
+    };
+    let size_attr = match size {
+        ButtonSize::Md => "md",
+        ButtonSize::Sm => "sm",
+    };
+    let cls = if class.is_empty() {
+        "btn".to_owned()
+    } else {
+        format!("btn {class}")
+    };
+    rsx! {
+        button {
+            class: "{cls}",
+            r#type: "button",
+            "data-slot": "button",
+            "data-variant": variant_attr,
+            "data-kind": kind,
+            "data-size": size_attr,
+            aria_busy: busy.then_some("true"),
+            title: title.as_deref(),
+            disabled: disabled || busy,
+            onclick: move |e| onclick.call(e),
+            if busy {
+                span { class: "spinner", aria_hidden: "true" }
+            }
+            {children}
         }
     }
 }
@@ -109,6 +218,242 @@ pub(crate) fn IconButton(
             disabled: disabled,
             onclick: move |e| onclick.call(e),
             Icon { name: icon }
+        }
+    }
+}
+
+#[component]
+#[allow(dead_code, reason = "shared Lumen Blocks Input component")]
+pub(crate) fn Input(
+    value: String,
+    aria_label: String,
+    #[props(default)] placeholder: String,
+    #[props(default = "text")] input_type: &'static str,
+    #[props(default)] mono: bool,
+    #[props(default)] disabled: bool,
+    #[props(default)] autofocus: bool,
+    #[props(default = "field-input")] class: &'static str,
+    #[props(default)] oninput: Option<EventHandler<FormEvent>>,
+    #[props(default)] onchange: Option<EventHandler<FormEvent>>,
+    #[props(default)] onfocus: Option<EventHandler<FocusEvent>>,
+    #[props(default)] onblur: Option<EventHandler<FocusEvent>>,
+    #[props(default)] onkeydown: Option<EventHandler<KeyboardEvent>>,
+) -> Element {
+    rsx! {
+        input {
+            class: "{class}",
+            "data-slot": "input",
+            r#type: "{input_type}",
+            "data-mono": mono.then_some("true"),
+            aria_label: "{aria_label}",
+            placeholder: "{placeholder}",
+            value: "{value}",
+            disabled: disabled,
+            autofocus: autofocus,
+            oninput: move |e| {
+                if let Some(h) = &oninput {
+                    h.call(e);
+                }
+            },
+            onchange: move |e| {
+                if let Some(h) = &onchange {
+                    h.call(e);
+                }
+            },
+            onfocus: move |e| {
+                if let Some(h) = &onfocus {
+                    h.call(e);
+                }
+            },
+            onblur: move |e| {
+                if let Some(h) = &onblur {
+                    h.call(e);
+                }
+            },
+            onkeydown: move |e| {
+                if let Some(h) = &onkeydown {
+                    h.call(e);
+                }
+            },
+        }
+    }
+}
+
+#[component]
+#[allow(dead_code, reason = "shared Lumen Blocks Select component")]
+pub(crate) fn Select(
+    aria_label: String,
+    #[props(default)] value: Option<String>,
+    #[props(default)] disabled: bool,
+    onchange: EventHandler<FormEvent>,
+    children: Element,
+) -> Element {
+    rsx! {
+        select {
+            "data-slot": "select",
+            aria_label: "{aria_label}",
+            value: value.as_deref(),
+            disabled: disabled,
+            onchange: move |e| onchange.call(e),
+            {children}
+        }
+    }
+}
+
+#[component]
+#[allow(dead_code, reason = "shared Lumen Blocks Switch component")]
+pub(crate) fn Switch(
+    checked: bool,
+    aria_label: String,
+    #[props(default)] disabled: bool,
+    onchange: EventHandler<bool>,
+) -> Element {
+    rsx! {
+        button {
+            class: "switch",
+            r#type: "button",
+            role: "switch",
+            "data-slot": "switch",
+            aria_checked: checked,
+            aria_label: "{aria_label}",
+            disabled: disabled,
+            onclick: move |_| onchange.call(!checked),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(dead_code, reason = "Lumen Blocks badge tones")]
+pub(crate) enum BadgeTone {
+    #[default]
+    Neutral,
+    Accent,
+    Warn,
+    Ok,
+    Done,
+}
+
+#[component]
+#[allow(dead_code, reason = "shared Lumen Blocks Badge component")]
+pub(crate) fn Badge(
+    #[props(default)] tone: BadgeTone,
+    #[props(default)] class: &'static str,
+    children: Element,
+) -> Element {
+    let tone_attr = match tone {
+        BadgeTone::Neutral => None,
+        BadgeTone::Accent => Some("accent"),
+        BadgeTone::Warn => Some("warn"),
+        BadgeTone::Ok => Some("ok"),
+        BadgeTone::Done => Some("done"),
+    };
+    let cls = if class.is_empty() {
+        "badge".to_owned()
+    } else {
+        format!("badge {class}")
+    };
+    rsx! {
+        span {
+            class: "{cls}",
+            "data-slot": "badge",
+            "data-tone": tone_attr,
+            {children}
+        }
+    }
+}
+
+#[component]
+#[allow(dead_code, reason = "shared Lumen Blocks Tabs container")]
+pub(crate) fn Tabs(
+    #[props(default = "segmented-tabs")] class: &'static str,
+    #[props(default)] vertical: bool,
+    children: Element,
+) -> Element {
+    rsx! {
+        div {
+            class: "{class}",
+            role: "tablist",
+            "data-slot": "tabs-list",
+            "aria-orientation": vertical.then_some("vertical"),
+            {children}
+        }
+    }
+}
+
+#[component]
+#[allow(dead_code, reason = "shared Lumen Blocks TabTrigger")]
+pub(crate) fn TabTrigger(
+    selected: bool,
+    #[props(default = "segmented-tab")] class: &'static str,
+    onclick: EventHandler<MouseEvent>,
+    children: Element,
+) -> Element {
+    rsx! {
+        button {
+            class: "{class}",
+            r#type: "button",
+            role: "tab",
+            "data-slot": "tabs-trigger",
+            aria_selected: selected,
+            onclick: move |e| onclick.call(e),
+            {children}
+        }
+    }
+}
+
+#[component]
+#[allow(dead_code, reason = "shared Lumen Blocks Popover overlay")]
+pub(crate) fn Popover(
+    #[props(default = "composer-picker")] panel_class: &'static str,
+    #[props(default = "dialog")] role: &'static str,
+    onclose: EventHandler<()>,
+    children: Element,
+) -> Element {
+    rsx! {
+        div {
+            class: "menu-backdrop",
+            "data-slot": "popover-backdrop",
+            onclick: move |_| onclose.call(()),
+        }
+        div {
+            class: "{panel_class}",
+            role: "{role}",
+            "data-slot": "popover-content",
+            tabindex: -1,
+            onkeydown: move |e: KeyboardEvent| {
+                if e.key() == Key::Escape {
+                    e.stop_propagation();
+                    onclose.call(());
+                }
+            },
+            {children}
+        }
+    }
+}
+
+#[component]
+#[allow(dead_code, reason = "shared Lumen Blocks Card container")]
+pub(crate) fn Card(
+    #[props(default = "card")] class: &'static str,
+    children: Element,
+) -> Element {
+    rsx! {
+        div { class: "{class}", "data-slot": "card", {children} }
+    }
+}
+
+#[component]
+#[allow(dead_code, reason = "shared Lumen Blocks Collapsible")]
+pub(crate) fn Collapsible(
+    title: String,
+    #[props(default = "more")] class: &'static str,
+    #[props(default)] open: bool,
+    children: Element,
+) -> Element {
+    rsx! {
+        details { class: "{class}", "data-slot": "collapsible", open: open,
+            summary { "{title}" }
+            {children}
         }
     }
 }

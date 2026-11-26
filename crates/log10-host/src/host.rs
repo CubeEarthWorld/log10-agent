@@ -41,11 +41,14 @@ mod admit;
 mod agents;
 pub use admit::{ATTACH_MAX, accepted};
 pub use agents::BUDGET_SPENT;
+#[cfg(test)]
+mod edge_tests;
 pub(crate) mod front;
 #[cfg(test)]
 mod nested_tests;
 mod notice;
 mod review;
+mod stats;
 
 /// Model rounds in one `run` before it gives up.
 const MAX_ROUNDS: usize = 200;
@@ -101,9 +104,8 @@ fn compact_at(window: u64, boundary: Option<u64>) -> u64 {
 }
 
 /// Bytes a request carries (bodies from `blobs`), for the offline token estimate.
-fn request_bytes(req: &Request, blobs: &HashMap<Blob, Vec<u8>>) -> u64 {
+fn request_bytes(req: &Request, tools_bytes: usize, blobs: &HashMap<Blob, Vec<u8>>) -> u64 {
     let body = |b: &Blob| blobs.get(b).map_or(0, Vec::len);
-    let tools: usize = req.tools.iter().map(|t| t.to_string().len()).sum();
     let msgs: usize = req
         .messages
         .iter()
@@ -115,7 +117,7 @@ fn request_bytes(req: &Request, blobs: &HashMap<Blob, Vec<u8>>) -> u64 {
             KPart::Call(c) => c.tool.len() + c.args.0.len(),
         })
         .sum();
-    (req.system.len() + tools + msgs) as u64
+    (req.system.len() + tools_bytes + msgs) as u64
 }
 
 /// Bytes of the text an entry adds to a request.
@@ -228,9 +230,21 @@ struct Live {
     busy: Flag<bool>,
     /// A compaction found nothing to write this run; do not ask again until the next run.
     compact_off: Flag<bool>,
+    /// Milliseconds spent waiting on the model since this Host opened the session (stats).
+    model_ms: Flag<u64>,
+    /// When this Host opened the session: a root's wall time in the stats (entries carry no time).
+    opened: std::time::Instant,
     /// The cell reached outside through the egress since the last Result: that one is `external`
     /// and records the digests of the rules that allowed it.
     relayed: RefCell<Option<Vec<String>>>,
+    /// The role's tool catalog under the last settings that decided ([`Host::catalog_of`]); the
+    /// role and the registry never change while a session lives, so this is rebuilt only when
+    /// `refresh` swaps the settings.
+    catalog: RefCell<Option<Rc<Catalog>>>,
+    /// The projection `maybe_compact` just measured, with the log length it was made at; the
+    /// round that follows takes it instead of projecting again. Dropped by every change to the
+    /// log (`push`) and to the settings (`refresh`), and refused when the length differs.
+    request: RefCell<Option<(usize, Request)>>,
     /// Labels accumulated by completed nested `tool` calls while a command runs, applied to
     /// subsequent nested calls in the same command and merged into the command's Result.
     in_flight: RefCell<Labels>,
@@ -238,6 +252,9 @@ struct Live {
     in_nested: Flag<usize>,
     /// What git executes in the workspace, as the session found it (C7).
     git: RefCell<log10_cell::GitGuard>,
+    /// Incremental caches maintained alongside `entries` in `push` to avoid O(n) rescans.
+    labels: RefCell<Labels>,
+    header: RefCell<crate::store::Header>,
 }
 
 impl Live {
@@ -247,7 +264,11 @@ impl Live {
     }
 
     pub(super) fn labels(&self) -> Labels {
-        let mut l = labels(&self.entries.borrow()).join(&self.in_flight.borrow());
+        let mut l = self.labels.borrow().clone();
+        let in_flight = self.in_flight.borrow();
+        if !in_flight.0.is_empty() {
+            l = l.join(&in_flight);
+        }
         if self.relayed.borrow().is_some() {
             l = l.join(&Labels::of(&[EXTERNAL]));
         }
@@ -396,6 +417,8 @@ pub struct Host<S: Store, M: Model> {
     /// When each child of this process started and, once it ended, how long it ran: the one
     /// fleet number the logs do not hold (entries carry no time).
     clocks: RefCell<HashMap<SessionId, (std::time::Instant, Option<u64>)>>,
+    /// What children this Host has not opened spent, read once from the store ([`Host::warm_stats`]).
+    cold: RefCell<HashMap<SessionId, stats::Cold>>,
 }
 
 /// A root session's mandate: its mode, the whole workspace, no budget limit (children get theirs
@@ -412,7 +435,6 @@ pub(crate) fn root_mandate(mode: Mode) -> Mandate {
         rules: Vec::new(),
         budget: Budget {
             tokens: u64::MAX,
-            cost_micros: u64::MAX,
             deadline_ms: None,
             agents: u32::MAX,
             concurrency: u32::MAX,
@@ -423,8 +445,17 @@ pub(crate) fn root_mandate(mode: Mode) -> Mandate {
 }
 
 fn spill_name(session: &SessionId, call: &CallId) -> String {
-    let h = blake3::hash(format!("{}\0{}", session.0, call.0).as_bytes());
-    h.to_hex().chars().take(16).collect()
+    let mut h = blake3::Hasher::new();
+    h.update(session.0.as_bytes());
+    h.update(&[0]);
+    h.update(call.0.as_bytes());
+    // The hex form is plain ASCII, so the first 16 bytes are always a char boundary.
+    h.finalize()
+        .to_hex()
+        .as_str()
+        .get(..16)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// A cell path with `..` could name anything (links): it is widened to the whole cell, so the
@@ -444,6 +475,14 @@ fn widen(t: Touch) -> Touch {
     } else {
         t
     }
+}
+
+/// What the model reads of the person's `/goal` at the end of every request.
+fn goal_note(goal: &str) -> String {
+    format!(
+        "<goal>{goal}</goal>\nThe person set this goal for the session (/goal). Keep working \
+         toward it across turns; when it is reached, say so plainly. They clear it with /goal clear."
+    )
 }
 
 /// The text of the session's first Operator message.
@@ -549,6 +588,7 @@ impl<S: Store, M: Model> Host<S, M> {
             notices: RefCell::default(),
             denials: RefCell::default(),
             clocks: RefCell::default(),
+            cold: RefCell::default(),
         };
         Ok(host)
     }
@@ -564,7 +604,7 @@ impl<S: Store, M: Model> Host<S, M> {
                 system: role.system.clone(),
                 ..Effective::default()
             };
-            let tools = self.catalog(&eff, &role.name).declared();
+            let tools = self.catalog(&eff, &role.name).declared().to_vec();
             for (format, n) in model::fixed_bytes(&role.system, &tools) {
                 if n > PREFIX_LIMIT {
                     // Name the biggest declarations so the fix (Deferred, a shorter text) is clear.
@@ -603,19 +643,23 @@ impl<S: Store, M: Model> Host<S, M> {
         self.bus.subscribe()
     }
 
+    fn bump_seq(&self, topic: Topic) -> Seq {
+        let mut m = self.seqs.borrow_mut();
+        let n = m.entry(topic).or_insert(0);
+        *n += 1;
+        Seq(*n)
+    }
+
     /// Announces a change of `topic` under its next number.
     fn publish(&self, topic: Topic, change: Change) {
-        let seq = {
-            let mut m = self.seqs.borrow_mut();
-            let n = m.entry(topic.clone()).or_insert(0);
-            *n += 1;
-            Seq(*n)
-        };
-        drop(self.bus.send(Event::Delta {
-            topic,
-            seq,
-            change: Box::new(change),
-        }));
+        let seq = self.bump_seq(topic.clone());
+        if self.bus.receiver_count() > 0 {
+            drop(self.bus.send(Event::Delta {
+                topic,
+                seq,
+                change: Box::new(change),
+            }));
+        }
     }
 
     /// The number of the last delta of `topic`: a snapshot taken now carries it.
@@ -696,11 +740,26 @@ impl<S: Store, M: Model> Host<S, M> {
     pub fn tool_infos(&self, id: &SessionId) -> Result<Vec<ToolInfo>, Error> {
         let live = self.get(id)?;
         let c = live.config()?;
-        let cat = self.catalog(&live.effective.borrow(), &c.role);
-        let loaded: std::collections::BTreeSet<String> = session::fold(&live.entries.borrow())
-            .loaded
-            .into_iter()
-            .collect();
+        let cat = self.catalog_of(&live, &c.role);
+        let loaded: std::collections::BTreeSet<String> = catalog::loaded(&live.entries.borrow());
+        let mandate = self.mandate_of(&live)?;
+        let rules = live.effective.borrow().rules();
+        let labels = live.labels();
+        let none = Json("{}".into());
+        // What the tool declares it touches before any argument is known, judged like a call:
+        // "may ask" for the list, not a decision (the real call is judged on its arguments).
+        let asks = |name: &str| {
+            self.registry.get(name).is_some_and(|tool| {
+                tool.touches(&serde_json::json!({}))
+                    .into_iter()
+                    .map(widen)
+                    .any(|t| {
+                        let s = Subject::new(name, &t, &none, &[], live.cell.root());
+                        log10_kernel::decide::decide_decision(&s, &rules, &labels, &mandate)
+                            == Decision::Ask
+                    })
+            })
+        };
         Ok(cat
             .tools()
             .iter()
@@ -709,6 +768,8 @@ impl<S: Store, M: Model> Host<S, M> {
                 summary: t.description.clone(),
                 exposure: t.exposure,
                 loaded: loaded.contains(&t.name),
+                group: t.group.clone(),
+                asks: asks(&t.name),
             })
             .collect())
     }
@@ -831,14 +892,19 @@ impl<S: Store, M: Model> Host<S, M> {
         self.approver_available(approver)?;
         let answers = entries
             .iter()
-            .filter_map(|e| match e {
+            .filter_map(|e| match e.admin() {
                 // "Always" answers live in the home file, which is canonical.
-                Entry::Admin(a @ Admin::Answer { scope, .. }) if *scope != Scope::Always => {
+                Some(a @ Admin::Answer { scope, .. }) if *scope != Scope::Always => {
                     self.seal.restore(a)
                 }
                 _ => None,
             })
             .collect();
+        let cached_labels = labels(&entries);
+        let mut cached_header = crate::store::Header::new(id.clone());
+        for e in &entries {
+            cached_header.apply(e);
+        }
         let live = Rc::new(Live {
             id: id.clone(),
             workspace: s.workspace.clone(),
@@ -851,17 +917,23 @@ impl<S: Store, M: Model> Host<S, M> {
             cancel: watch::channel(false).0,
             busy: Flag::new(false),
             compact_off: Flag::new(false),
+            model_ms: Flag::new(0),
+            opened: std::time::Instant::now(),
             relayed: RefCell::new(None),
+            catalog: RefCell::new(None),
+            request: RefCell::new(None),
             in_flight: RefCell::default(),
             in_nested: Flag::new(0),
             git: RefCell::new(log10_cell::snapshot(&s.workspace)),
+            labels: RefCell::new(cached_labels),
+            header: RefCell::new(cached_header),
         });
         self.live.borrow_mut().insert(id, Rc::clone(&live));
         // A child's log starts with the Fork that names its parent (`start_child`).
         let fresh = live.entries.borrow().iter().all(|e| {
             matches!(
-                e,
-                Entry::Admin(Admin::Fork {
+                e.admin(),
+                Some(Admin::Fork {
                     at: log10_proto::Seq(0),
                     ..
                 })
@@ -906,6 +978,7 @@ impl<S: Store, M: Model> Host<S, M> {
             self.recover(&live).await?;
         }
         self.store.put_blob(&eff.bytes()).await?;
+        self.check_model_labels(&live, &s.model)?;
         let cfg = Config {
             mode,
             approver,
@@ -968,7 +1041,7 @@ impl<S: Store, M: Model> Host<S, M> {
             effort: c.effort,
             provider: c.provider,
         };
-        self.push(live, Entry::Admin(admin)).await?;
+        self.push(live, Entry::Admin(Box::new(admin))).await?;
         let view = SettingsView {
             mode,
             approver: c.approver,
@@ -1009,6 +1082,8 @@ impl<S: Store, M: Model> Host<S, M> {
         if digest != c.digest {
             self.store.put_blob(&eff.bytes()).await?;
             *live.effective.borrow_mut() = eff;
+            *live.catalog.borrow_mut() = None;
+            live.request.borrow_mut().take();
             let new = Config {
                 digest,
                 ..c.clone()
@@ -1027,6 +1102,18 @@ impl<S: Store, M: Model> Host<S, M> {
             .map_err(|_| Error::Corrupt("config digest".into()))?;
         let body = self.store.get_blob(&Blob(*bytes.as_bytes())).await?;
         Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub fn is_live(&self, id: &SessionId) -> bool {
+        self.live.borrow().contains_key(id)
+    }
+
+    pub fn with_entries<T>(
+        &self,
+        id: &SessionId,
+        f: impl FnOnce(&[Entry]) -> T,
+    ) -> Result<T, Error> {
+        Ok(f(&self.get(id)?.entries.borrow()))
     }
 
     pub fn entries(&self, id: &SessionId) -> Result<Vec<Entry>, Error> {
@@ -1054,24 +1141,50 @@ impl<S: Store, M: Model> Host<S, M> {
     }
 
     async fn push(&self, live: &Live, e: Entry) -> Result<(), Error> {
+        let spends =
+            matches!(&e, Entry::Turn { .. }) || matches!(e.admin(), Some(Admin::Charge { .. }));
         let seq = self.store.append(&live.id, &e).await?;
-        let item = Item {
-            seq,
-            entry: e.clone(),
-        };
+        let topic = Topic::Session(live.id.clone());
+        if self.bus.receiver_count() > 0 {
+            let item = Item {
+                seq,
+                entry: e.clone(),
+            };
+            self.publish(topic, Change::Item(item));
+        } else {
+            self.bump_seq(topic);
+        }
         let n = live.entries.borrow().len();
         if usize::try_from(seq.0).ok() == Some(n) {
+            if let Entry::Said { labels, .. } | Entry::Result { labels, .. } = &e {
+                let mut cached = live.labels.borrow_mut();
+                for l in &labels.0 {
+                    if !cached.0.contains(l) {
+                        cached.0.insert(l.clone());
+                    }
+                }
+            }
+            live.header.borrow_mut().apply(&e);
             live.entries.borrow_mut().push(e);
         } else {
             // Memory is behind the log (an earlier append failed after writing): follow the log.
             let all = self.store.read(&live.id, log10_proto::Seq(0)).await?;
+            let mut h = crate::store::Header::new(live.id.clone());
+            for entry in &all {
+                h.apply(entry);
+            }
+            *live.labels.borrow_mut() = labels(&all);
+            *live.header.borrow_mut() = h;
             *live.entries.borrow_mut() = all;
         }
-        self.publish(Topic::Session(live.id.clone()), Change::Item(item));
+        live.request.borrow_mut().take();
         if let Some(e) = live.entries.borrow().last() {
             for x in self.registry.extensions() {
                 x.on_entry(&live.id, e);
             }
+        }
+        if spends {
+            self.publish_stats(live);
         }
         Ok(())
     }
@@ -1096,7 +1209,7 @@ impl<S: Store, M: Model> Host<S, M> {
             Ok(()) => end,
             Err(e) => Err(e),
         };
-        self.after_turn(id, &end);
+        self.after_turn(id, &end).await;
         end
     }
 
@@ -1110,30 +1223,41 @@ impl<S: Store, M: Model> Host<S, M> {
         self.check_git(id).await?;
         live.compact_off.set(false);
         self.refresh(&live).await?;
+        // A turn that ended in an error after logging calls left them without Results; the
+        // projection stops at such a group, so nothing said after it would reach the model.
+        self.recover(&live).await?;
         if let Some(i) = input {
             let by = match &i {
                 Input::Operator(o, _) => Some(*o),
                 _ => None,
             };
             let entry = i.entry();
-            if let Some(op) = by
-                && self.try_slash(&live, op, &entry).await?
-            {
-                return Ok(if *live.cancel.borrow() {
-                    TurnEnd::Cancelled
-                } else {
-                    TurnEnd::Done
-                });
+            let slash = match by {
+                Some(op) => self.try_slash(&live, op, &entry).await?,
+                None => None,
+            };
+            match slash {
+                // A skill's body is in the log: the model takes it from here.
+                Some(true) => {}
+                Some(false) => {
+                    return Ok(if *live.cancel.borrow() {
+                        TurnEnd::Cancelled
+                    } else {
+                        TurnEnd::Done
+                    });
+                }
+                None => {
+                    let entry = self.admit(&live, entry).await?;
+                    self.load_inline(&live, &entry).await?;
+                    // Compact before the message enters the log, so the model reads it verbatim after.
+                    if !self.maybe_compact(&live, entry_bytes(&entry)).await? {
+                        return Ok(TurnEnd::Cancelled);
+                    }
+                    self.push(&live, entry).await?;
+                }
             }
-            let entry = self.admit(&live, entry).await?;
-            self.load_inline(&live, &entry).await?;
-            // Compact before the message enters the log, so the model reads it verbatim after.
-            if !self.maybe_compact(&live, entry_bytes(&entry)).await? {
-                return Ok(TurnEnd::Cancelled);
-            }
-            self.push(&live, entry).await?;
         }
-        let (mut refused, mut continued) = (false, false);
+        let (mut refused, mut continued, mut stalls, mut lowered) = (false, false, 0u8, false);
         for round in 0..MAX_ROUNDS {
             if *live.cancel.borrow() {
                 return Ok(TurnEnd::Cancelled);
@@ -1143,7 +1267,7 @@ impl<S: Store, M: Model> Host<S, M> {
             }
             // Messages from other agents enter at the round start, written by this loop (§3.9).
             self.take_mail(&live).await?;
-            let (calls, cut) = match self.round(&live).await {
+            let (calls, cut, empty) = match self.round(&live, std::mem::take(&mut lowered)).await {
                 Ok(Some(c)) => c,
                 Ok(None) => return Ok(TurnEnd::Cancelled),
                 // The provider refused the size: shrink the context once, then ask again.
@@ -1156,11 +1280,31 @@ impl<S: Store, M: Model> Host<S, M> {
                 }
                 Err(e) => return Err(e),
             };
-            // An answer cut at the output limit is told once per turn and continued (S2).
-            if calls.is_empty() && cut && !continued {
+            // No text and no call (empty, or only thinking, cut or not) means the model did not
+            // converge. Replaying its thinking and asking again keeps it thinking, so the retry
+            // sends no thinking back and lowers it for that one round; the third is a failure.
+            if empty {
+                stalls += 1;
+                if stalls > 2 {
+                    return Ok(TurnEnd::Failed {
+                        message: "the model answered with no text and no call three times".into(),
+                    });
+                }
+                lowered = true;
+                let note = "Your answer was empty (only thinking, or cut before any text). Take                             the next concrete step now: call a tool, or answer briefly.";
+                self.say_host(&live, note).await?;
+                continue;
+            }
+            // An answer with text cut at the output limit is told once per turn and continued
+            // (S2); a second cut is a failure, not a finished answer: the work was never done.
+            if calls.is_empty() && cut {
+                if continued {
+                    return Ok(TurnEnd::Failed {
+                        message: "the answer was cut at the output limit twice".into(),
+                    });
+                }
                 continued = true;
-                let note = "Your answer was cut at the output limit. Continue where it stopped, \
-                            in smaller parts.";
+                let note = "Your answer was cut at the output limit. Continue where it stopped,                             in smaller parts.";
                 self.say_host(&live, note).await?;
                 continue;
             }
@@ -1169,6 +1313,14 @@ impl<S: Store, M: Model> Host<S, M> {
             }
             // A task that spent its mandate's budget stops before it does more (§3.9).
             if let Some(why) = self.over_budget(&live)? {
+                // Every logged call gets its Result, or the log stays open at this group.
+                for c in &calls {
+                    let out = Output {
+                        status: Outcome::Cancelled,
+                        ..Output::ok(format!("not run: {why}"))
+                    };
+                    self.commit(&live, &c.id, out, Vec::new()).await?;
+                }
                 return Ok(TurnEnd::Failed { message: why });
             }
             if self.calls(&live, &calls).await? {
@@ -1227,12 +1379,29 @@ impl<S: Store, M: Model> Host<S, M> {
         Catalog::new(groups, tools.collect(), &s)
     }
 
+    /// [`Host::catalog`] as the session's cache: the same settings and role decide the same list,
+    /// so the schema parses and exposure tables run only when `refresh` swapped the settings.
+    fn catalog_of(&self, live: &Live, role: &RoleName) -> Rc<Catalog> {
+        if let Some(c) = live.catalog.borrow().as_ref() {
+            return Rc::clone(c);
+        }
+        let c = Rc::new(self.catalog(&live.effective.borrow(), role));
+        *live.catalog.borrow_mut() = Some(Rc::clone(&c));
+        c
+    }
+
     /// The request the log projects to under the session's role and settings.
     fn request(&self, live: &Live, c: &Config) -> Request {
-        let eff = live.effective.borrow();
+        let len = live.entries.borrow().len();
+        if let Some((at, req)) = live.request.borrow_mut().take()
+            && at == len
+        {
+            return req;
+        }
+        let system = live.effective.borrow().system.clone();
         let cfg = Cfg {
-            system: eff.system.clone(),
-            tools: self.catalog(&eff, &c.role).declared(),
+            system,
+            tools: self.catalog_of(live, &c.role).declared().to_vec(),
         };
         let mut req = project(&live.entries.borrow(), &cfg);
         if self.min_reasoning {
@@ -1245,13 +1414,42 @@ impl<S: Store, M: Model> Host<S, M> {
     async fn load(&self, live: &Live, req: &Request) -> Result<(), Error> {
         let need = {
             let have = live.blobs.borrow();
-            model::missing(req, &|b| have.get(b).map(|_| Vec::new()))
+            model::missing(req, &|b| have.get(b).map(Vec::as_slice))
         };
         for b in need {
             let body = self.store.get_blob(&b).await?;
             live.blobs.borrow_mut().insert(b, body);
         }
         Ok(())
+    }
+
+    /// Refuses models whose `models.toml` `labels` do not list every restricted label in context.
+    fn check_model_labels(&self, live: &Live, model: &str) -> Result<(), Error> {
+        let eff = live.effective.borrow();
+        let labels = live.labels();
+        let allowed = &self.models.info(model).labels;
+        for l in &labels.0 {
+            let restricted =
+                l.0 == log10_proto::PRIVATE || eff.home.restricted.iter().any(|r| r.label == *l);
+            if restricted && !allowed.iter().any(|a| a == &l.0) {
+                return Err(Error::Refused(format!(
+                    "model `{model}` does not accept the `{}` label (models.toml labels)",
+                    l.0
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn switch_model(&self, id: &SessionId, model: &str) -> Result<(), Error> {
+        let live = self.get(id)?;
+        self.check_model_labels(&live, model)?;
+        let before = live.config()?;
+        let cfg = Config {
+            model: model.to_owned(),
+            ..before.clone()
+        };
+        self.record(&live, Some(before), cfg).await
     }
 
     /// Sends `req` (every request, a summary's too, goes through here) and collects the answer.
@@ -1262,41 +1460,60 @@ impl<S: Store, M: Model> Host<S, M> {
         req: &Request,
         model_id: &str,
         partial: bool,
+        lowered: bool,
     ) -> Result<Option<Answered>, Error> {
+        self.check_model_labels(live, model_id)?;
         self.load(live, req).await?;
         // The cache is taken out so no borrow is held across the send.
         let c = live.config()?;
         let blobs = std::mem::take(&mut *live.blobs.borrow_mut());
         let settings = model::Settings {
             model: model_id.to_owned(),
-            effort: c.effort.or_else(|| self.effort.clone()),
+            // "off" is sent as "low" by a model that cannot switch thinking off.
+            effort: if lowered {
+                Some("off".into())
+            } else {
+                c.effort.or_else(|| self.effort.clone())
+            },
             max_output: None,
             provider: c.provider,
             session: Some(live.id.0.clone()),
         };
         let seed = live.entries.borrow().len() as u64;
-        let resolve = |b: &Blob| blobs.get(b).cloned();
-        let sent = with_retry(seed, &self.sleep, || {
-            self.model.send(req, &settings, &resolve)
+        let resolve = |b: &Blob| blobs.get(b).map(Vec::as_slice);
+        // The whole answer is one attempt: a stream that breaks midway (idle timeout, reset) is
+        // retried like a failed open. Nothing of it was logged yet, so the retry loses nothing.
+        let answered = with_retry(seed, &self.sleep, || {
+            self.gather(live, req, &settings, &resolve, partial)
         });
-        let opened = tokio::select! {
-            r = sent => Some(r),
+        let t0 = std::time::Instant::now();
+        let got = tokio::select! {
+            r = answered => Some(r),
             () = live.cancelled() => None,
         };
         *live.blobs.borrow_mut() = blobs;
-        let Some(opened) = opened else {
-            return Ok(None);
-        };
-        let mut rx = opened?;
+        let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        live.model_ms.set(live.model_ms.get().saturating_add(ms));
+        got.transpose()
+    }
+
+    /// One send and its whole stream, gathered.
+    async fn gather(
+        &self,
+        live: &Live,
+        req: &Request,
+        settings: &model::Settings,
+        resolve: model::Resolve<'_>,
+        partial: bool,
+    ) -> Result<Answered, Error> {
+        let mut rx = self.model.send(req, settings, resolve).await?;
         let mut out = Answered::default();
-        loop {
-            let item = tokio::select! {
-                i = rx.recv() => i,
-                () = live.cancelled() => return Ok(None),
-            };
-            match item {
+        let mut shown = false;
+        let end = loop {
+            match rx.recv().await {
                 Some(Ok(ModelEvent::Text(t))) => {
-                    if partial {
+                    if partial && self.bus.receiver_count() > 0 {
+                        shown = true;
                         drop(self.bus.send(Event::Partial {
                             session: live.id.clone(),
                             text: t.clone(),
@@ -1309,25 +1526,63 @@ impl<S: Store, M: Model> Host<S, M> {
                 Some(Ok(ModelEvent::Usage(u))) => out.usage = u,
                 Some(Ok(ModelEvent::Stop(s))) => {
                     out.cut = s == model::Stop::MaxTokens;
-                    return Ok(Some(out));
+                    break Ok(std::mem::take(&mut out));
                 }
-                None => return Ok(Some(out)),
-                Some(Err(e)) => return Err(e.into()),
+                // Closed without its final event: an incomplete answer, never a finished one.
+                None => {
+                    let e = ModelError::Retryable("stream ended before the final event".into());
+                    break Err(e.into());
+                }
+                Some(Err(e)) => break Err(e.into()),
             }
+        };
+        // What screens were shown of a failed attempt is void: a retry streams it again.
+        if end.is_err() && shown {
+            drop(self.bus.send(Event::PartialReset {
+                session: live.id.clone(),
+            }));
         }
+        end
     }
 
     /// One model round: project, send, stream, log the Turn. `None` when cancelled; else the
-    /// calls, and whether the answer stopped at the output limit.
-    async fn round(&self, live: &Live) -> Result<Option<(Vec<Call>, bool)>, Error> {
+    /// calls, whether the answer stopped at the output limit, and whether it said nothing (no
+    /// text, no call).
+    async fn round(
+        &self,
+        live: &Live,
+        lowered: bool,
+    ) -> Result<Option<(Vec<Call>, bool, bool)>, Error> {
         let c = live.config()?;
-        let req = self.request(live, &c);
-        let Some(a) = self.exchange(live, &req, &c.model, true).await? else {
+        let mut req = self.request(live, &c);
+        // The goal goes last, outside the log: it survives a Fold and never moves the prefix.
+        if let Some(g) = crate::session::goal(&live.entries.borrow()) {
+            req.messages.push(KMessage {
+                role: KRole::User,
+                from: Some(Speaker::System {
+                    from: "host".into(),
+                }),
+                parts: vec![KPart::Text(goal_note(&g))],
+            });
+        }
+        let Some(mut a) = self.exchange(live, &req, &c.model, true, lowered).await? else {
             return Ok(None);
         };
+        // A call the provider sent without an id gets one unique in this log: the Turn's position
+        // and the call's place in it (a provider may refuse an id repeated across turns).
+        let at = live.entries.borrow().len();
+        for (k, call) in a.calls.iter_mut().enumerate() {
+            if call.id.0.is_empty() {
+                call.id = CallId(format!("call_{at}_{k}"));
+            }
+        }
+        let empty = a.text.trim().is_empty() && a.calls.is_empty();
+        // Thinking that ended in no text and no call is not kept: it is not replayed.
         let mut reasoning = Vec::new();
-        for r in a.reasoning {
-            reasoning.push(self.put(live, r.into_bytes()).await?);
+        if !empty {
+            for r in a.reasoning {
+                reasoning.push(self.put(live, r.into_bytes()).await?);
+            }
         }
         let turn = Entry::Turn {
             text: a.text,
@@ -1337,7 +1592,7 @@ impl<S: Store, M: Model> Host<S, M> {
             model: c.model,
         };
         self.push(live, turn).await?;
-        Ok(Some((a.calls, a.cut)))
+        Ok(Some((a.calls, a.cut, empty)))
     }
 
     /// Compacts when the next request, `extra` bytes larger, reaches the model's threshold: the
@@ -1351,8 +1606,11 @@ impl<S: Store, M: Model> Host<S, M> {
         }
         let req = self.request(live, &c);
         self.load(live, &req).await?;
-        let bytes = request_bytes(&req, &live.blobs.borrow()) + extra;
+        let tools_bytes = self.catalog_of(live, &c.role).declared_bytes();
+        let bytes = request_bytes(&req, tools_bytes, &live.blobs.borrow()) + extra;
         if bytes.div_ceil(BYTES_PER_TOKEN) < compact_at(info.window, info.tier_boundary) {
+            // The next request is this one unless the log changes before the round (mail).
+            *live.request.borrow_mut() = Some((live.entries.borrow().len(), req));
             return Ok(true);
         }
         self.compact(live, false).await
@@ -1380,7 +1638,19 @@ impl<S: Store, M: Model> Host<S, M> {
                 from: None,
                 parts: vec![KPart::Text(ask.into())],
             });
-            match self.exchange(live, &asked, &c.model, false).await {
+            let got = self.exchange(live, &asked, &c.model, false, false).await;
+            // A summary costs like any round: counted in the session's charges (budgets).
+            if let Ok(Some(a)) = &got
+                && a.usage != Usage::default()
+            {
+                let charge = Admin::Charge {
+                    by: format!("compaction {}", c.model),
+                    usage: a.usage,
+                    model: c.model.clone(),
+                };
+                self.push(live, Entry::Admin(Box::new(charge))).await?;
+            }
+            match got {
                 Ok(None) => return Ok(false),
                 Ok(Some(a)) if !a.text.trim().is_empty() => {
                     // Marked, so the model does not take it for a new request (S5). A forced
@@ -1479,8 +1749,8 @@ impl<S: Store, M: Model> Host<S, M> {
             } else {
                 0
             };
-            let body = catalog::search_call(cat, &args, schemas);
-            loaded.extend(catalog::referenced(&body));
+            let (body, found) = catalog::search_call(cat, &args, schemas);
+            loaded.extend(found);
             return Prep::Done(Output::ok(body));
         }
         let resolved = if c.tool == catalog::CALL {
@@ -1523,9 +1793,8 @@ impl<S: Store, M: Model> Host<S, M> {
         let mut end = false;
         let mut shown: Vec<ResultFiles> = Vec::new();
         let role = live.config()?.role;
-        let cat = self.catalog(&live.effective.borrow(), &role);
-        let mut loaded: Vec<String> = session::fold(&live.entries.borrow())
-            .loaded
+        let cat = self.catalog_of(live, &role);
+        let mut loaded: Vec<String> = catalog::loaded(&live.entries.borrow())
             .into_iter()
             .collect();
         let before = loaded.len();
@@ -1615,9 +1884,9 @@ impl<S: Store, M: Model> Host<S, M> {
             let tools = loaded.split_off(before);
             self.push(
                 live,
-                Entry::Admin(Admin::Loaded {
+                Entry::Admin(Box::new(Admin::Loaded {
                     tools: tools.clone(),
-                }),
+                })),
             )
             .await?;
             if let Ok(infos) = self.tool_infos(&live.id) {
@@ -1642,9 +1911,22 @@ impl<S: Store, M: Model> Host<S, M> {
         };
         let mut grants = Vec::with_capacity(touches.len());
         let mut rules = Vec::new();
+        // One JSON form of the arguments serves every touch's gate and its extension votes.
+        let args_json = Json(args.to_string());
+        let labels = live.labels();
         for t in touches {
             match self
-                .authorize(live, &tool.spec().paths, name, t, args)
+                .authorize_with(
+                    live,
+                    &tool.spec().paths,
+                    name,
+                    t,
+                    args,
+                    None,
+                    true,
+                    &args_json,
+                    &labels,
+                )
                 .await
             {
                 Ok((g, used)) => {
@@ -1735,7 +2017,12 @@ impl<S: Store, M: Model> Host<S, M> {
         let Ok(role) = live.config().map(|c| c.role) else {
             return command.await;
         };
-        let cat = self.catalog(&live.effective.borrow(), &role);
+        let cat = self.catalog_of(live, &role);
+        // A nested call never loads a tool into the model's list, so one snapshot of the loaded
+        // names serves every nested call instead of a log rev-scan per call.
+        let loaded: Vec<String> = catalog::loaded(&live.entries.borrow())
+            .into_iter()
+            .collect();
         let mut command = std::pin::pin!(command);
         let mut busy = FuturesUnordered::new();
         loop {
@@ -1748,8 +2035,9 @@ impl<S: Store, M: Model> Host<S, M> {
                         continue;
                     }
                     let cat = &cat;
+                    let mut loaded = loaded.clone();
                     busy.push(async move {
-                        let o = self.nested_call(live, cat, &tool, args).await;
+                        let o = self.nested_call(live, cat, &tool, args, &mut loaded).await;
                         (k, tool, o)
                     });
                 }
@@ -1765,17 +2053,20 @@ impl<S: Store, M: Model> Host<S, M> {
 
     /// A call a command made with `tool NAME ...`: resolved and gated like the model's own, but
     /// never asked (the command is waiting), and its output goes to the command whole, not shaped.
-    async fn nested_call(&self, live: &Live, cat: &Catalog, name: &str, args: Value) -> Output {
+    async fn nested_call(
+        &self,
+        live: &Live,
+        cat: &Catalog,
+        name: &str,
+        args: Value,
+        loaded: &mut [String],
+    ) -> Output {
         let c = Call {
             id: CallId(String::new()),
             tool: name.to_owned(),
             args: Json(args.to_string()),
         };
-        // A nested call never loads a tool into the model's list: what it adds is dropped.
-        let mut loaded: Vec<String> = session::fold(&live.entries.borrow())
-            .loaded
-            .into_iter()
-            .collect();
+        let mut loaded = loaded.to_vec();
         let (tool, name, args, touches) = match self.prepare(&c, cat, &mut loaded) {
             Prep::Done(o) => return o,
             Prep::Run {
@@ -1790,16 +2081,31 @@ impl<S: Store, M: Model> Host<S, M> {
                 "error: `{name}` waits on a person or a child session; call it directly, not from a command"
             ));
         }
-        if touches.iter().any(|t| t.target.0.starts_with("cell:")) {
+        if touches.iter().any(|t| {
+            log10_kernel::key::canonical_target(&t.target.0).is_some_and(|c| c.starts_with("cell:"))
+        }) {
             return Output::error(format!(
                 "error: `{name}` works in the cell; do it in the command itself"
             ));
         }
         let mut grants = Vec::with_capacity(touches.len());
         let mut outside = Vec::new();
+        // One JSON form of the arguments serves every touch's gate and its extension votes.
+        let args_json = Json(args.to_string());
+        let labels = live.labels();
         for t in &touches {
             match self
-                .authorize_with(live, &tool.spec().paths, &name, t, &args, None, false)
+                .authorize_with(
+                    live,
+                    &tool.spec().paths,
+                    &name,
+                    t,
+                    &args,
+                    None,
+                    false,
+                    &args_json,
+                    &labels,
+                )
                 .await
             {
                 Ok((g, used)) => {
@@ -1889,7 +2195,7 @@ impl<S: Store, M: Model> Host<S, M> {
             .config()
             .map(|c| c.role)
             .unwrap_or(RoleName(String::new()));
-        let cat = self.catalog(&live.effective.borrow(), &role);
+        let cat = self.catalog_of(live, &role);
         for (c, how) in open {
             let (out, rules) = match how {
                 Recovery::Unknown => (
@@ -1928,7 +2234,15 @@ impl<S: Store, M: Model> Host<S, M> {
         };
         let args = serde_json::json!({"host": host, "port": port});
         let (g, used) = self
-            .authorize(&live, &[], crate::egress::RELAY, &touch, &args)
+            .authorize(
+                &live,
+                &[],
+                crate::egress::RELAY,
+                &touch,
+                &args,
+                &Json(args.to_string()),
+                &live.labels(),
+            )
             .await?;
         live.relayed
             .borrow_mut()
@@ -1950,7 +2264,17 @@ impl<S: Store, M: Model> Host<S, M> {
         let live = self.get(id).map_err(|e| e.to_string())?;
         let may_ask = live.in_nested.get() == 0;
         let (g, used) = self
-            .authorize_with(&live, &[], tool, touch, args, None, may_ask)
+            .authorize_with(
+                &live,
+                &[],
+                tool,
+                touch,
+                args,
+                None,
+                may_ask,
+                &Json(args.to_string()),
+                &live.labels(),
+            )
             .await?;
         live.relayed
             .borrow_mut()
@@ -2019,6 +2343,7 @@ impl<S: Store, M: Model> Host<S, M> {
     /// The gate (§3.5): `decide` over the session's rules, labels and mandate; a Grant when it
     /// allows, the approver when it asks, a reason when it refuses. `paths` are the argument
     /// fields that hold cell paths.
+    #[allow(clippy::too_many_arguments, reason = "the gate's one extra switch")]
     async fn authorize(
         &self,
         live: &Live,
@@ -2026,13 +2351,18 @@ impl<S: Store, M: Model> Host<S, M> {
         name: &str,
         touch: &Touch,
         args: &Value,
+        args_json: &Json,
+        labels: &Labels,
     ) -> Result<(Grant, Vec<String>), String> {
-        self.authorize_by(live, paths, name, touch, args, None)
-            .await
+        self.authorize_with(
+            live, paths, name, touch, args, None, true, args_json, labels,
+        )
+        .await
     }
 
     /// The gate; `by` is the Operator who made the call themselves (`/name`): a confirmation is
     /// then answered by them, except for a commit, which is still asked.
+    #[allow(clippy::too_many_arguments, reason = "the gate's one extra switch")]
     async fn authorize_by(
         &self,
         live: &Live,
@@ -2041,8 +2371,10 @@ impl<S: Store, M: Model> Host<S, M> {
         touch: &Touch,
         args: &Value,
         by: Option<&Operator>,
+        args_json: &Json,
+        labels: &Labels,
     ) -> Result<(Grant, Vec<String>), String> {
-        self.authorize_with(live, paths, name, touch, args, by, true)
+        self.authorize_with(live, paths, name, touch, args, by, true, args_json, labels)
             .await
     }
 
@@ -2058,19 +2390,14 @@ impl<S: Store, M: Model> Host<S, M> {
         args: &Value,
         by: Option<&Operator>,
         may_ask: bool,
+        args_json: &Json,
+        labels: &Labels,
     ) -> Result<(Grant, Vec<String>), String> {
-        let subject = Subject::new(
-            name,
-            touch,
-            &Json(args.to_string()),
-            paths,
-            live.cell.root(),
-        );
+        let subject = Subject::new(name, touch, args_json, paths, live.cell.root());
         // A child asks its root's approver under its own mandate; the run's answers are the
         // root's (§3.5: approvals never go up the owner chain).
         let root = self.root_live(live).map_err(|e| e.to_string())?;
         let cfg = root.config().map_err(|e| e.to_string())?;
-        let labels = live.labels();
         let mut rules = live.effective.borrow().rules();
         for a in live.answers.borrow().iter() {
             rules.add_answer(a.clone());
@@ -2083,7 +2410,7 @@ impl<S: Store, M: Model> Host<S, M> {
         let call = Call {
             id: CallId(String::new()),
             tool: name.to_owned(),
-            args: Json(args.to_string()),
+            args: args_json.clone(),
         };
         for x in self.registry.extensions() {
             if let Some(v) = x.vote(touch, &call) {
@@ -2101,7 +2428,7 @@ impl<S: Store, M: Model> Host<S, M> {
         let mandate = self.mandate_of(live).map_err(|e| e.to_string())?;
         let refused =
             |v: Verdict| refusal(name, subject.touch(), mandate.mode, !v.used().is_empty());
-        match grant::authorize(&subject, &rules, &labels, &mandate) {
+        match grant::authorize(&subject, &rules, labels, &mandate) {
             Ok(g) => {
                 let used = g.rules().to_vec();
                 return Ok((g, used));
@@ -2124,7 +2451,7 @@ impl<S: Store, M: Model> Host<S, M> {
             live.id.clone(),
             subject.clone(),
             &rules,
-            labels,
+            labels.clone(),
             &mandate,
             detail,
         )
@@ -2297,7 +2624,7 @@ impl<S: Store, M: Model> Host<S, M> {
         // The answer is in the log before any grant is spent; if it cannot be logged, the
         // waiters are refused (dropping the senders).
         let root = self.get(&r.root)?;
-        self.push(&root, Entry::Admin(r.record)).await?;
+        self.push(&root, Entry::Admin(Box::new(r.record))).await?;
         let mut grants = r.grants.into_iter();
         for tx in senders {
             tx.send(grants.next()).ok();

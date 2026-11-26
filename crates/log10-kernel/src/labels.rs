@@ -4,10 +4,17 @@
 use log10_proto::{Entry, Labels};
 
 pub fn labels(entries: &[Entry]) -> Labels {
-    entries.iter().fold(Labels::default(), |acc, e| match e {
-        Entry::Said { labels, .. } | Entry::Result { labels, .. } => acc.join(labels),
-        _ => acc,
-    })
+    let mut acc = Labels::default();
+    for e in entries {
+        if let Entry::Said { labels, .. } | Entry::Result { labels, .. } = e {
+            for l in &labels.0 {
+                if !acc.0.contains(l) {
+                    acc.0.insert(l.clone());
+                }
+            }
+        }
+    }
+    acc
 }
 
 #[cfg(test)]

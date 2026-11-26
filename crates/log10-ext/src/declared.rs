@@ -1,16 +1,25 @@
 //! What the declared extensions (skills, command tools) share: where their files are. A file is
 //! the user's own (`<kind>/` in the home, trusted) or comes in an extension bundle
-//! (`bundles/<name>/<kind>/`, a third party's text: never trusted).
+//! (`bundles/<name>/<kind>/` or `plugins/<name>/<kind>/`, a third party's text: never trusted).
 
 use log10_host::tool::Home;
+
+/// Each third-party bundle or plugin directory under `home` (`bundles/<name>`, `plugins/<name>`).
+pub(crate) fn bundles(home: &dyn Home) -> Vec<String> {
+    let mut v = Vec::new();
+    for root in ["bundles", "plugins"] {
+        v.extend(home.list(root).into_iter().map(|b| format!("{root}/{b}")));
+    }
+    v
+}
 
 /// (directory under the home, trusted): the user's own first, then each bundle's.
 pub(crate) fn dirs(home: &dyn Home, kind: &str) -> Vec<(String, bool)> {
     let mut v = vec![(kind.to_owned(), true)];
     v.extend(
-        home.list("bundles")
+        bundles(home)
             .into_iter()
-            .map(|b| (format!("bundles/{b}/{kind}"), false)),
+            .map(|b| (format!("{b}/{kind}"), false)),
     );
     v
 }
@@ -25,6 +34,12 @@ pub(crate) fn name_ok(n: &str) -> bool {
 
 /// A declared description in full (the tool spec), trimmed and cut to this many bytes.
 pub(crate) const DESCRIPTION_MAX: usize = 1024;
+
+/// `s` without the UTF-8 byte order mark. Home files lose it in `read_text`; this is for text read
+/// through the cell (workspace AGENTS.md layers), which has no such step.
+pub(crate) fn no_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
 
 /// The first line, cut to `max` bytes at a character boundary.
 pub(crate) fn one_line(s: &str, max: usize) -> String {

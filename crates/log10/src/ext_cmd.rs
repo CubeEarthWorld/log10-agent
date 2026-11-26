@@ -194,6 +194,9 @@ pub(crate) fn run(
             for b in fs.list("bundles") {
                 say(out, format!("bundle {b}"))?;
             }
+            for p in fs.list("plugins") {
+                say(out, format!("plugin {p}"))?;
+            }
             let cfg = fs.read("mcp.toml").unwrap_or_default();
             let t: toml::Table =
                 toml::from_str(&cfg).map_err(|e| format!("mcp.toml: {}", e.message()))?;
@@ -276,11 +279,13 @@ pub(crate) fn run(
                 say(out, format!("removed server {name}"))?;
                 return Ok(0);
             }
-            let b = home.join("bundles").join(name);
-            if name_ok(name) && b.is_dir() {
-                std::fs::remove_dir_all(&b).map_err(fail)?;
-                say(out, format!("removed bundle {name}"))?;
-                return Ok(0);
+            for root in ["bundles", "plugins"] {
+                let b = home.join(root).join(name);
+                if name_ok(name) && b.is_dir() {
+                    std::fs::remove_dir_all(&b).map_err(fail)?;
+                    say(out, format!("removed bundle {name}"))?;
+                    return Ok(0);
+                }
             }
             Err(format!("no server or bundle named `{name}`"))
         }
@@ -389,5 +394,10 @@ mod tests {
         );
         go(&["remove", "acme"], &h).unwrap();
         assert!(!h.join("bundles/acme").exists());
+        // Plugins in `plugins/<name>` are listed and removable too.
+        std::fs::create_dir_all(h.join("plugins/ponytail")).unwrap();
+        assert!(go(&["list"], &h).unwrap().contains("plugin ponytail"));
+        go(&["remove", "ponytail"], &h).unwrap();
+        assert!(!h.join("plugins/ponytail").exists());
     }
 }

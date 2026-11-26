@@ -1,0 +1,54 @@
+(* The context of one leader episode ("回", spec/v2/design.md §3.10): the rendering lives
+   outside the kernel (crates/log10-ext/src/lead/brief.rs); this model keeps only what
+   invariant 12 is about: which inputs an episode is built from, its size, and its labels.
+   Every input is a byte length; the summaries, runs and schedules carry labels.
+   Port of spec/lean/Log10/Model/Brief.lean. *)
+
+module Brief
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.Sum
+  use list.Map
+  use list.FoldLeft
+  use int.MinMax
+
+  (* crates/log10-ext/src/lead/brief.rs:BOUND *)
+  constant brief_bound : int = 8 * 1024
+
+  (* A summary placed in the brief (a coordinator's report, a recall result, an approved
+     note). *)
+  type piece = { p_len: int; p_labels: list int }
+
+  (* The only inputs an episode has (invariant 12): the piece that woke it, the last
+     exchange, the person's standing instructions, the runs, the open cards, the proposed
+     instructions and the schedules. *)
+  type present = {
+    trigger: piece;
+    exchange: piece;
+    standing: int;
+    runs: list piece;
+    cards: int;
+    proposals: int;
+    schedules: list piece;
+  }
+
+  type episode = { e_len: int; e_labels: list int }
+
+  function piece_lens (ps: list piece) : list int = map (fun p -> p.p_len) ps
+
+  (* the label fold step of `episode_of` (named: a helper lemma must see the same symbol) *)
+  function cat_labels (a: list int) (q: piece) : list int = a ++ q.p_labels
+
+  (* brief.rs:brief (cut from the end at `briefBound`) with the labels of every piece *)
+  function episode_of (p: present) : episode =
+    let pieces = Cons p.trigger (Cons p.exchange (p.runs ++ p.schedules)) in
+    let total = p.trigger.p_len + p.exchange.p_len + p.standing + sum (piece_lens p.runs)
+      + p.cards + p.proposals + sum (piece_lens p.schedules) in
+    { e_len = min total brief_bound;
+      e_labels = fold_left cat_labels Nil pieces }
+
+end

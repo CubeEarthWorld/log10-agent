@@ -15,6 +15,8 @@ fn line_of(text: &str, idx: usize) -> usize {
 /// A replacement may match at most this often, and may not grow the file past `MAX_FILE`.
 const MAX_MATCHES: usize = 10_000;
 const MAX_FILE: usize = 64 << 20;
+/// Longest screen diff kept; JSON escaping may double it and it must stay under `exec::MAX_LINE`.
+const MAX_DIFF: usize = 1 << 20;
 
 /// Line numbers of the sorted byte offsets `idx`, in one pass over `text`.
 fn line_numbers(text: &str, idx: &[usize]) -> Vec<usize> {
@@ -35,8 +37,18 @@ fn collapse(l: &str) -> String {
 
 /// Why `old` was not found in `content`: line endings, whitespace, or something else.
 fn diagnose(content: &str, old: &str) -> String {
-    let (c, o) = (content.replace('\r', ""), old.replace('\r', ""));
-    if let Some(i) = c.find(&o) {
+    use std::borrow::Cow;
+    let c: Cow<str> = if content.contains('\r') {
+        Cow::Owned(content.replace('\r', ""))
+    } else {
+        Cow::Borrowed(content)
+    };
+    let o: Cow<str> = if old.contains('\r') {
+        Cow::Owned(old.replace('\r', ""))
+    } else {
+        Cow::Borrowed(old)
+    };
+    if let Some(i) = c.find(o.as_ref()) {
         return format!(
             "not found: line endings differ (the text is at line {})",
             line_of(&c, i)
@@ -59,12 +71,13 @@ fn diagnose(content: &str, old: &str) -> String {
         .unwrap_or_default();
     let best = c
         .lines()
+        .zip(&fl)
         .enumerate()
         .take(20_000)
-        .map(|(i, l)| {
+        .map(|(i, (l, collapsed))| {
             (
                 i,
-                TextDiff::from_chars(key.as_str(), clip(&collapse(l), 200).as_str()).ratio(),
+                TextDiff::from_chars(key.as_str(), clip(collapsed, 200).as_str()).ratio(),
                 l,
             )
         })
@@ -91,13 +104,19 @@ impl Tools {
             .filter(|e| !e.is_empty())
             .ok_or("missing non-empty array argument `edits`")?;
         let p = self.resolve(shown)?;
-        let bytes = tokio::fs::read(&p).await.map_err(|e| {
+        let meta = tokio::fs::metadata(&p).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 format!("{shown} does not exist; create it with `write`")
             } else {
                 format!("{shown}: {e}")
             }
         })?;
+        if meta.len() > MAX_FILE as u64 {
+            return Err(format!("{shown} is larger than {} MiB", MAX_FILE >> 20));
+        }
+        let bytes = tokio::fs::read(&p)
+            .await
+            .map_err(|e| format!("{shown}: {e}"))?;
         let content =
             String::from_utf8(bytes).map_err(|_| format!("{shown} is not valid UTF-8"))?;
         let crlf = content.contains("\r\n");
@@ -123,7 +142,13 @@ impl Tools {
                     "{at}old_string must be non-empty and differ from new_string"
                 ));
             }
-            let (old, new) = (fix(old), fix(new));
+            // The bytes as given win when they are in the file (a file with mixed endings);
+            // otherwise the CRLF form, and the new text follows the form that matched.
+            let (old, new) = if !crlf || (old.contains('\n') && updated.contains(old)) {
+                (old.to_owned(), new.to_owned())
+            } else {
+                (fix(old), fix(new))
+            };
             let hits: Vec<usize> = updated
                 .match_indices(&old)
                 .map(|(i, _)| i)
@@ -156,19 +181,34 @@ impl Tools {
                     MAX_FILE >> 20
                 ));
             }
-            updated = if all {
-                updated.replace(&old, &new)
-            } else {
-                updated.replacen(&old, &new, 1)
-            };
+            // The offsets are already known: assemble instead of searching the text again.
+            // Every index is a `match_indices` offset, so it always lands on a char boundary.
+            let mut built = String::with_capacity(grown);
+            let mut at = 0;
+            for h in hits.iter().take(n) {
+                built.push_str(updated.get(at..*h).unwrap_or_default());
+                built.push_str(&new);
+                at = h + old.len();
+            }
+            built.push_str(updated.get(at..).unwrap_or_default());
+            updated = built;
             count += n;
         }
         write_atomic(&p, updated.as_bytes()).await?;
-        let diff = TextDiff::from_lines(&content, &updated)
+        // The diff is for the screen only: bounded in time (Myers is O(ND) on a big file) and in
+        // size (the result travels as one JSONL line of at most `exec::MAX_LINE`).
+        let mut diff = TextDiff::configure()
+            .timeout(std::time::Duration::from_secs(2))
+            .diff_lines(&content, &updated)
             .unified_diff()
             .context_radius(3)
             .header(shown, shown)
             .to_string();
+        if diff.len() > MAX_DIFF {
+            let total = diff.len();
+            diff.truncate(diff.floor_char_boundary(MAX_DIFF));
+            diff.push_str(&format!("\n[diff cut: {total} bytes]\n"));
+        }
         Ok(Output {
             model: format!(
                 "edited {shown} ({count} replacement{})",
@@ -176,6 +216,7 @@ impl Tools {
             ),
             display: Some(diff),
             exit: None,
+            attachments: Vec::new(),
         })
     }
 }

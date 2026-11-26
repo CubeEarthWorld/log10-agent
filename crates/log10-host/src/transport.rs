@@ -69,12 +69,30 @@ impl<S: Store, M: Model> Drop for Resident<S, M> {
     }
 }
 
-/// Removes the discovery file when the Host stops, so clients do not find a dead socket.
-struct Guard(PathBuf);
+/// Removes the discovery file when the Host stops, so clients do not find a dead socket; a file
+/// another Host wrote since is that Host's and stays.
+struct Guard(PathBuf, String);
 impl Drop for Guard {
     fn drop(&mut self) {
-        std::fs::remove_file(&self.0).ok();
+        let home = self.0.parent().unwrap_or(&self.0);
+        if discover(home).is_some_and(|d| d.token == self.1) {
+            std::fs::remove_file(&self.0).ok();
+        }
     }
+}
+
+/// Whether a Host listens at `d`. A pipe busy with another client is a live Host too.
+fn alive(d: &Discovery) -> bool {
+    match open_client(&d.name) {
+        Ok(_) => true,
+        Err(Error::Io(e)) => busy(&e),
+        Err(_) => false,
+    }
+}
+
+/// ERROR_PIPE_BUSY: every instance of a live pipe is taken for the moment.
+pub fn busy(e: &std::io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(231)
 }
 
 /// Serves connections until cancelled. Runs on a `current_thread` runtime inside a `LocalSet`
@@ -84,6 +102,14 @@ pub async fn serve<S: Store + 'static, M: Model + 'static>(
     home: PathBuf,
 ) -> Result<(), Error> {
     tokio::fs::create_dir_all(&home).await?;
+    // One Host per home: a second would take the discovery file and orphan the first, which keeps
+    // its sessions locked. shortcut: two Hosts starting in the same instant can both pass this.
+    if let Some(d) = discover(&home).filter(alive) {
+        return Err(Error::Refused(format!(
+            "a Host already serves this home (pid {})",
+            d.pid
+        )));
+    }
     let token = token()?;
     let name = endpoint(&home, &token);
     // The socket exists before clients can find it.
@@ -99,7 +125,7 @@ pub async fn serve<S: Store + 'static, M: Model + 'static>(
     };
     let file = home.join(DISCOVERY);
     write_private(&file, &serde_json::to_vec(&discovery)?)?;
-    let _guard = Guard(file);
+    let _guard = Guard(file, token.clone());
     host.set_resident(true);
     let _resident = Resident(Rc::clone(&host));
     #[cfg(windows)]
@@ -301,6 +327,11 @@ async fn connection<S: Store + 'static, M: Model + 'static>(
                         send.push(Event::Partial { session, text });
                     }
                 }
+                Ok(Event::PartialReset { session }) => {
+                    if subs.contains_key(&Topic::Session(session.clone())) {
+                        send.push(Event::PartialReset { session });
+                    }
+                }
                 Ok(Event::Groups { session, calls, groups }) => {
                     if subs.contains_key(&Topic::Session(session.clone())) {
                         send.push(Event::Groups { session, calls, groups });
@@ -317,8 +348,14 @@ async fn connection<S: Store + 'static, M: Model + 'static>(
             },
             Some(ev) = out_rx.recv() => send.push(ev),
         }
+        let mut buf = Vec::new();
         for ev in &send {
-            if write_event(rd.get_mut(), ev).await.is_err() {
+            buf.clear();
+            if serde_json::to_writer(&mut buf, ev).is_err() {
+                return;
+            }
+            buf.push(b'\n');
+            if rd.get_mut().write_all(&buf).await.is_err() {
                 return;
             }
         }
@@ -363,6 +400,9 @@ async fn dispatch<S: Store + 'static, M: Model + 'static>(
     match cmd {
         Command::Hello { .. } => Err(Error::Refused("already bound".into())),
         Command::Subscribe { topic, from } => {
+            if let Topic::Stats(id) = &topic {
+                host.warm_stats(id).await;
+            }
             let (snap, seq) = snapshot_event(host, &topic, from)?;
             subs.insert(topic, seq);
             Ok(vec![snap])
@@ -398,7 +438,11 @@ async fn dispatch<S: Store + 'static, M: Model + 'static>(
             let mut launch = None;
             let (cell, cell_kind): (Rc<dyn Cell>, &'static str) = match cell.as_str() {
                 "none" => (Rc::new(NoCell), "none"),
-                "host" => (Rc::new(launch_executor(&workspace, &env)?), "host"),
+                "host" => {
+                    let memory =
+                        crate::settings::host_cell_memory(host.home()).map_err(Error::Config)?;
+                    (Rc::new(launch_executor(&workspace, &env, memory)?), "host")
+                }
                 "os" => {
                     if let Some(cell) = host.resident_os_cell(&session) {
                         (cell, "os")
@@ -552,7 +596,11 @@ pub const PUT_MAX: usize = 4 * 1024 * 1024;
 
 /// The cell executor as a child process, in the connecting side's directory with its chosen
 /// environment. The `--role cell-exec` entry is the CLI's (T1).
-fn launch_executor(workspace: &Path, env: &[(String, String)]) -> Result<ExecCell, Error> {
+fn launch_executor(
+    workspace: &Path,
+    env: &[(String, String)],
+    memory: Option<u64>,
+) -> Result<ExecCell, Error> {
     let exe = std::env::current_exe()?;
     let mut cmd = tokio::process::Command::new(exe);
     cmd.arg("--role")
@@ -568,6 +616,11 @@ fn launch_executor(workspace: &Path, env: &[(String, String)]) -> Result<ExecCel
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
+    // The Operator's setting, never the client's `env`.
+    match memory {
+        Some(b) => cmd.env(log10_cell::MEMORY_ENV, b.to_string()),
+        None => cmd.env_remove(log10_cell::MEMORY_ENV),
+    };
     let mut child = cmd.spawn()?;
     let stdin = child
         .stdin
@@ -591,22 +644,22 @@ fn snapshot<S: Store, M: Model>(
     Ok(match topic {
         Topic::Session(id) => {
             let skip = from.map(|s| s.0 as usize).unwrap_or(0);
-            State::Session(
-                host.entries(id)?
-                    .into_iter()
+            State::Session(host.with_entries(id, |es| {
+                es.iter()
                     .enumerate()
                     .skip(skip)
                     .map(|(i, entry)| Item {
                         seq: Seq(i as u64),
-                        entry,
+                        entry: entry.clone(),
                     })
-                    .collect(),
-            )
+                    .collect()
+            })?)
         }
         Topic::Fleet => State::Fleet(host.fleet()),
         Topic::Attention => State::Attention(host.cards()),
         Topic::Tools(id) => State::Tools(host.tool_infos(id)?),
         Topic::Settings => State::Settings(host.settings_view()?),
+        Topic::Stats(id) => State::Stats(Box::new(host.stats(id)?)),
     })
 }
 
@@ -616,6 +669,8 @@ pub struct Connection {
     rd: BufReader<Box<dyn Io>>,
     next: u64,
     pending: VecDeque<Event>,
+    /// Reused line buffer: parsed events are owned, so nothing retains it.
+    buf: String,
 }
 
 trait Io: AsyncRead + AsyncWrite + Unpin {}
@@ -625,8 +680,18 @@ impl Connection {
     /// Finds the resident Host, connects and authenticates. `NotFound` when none is running.
     pub async fn connect(home: &Path) -> Result<Self, Error> {
         let d = discover(home).ok_or_else(|| Error::NotFound("no resident host".into()))?;
-        let io: Box<dyn Io> = match open_client(&d.name) {
+        let mut opened = open_client(&d.name);
+        // The Host makes the next pipe instance right after each connect: wait up to 1 s for it.
+        for _ in 0..50 {
+            if !matches!(&opened, Err(Error::Io(e)) if busy(e)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            opened = open_client(&d.name);
+        }
+        let io: Box<dyn Io> = match opened {
             Ok(io) => io,
+            Err(Error::Io(e)) if busy(&e) => return Err(Error::Io(e)),
             Err(_) => {
                 // A Host that died without removing its file: nobody listens, and the file is
                 // removed unless a newer Host replaced it meanwhile.
@@ -640,6 +705,7 @@ impl Connection {
             rd: BufReader::new(io),
             next: 0,
             pending: VecDeque::new(),
+            buf: String::new(),
         };
         c.call(Command::Hello {
             version: VERSION.into(),
@@ -671,17 +737,17 @@ impl Connection {
             .await
             .map_err(|e| e.to_string())?;
         loop {
-            let mut text = String::new();
+            self.buf.clear();
             if self
                 .rd
-                .read_line(&mut text)
+                .read_line(&mut self.buf)
                 .await
                 .map_err(|e| e.to_string())?
                 == 0
             {
                 return Err("the host closed the connection".into());
             }
-            let ev: Event = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            let ev: Event = serde_json::from_str(&self.buf).map_err(|e| e.to_string())?;
             match ev {
                 Event::Reply { id: r, result } if r == id => return result,
                 other => self.pending.push_back(other),
@@ -694,10 +760,10 @@ impl Connection {
         if let Some(ev) = self.pending.pop_front() {
             return Ok(Some(ev));
         }
-        let mut text = String::new();
-        match self.rd.read_line(&mut text).await? {
+        self.buf.clear();
+        match self.rd.read_line(&mut self.buf).await? {
             0 => Ok(None),
-            _ => Ok(Some(serde_json::from_str(&text)?)),
+            _ => Ok(Some(serde_json::from_str(&self.buf)?)),
         }
     }
 }
@@ -1207,6 +1273,20 @@ mod tests {
         assert!(discover(&home).is_none(), "the stale file was left");
         // With no file at all the front also carries its own Host.
         assert!(Connection::attach(&home).await.unwrap().is_none());
+    }
+
+    /// A second Host on the same home would orphan the first with its sessions locked: it is
+    /// refused, and the first keeps its discovery file and its clients.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_second_host_on_a_served_home_is_refused() {
+        with_serve(vec![], |h, home| async move {
+            let before = discover(&home).unwrap();
+            let e = serve(h, home.clone()).await.unwrap_err();
+            assert!(matches!(e, Error::Refused(_)), "{e}");
+            assert_eq!(discover(&home), Some(before), "the first Host's file stays");
+            assert!(Connection::attach(&home).await.unwrap().is_some());
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "current_thread")]

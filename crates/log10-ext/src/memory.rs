@@ -131,16 +131,19 @@ impl Extension for Memory {
                 let cur = m.entry(session.clone()).or_default();
                 *cur = cur.join(labels);
             }
-            Entry::Admin(Admin::Config { role, .. }) => {
-                self.seen
-                    .roles
-                    .borrow_mut()
-                    .insert(session.clone(), role.clone());
-            }
-            Entry::Admin(Admin::End { .. }) => {
-                self.seen.labels.borrow_mut().remove(session);
-                self.seen.roles.borrow_mut().remove(session);
-            }
+            Entry::Admin(a) => match a.as_ref() {
+                Admin::Config { role, .. } => {
+                    self.seen
+                        .roles
+                        .borrow_mut()
+                        .insert(session.clone(), role.clone());
+                }
+                Admin::End { .. } => {
+                    self.seen.labels.borrow_mut().remove(session);
+                    self.seen.roles.borrow_mut().remove(session);
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -381,7 +384,7 @@ mod tests {
         let home = Rc::new(MemHome::default());
         let e = extension(home.clone());
         let config = |s: &str| {
-            Entry::Admin(Admin::Config {
+            Entry::Admin(Box::new(Admin::Config {
                 mode: log10_proto::Mode::Normal,
                 approver: log10_proto::Approver::None,
                 role: RoleName("general".into()),
@@ -391,7 +394,7 @@ mod tests {
                 course: Default::default(),
                 effort: None,
                 provider: None,
-            })
+            }))
         };
         for s in ["clean", "dirty"] {
             e.on_entry(&SessionId(s.into()), &config("/w"));

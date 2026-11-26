@@ -1,0 +1,39 @@
+(* Concurrent groups of one response's calls: crates/log10-kernel/src/batch.rs.
+   Port of spec/lean/Log10/Model/Batch.lean. A call is its list of normalised touches;
+   `plan` returns the groups themselves (the Rust ranges, unfolded). *)
+
+module Batch
+
+  use int.Int
+  use list.List
+  use list.Append
+  use list.Mem
+  use core.Core
+
+  (* mirrors crates/log10-proto/src/lib.rs:Touch *)
+  type touch = { t_target: list int; t_cls: klass }
+
+  (* mirrors crates/log10-kernel/src/batch.rs:clash (overlap = one is a segment prefix of
+     the other) *)
+  predicate clash (a b: touch) =
+    (is_prefix a.t_target b.t_target || is_prefix b.t_target a.t_target)
+    && (a.t_cls <> Read || b.t_cls <> Read)
+
+  (* a call clashes with the open group *)
+  predicate conflicts (group: list (list touch)) (c: list touch) =
+    exists o. mem o group /\ exists x. mem x o /\ exists y. mem y c /\ clash x y
+
+  (* mirrors crates/log10-kernel/src/batch.rs:plan (`cur` is the open group) *)
+  function plan_go (cur: list (list touch)) (cs: list (list touch)) :
+    list (list (list touch)) =
+    match cs with
+    | Nil -> if cur = Nil then Nil else Cons cur Nil
+    | Cons c rest ->
+      if conflicts cur c then Cons cur (plan_go (Cons c Nil) rest)
+      else plan_go (cur ++ Cons c Nil) rest
+    end
+
+  function plan (calls: list (list touch)) : list (list (list touch)) =
+    plan_go Nil calls
+
+end

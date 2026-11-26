@@ -11,7 +11,12 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn bin() -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_log10"));
+    bin_exe(std::path::Path::new(env!("CARGO_BIN_EXE_log10")))
+}
+
+/// The test binary at an explicit path, with the same environment.
+fn bin_exe(exe: &std::path::Path) -> Command {
+    let mut c = Command::new(exe);
     c.env("LOG10_PROVIDER", "openai-chat")
         .env("LOG10_BASE_URL", "http://127.0.0.1:1")
         .env("LOG10_MODEL", "m")
@@ -84,10 +89,20 @@ fn usage_errors_exit_2() {
 
 #[test]
 fn the_tui_without_a_terminal_ends_instead_of_waiting() {
-    for args in [&["tui"][..], &[]] {
-        let o = bin().args(args).timed();
-        assert!(o.status.code().is_some(), "{args:?}");
-    }
+    // `[]` with no console opens the GUI beside the exe; the GUI is resident and inherits this
+    // harness's output pipe, so the wait would be on a window that never closes. The no-console
+    // fallback is still exercised where the GUI is absent: the log10 binary copied bare.
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_log10"));
+    let alone = std::env::temp_dir().join(format!("log10-cli-nogui-{}", std::process::id()));
+    std::fs::create_dir_all(&alone).unwrap();
+    let copy = alone.join(exe.file_name().unwrap());
+    std::fs::copy(exe, &copy).unwrap();
+    let mut tui = bin();
+    let o1 = tui.args(["tui"]).timed();
+    let o2 = bin_exe(&copy).args(std::iter::empty::<&str>()).timed();
+    assert!(o1.status.code().is_some());
+    assert!(o2.status.code().is_some());
+    std::fs::remove_dir_all(&alone).ok();
 }
 
 #[test]

@@ -97,6 +97,8 @@ impl Launch for CdpLaunch {
             workspace: dir.clone(),
             env: Vec::new(),
             proxy: true,
+            memory_bytes: log10_host::settings::cell_memory(&self.home)
+                .map_err(io::Error::other)?,
             argv: vec![
                 self.engine.clone().into(),
                 "--browser".into(),
@@ -171,7 +173,6 @@ fn mandate() -> Mandate {
         rules: Vec::new(),
         budget: Budget {
             tokens: u64::MAX,
-            cost_micros: u64::MAX,
             deadline_ms: None,
             agents: 0,
             concurrency: 0,

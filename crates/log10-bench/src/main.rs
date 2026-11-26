@@ -5,6 +5,7 @@ mod agent;
 mod catalogs;
 mod coding;
 mod fixtures;
+mod perf;
 mod polyglot;
 mod report;
 mod rss;
@@ -48,10 +49,12 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
         "coding" if help => say(coding::HELP),
         "polyglot" if help => say(polyglot::HELP),
         "rss" if help => say(rss::HELP),
+        "perf" if help => say(perf::HELP),
         "run" => run::main(&scripted_default(rest)),
         "coding" => coding::main(rest),
         "polyglot" => polyglot::main(rest),
         "rss" => rss::main(rest),
+        "perf" => perf::main(rest),
         c => Err(format!("unknown subcommand `{c}` (try --help)")),
     }
 }

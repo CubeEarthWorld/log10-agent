@@ -138,12 +138,18 @@ pub fn launch_os(home: &Path, ws: &Path, session: &str) -> Result<Launch, String
     {
         env.push(("RUSTUP_HOME".into(), r.into()));
     }
+    // The whole cell's commit is capped by its Job; the executor caps (and reports) each command.
+    let memory = crate::settings::cell_memory(home)?;
+    if let Some(b) = memory {
+        env.push((log10_cell::MEMORY_ENV.into(), b.to_string().into()));
+    }
     let spec = windows::CellSpec {
         home: home.to_path_buf(),
         session: session.to_owned(),
         workspace: ws.to_path_buf(),
         env,
         proxy: true,
+        memory_bytes: memory,
         argv: vec![exe.into(), "--role".into(), "cell-exec".into()],
         ..windows::CellSpec::default()
     };
@@ -273,6 +279,7 @@ impl Cell for NoCell {
                 model: "error: this session has no cell".into(),
                 display: None,
                 exit: None,
+                attachments: Vec::new(),
             }
         })
     }

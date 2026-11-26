@@ -88,16 +88,11 @@ jobs:
           path: NOTICE
           if-no-files-found: error
 
-  lean:
+  why3:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: spec/lean
     steps:
       - uses: actions/checkout@v4
-      - name: Install elan (Lean version comes from lean-toolchain)
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
-          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - run: lake build
+      - name: Build the prover image (Why3 1.8, cvc5, z3)
+        run: docker build -t log10-why3 spec/why3
+      - name: Prove the frozen model and statements
+        run: scripts/why3-prove.sh --strict

@@ -47,7 +47,7 @@ pub fn run(o: &Exec, seal: &'static Seal, out: &mut impl Write) -> Result<i32, S
     let ran = tokio::task::LocalSet::new().block_on(&rt, async {
         let launch = match o.cell {
             CellKind::Os => launch_os(&home, &ws, &session)?,
-            CellKind::Host => launch_executor(&ws)?,
+            CellKind::Host => launch_executor(&home, &ws)?,
         };
         let name = p.cfg.model.clone();
         let effort = o.effort.clone().or_else(|| p.effort.clone());
@@ -86,10 +86,16 @@ fn workspace(dir: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 /// The cell executor as a child process (mirrors the transport's launcher): the same binary,
-/// restarted with `--role cell-exec` in the workspace. It ends when its stdin closes.
-pub(crate) fn launch_executor(workspace: &Path) -> Result<Launch, String> {
+/// restarted with `--role cell-exec` in the workspace. It ends when its stdin closes. Each
+/// command it runs is capped at `home`'s `cell_memory` (the executor itself is not).
+pub(crate) fn launch_executor(home: &Path, workspace: &Path) -> Result<Launch, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut child = tokio::process::Command::new(exe)
+    let mut cmd = tokio::process::Command::new(exe);
+    match log10_host::settings::host_cell_memory(home)? {
+        Some(b) => cmd.env(log10_cell::MEMORY_ENV, b.to_string()),
+        None => cmd.env_remove(log10_cell::MEMORY_ENV),
+    };
+    let mut child = cmd
         .arg("--role")
         .arg("cell-exec")
         .current_dir(workspace)
@@ -165,8 +171,9 @@ pub(crate) async fn run_inner<M: Model + 'static>(
             )
         })
     } else {
-        Rc::new(|ws: &Path| {
-            launch_executor(ws).map_or_else(
+        let home_dir = home.to_path_buf();
+        Rc::new(move |ws: &Path| {
+            launch_executor(&home_dir, ws).map_or_else(
                 |_| Rc::new(log10_host::cell::NoCell) as Rc<dyn Cell>,
                 |l| l.cell,
             )
@@ -448,6 +455,10 @@ impl log10_host::store::Store for MemStore {
         Ok(seq)
     }
 
+    async fn sync(&self, _: &SessionId) -> Result<(), log10_host::error::Error> {
+        Ok(())
+    }
+
     async fn read(
         &self,
         session: &SessionId,
@@ -538,7 +549,9 @@ async fn dump(
         "responses" => log10_host::model::Format::Responses,
         _ => log10_host::model::Format::Chat,
     };
-    let provider = log10_host::model::Provider::new(format, &p.cfg.base_url, "", &p.cfg.model);
+    // The same table the real send reads (`with_providers`), so the dump is the request sent.
+    let provider = log10_host::model::Provider::new(format, &p.cfg.base_url, "", &p.cfg.model)
+        .with_table(log10_host::model::Table::load(home)?);
     let model = Rc::new(DumpModel {
         provider,
         captured: std::cell::RefCell::new(None),
@@ -707,6 +720,7 @@ mod tests {
                     model: format!("{tool} {args}"),
                     display: None,
                     exit: Some(0),
+                    attachments: Vec::new(),
                 }
             })
         }

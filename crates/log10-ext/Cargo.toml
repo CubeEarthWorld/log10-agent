@@ -36,7 +36,7 @@ notify = []
 # mcp: servers by content hash, started only once a person approved the hash.
 mcp = ["dep:rmcp", "dep:url"]
 # web_fetch and web_search through the Host's egress.
-web = ["dep:url"]
+web = ["dep:url", "dep:encoding_rs"]
 # The lead: rounds from a bounded brief, proposals of lead instructions.
 lead = ["agents"]
 # A2A v1 (official a2aproject/a2a-rs): `serve --a2a` and A2A peers as spawn/send destinations.
@@ -45,6 +45,8 @@ a2a = ["agents", "dep:a2a", "dep:a2a-client", "dep:a2a-server", "dep:axum", "dep
 [dependencies]
 rmcp = { version = "3.9", default-features = false, features = ["client", "transport-async-rw"], optional = true }
 url = { workspace = true, optional = true }
+# web_fetch: a page in its declared charset (Shift_JIS, EUC-JP, Latin-1...), not lossy UTF-8.
+encoding_rs = { version = "0.8", optional = true }
 log10-proto = { path = "../log10-proto" }
 log10-kernel = { path = "../log10-kernel" }
 log10-host = { path = "../log10-host" }

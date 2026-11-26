@@ -1,0 +1,55 @@
+(* Candidate C2: the request is projected twice per tool round. turn() calls maybe_compact
+   (host.rs:1258, rounds > 0), which calls request() (host.rs:1579), and round() calls request()
+   again (host.rs:1532). Between the two, take_mail may append entries (host.rs:1262), and the
+   goal note is pushed after the projection (host.rs:1534). Proposed: keep the last projection
+   keyed by the log length and reuse it when the length has not changed.
+
+   Model: project is an abstract pure function of the log (kernel project::project is a
+   function of the entries and the Cfg; the Cfg is fixed within a turn). The cache is valid
+   only for the length it was made at. Soundness needs the log to grow only: a torn-tail cut
+   can shorten it and then a different log may have the same length (see README). *)
+
+module RequestReuse
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Append
+
+  type entry = int
+  type req = list int
+
+  (* abstract projection; no property of it is used *)
+  function project (l: list entry) : req
+
+  type cache = { clen: int; creq: req; valid: bool }
+
+  (* the request the host would use: reuse when the cache was made for this length *)
+  function lookup (c: cache) (log: list entry) : req =
+    if c.valid && c.clen = length log then c.creq else project log
+
+  function refill (log: list entry) : cache =
+    { clen = length log; creq = project log; valid = true }
+
+  (* I: a valid cache was made from the current log *)
+  predicate inv (c: cache) (log: list entry) =
+    c.valid -> (c.clen = length log && c.creq = project log)
+
+  (* reuse returns the projection of the current log *)
+  let lemma reuse_is_recompute (c: cache) (log: list entry)
+    requires { inv c log }
+    ensures { lookup c log = project log }
+  = ()
+
+  (* the log grows by one entry: the old cache is never used for the new log *)
+  let lemma append_invalidates (c: cache) (log: list entry) (e: entry)
+    requires { inv c log }
+    ensures { lookup c (log ++ Cons e Nil) = project (log ++ Cons e Nil) }
+  = ()
+
+  (* after a refill the invariant holds, so the next round may reuse it *)
+  let lemma refill_establishes (log: list entry)
+    ensures { inv (refill log) log }
+  = ()
+
+end

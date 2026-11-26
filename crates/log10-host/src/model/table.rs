@@ -12,7 +12,7 @@ pub const FILE: &str = "models.toml";
 const BUILTIN: &str = include_str!("models.toml");
 
 /// Everything the Host knows about one model. Every field is optional in the file.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Info {
     /// Context window in tokens; 0 = unknown.
@@ -30,9 +30,34 @@ pub struct Info {
     pub attachments: Vec<String>,
     /// Labels the model may be shown (read by the gate and by attachments, not by the wires).
     pub labels: Vec<String>,
+    /// Prices in USD per million tokens: uncached input, output (reasoning included), cache
+    /// reads, cache writes. Unset is unknown, never free.
+    pub price_input: Option<f64>,
+    pub price_output: Option<f64>,
+    pub price_cache_read: Option<f64>,
+    pub price_cache_write: Option<f64>,
 }
 
 impl Info {
+    /// What `u` costs at this model's prices, in micro-USD; `None` when a part that was used has
+    /// no price. shortcut: one tier; a model whose price changes above `tier_boundary` is priced
+    /// at its base tier, add tier prices when one is listed with them.
+    pub fn cost_micros(&self, u: &log10_proto::Usage) -> Option<u64> {
+        // n tokens at p USD per million tokens is n * p micro-USD.
+        let part = |n: u64, p: Option<f64>| {
+            if n == 0 {
+                Some(0.0)
+            } else {
+                p.map(|p| n as f64 * p)
+            }
+        };
+        let micros = part(u.input, self.price_input)?
+            + part(u.output, self.price_output)?
+            + part(u.cache_read, self.price_cache_read)?
+            + part(u.cache_write, self.price_cache_write)?;
+        Some(micros.round() as u64)
+    }
+
     /// The part the wire encoders read. The format-dependent facts (parallel parameter, cache
     /// key, reasoning replay) come from the wire format, never from the model's name.
     pub fn caps(&self, format: Format) -> Caps {
@@ -70,7 +95,7 @@ fn normalise(model: &str) -> String {
     id.split(':').next().unwrap_or(id).replace('.', "-")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Table(BTreeMap<String, Info>);
 
 impl Table {
@@ -112,7 +137,7 @@ impl Table {
         map.extend(Self::builtin().0);
         let mut t = Self(map);
         let path = home.join(FILE);
-        match std::fs::read_to_string(&path) {
+        match crate::tool::read_text(&path) {
             Ok(s) => t.0.extend(parse(&s, &path.display().to_string())?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {}", path.display(), e.kind())),

@@ -96,15 +96,28 @@ pub fn env_text(workspace: &Path, cell: &str, state: &str) -> String {
         "<env>cwd={}; os={}; shell={shell}; date={}; git={git}; cell={cell}; {state}</env>",
         workspace.display(),
         std::env::consts::OS,
-        utc_date(std::time::SystemTime::now()),
+        utc_stamp(std::time::SystemTime::now()),
     )
 }
 
-fn utc_date(t: std::time::SystemTime) -> String {
+/// `2026-11-20T05:32:05Z`: the instant, in UTC. shortcut: no local offset (`Z` states the zone),
+/// add `Win32_System_Time` to the cell when `<env>` must name the Operator's own clock.
+fn utc_stamp(t: std::time::SystemTime) -> String {
     let secs = t
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let z = i64::try_from(secs / 86_400).unwrap_or(0) + 719_468;
+    let (y, m, d) = civil(i64::try_from(secs / 86_400).unwrap_or(0));
+    let sod = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        sod / 3600,
+        sod % 3600 / 60,
+        sod % 60
+    )
+}
+
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -113,7 +126,7 @@ fn utc_date(t: std::time::SystemTime) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
+    (y, m, d)
 }
 
 #[cfg(test)]
@@ -123,12 +136,16 @@ mod tests {
     use crate::testutil::tmp;
 
     #[test]
-    fn utc_date_is_civil() {
+    fn utc_stamp_is_civil() {
         use std::time::{Duration, UNIX_EPOCH};
-        assert_eq!(utc_date(UNIX_EPOCH), "1970-01-01");
+        assert_eq!(utc_stamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
         assert_eq!(
-            utc_date(UNIX_EPOCH + Duration::from_secs(1_794_441_600)),
-            "2026-11-12"
+            utc_stamp(UNIX_EPOCH + Duration::from_secs(1_794_441_600)),
+            "2026-11-12T00:00:00Z"
+        );
+        assert_eq!(
+            utc_stamp(UNIX_EPOCH + Duration::from_secs(1_794_441_600 + 3_723)),
+            "2026-11-12T01:02:03Z"
         );
     }
 
@@ -142,6 +159,12 @@ mod tests {
             t.contains("git=main") && t.contains("cell=none") && t.len() < 500,
             "{t}"
         );
+        let date = t
+            .split("date=")
+            .nth(1)
+            .and_then(|r| r.split(';').next())
+            .unwrap();
+        assert!(date.ends_with('Z') && date.contains('T'), "{date}");
         assert!(
             t.contains("mode=read_only (changes are refused); approver=none; net=only hosts"),
             "{t}"

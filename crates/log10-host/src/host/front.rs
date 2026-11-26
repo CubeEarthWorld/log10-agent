@@ -10,7 +10,7 @@ use crate::tool::{Control, Cx, SessionRow, Tool};
 use futures_util::future::LocalBoxFuture;
 use log10_kernel::seal::Operator;
 use log10_proto::{
-    Admin, Callers, Domain, EXTERNAL, Entry, Labels, Mode, Part, Seq, SessionId, Speaker,
+    Admin, Callers, Domain, EXTERNAL, Entry, Json, Labels, Mode, Part, Seq, SessionId, Speaker,
 };
 use serde_json::{Map, Value, json};
 use std::rc::Rc;
@@ -90,28 +90,37 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
         }
     }
 
-    /// Runs a bare `/name` as the Operator; false when the utterance is no such command (it is
-    /// then an ordinary message). The command and its result are logged as Said.
+    /// Runs a bare `/name` as the Operator; `None` when the utterance is no such command (it is
+    /// then an ordinary message). The command and its result are logged as Said. `Some(true)`:
+    /// the tool [`prompts`](Tool::prompts) and the model's turn goes on from its result, with the
+    /// rest of the person's line in the log as their words.
     pub(super) async fn try_slash(
         &self,
         live: &Live,
         op: &Operator,
         entry: &Entry,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<bool>, Error> {
         let Some((name, rest)) = bare(entry) else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(tool) = self.registry.get(name).cloned() else {
-            return Ok(false);
+            return Ok(None);
         };
         if tool.spec().callers == Callers::Model || !self.has_tool(live, name) {
-            return Ok(false);
+            return Ok(None);
         }
         self.push(live, entry.clone()).await?;
-        let out = match arguments(tool.as_ref(), rest) {
+        let prompts = tool.prompts();
+        let args = if prompts {
+            Ok(json!({}))
+        } else {
+            arguments(tool.as_ref(), rest)
+        };
+        let out = match args {
             Err(e) => crate::tool::Output::error(format!("error: {e}")),
             Ok(args) => self.run_as(live, op, &tool, name, args).await,
         };
+        let go_on = prompts && out.status == log10_proto::Outcome::Ok;
         let outside = out.labels.clone();
         let said = Entry::Said {
             speaker: Speaker::System {
@@ -121,7 +130,7 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
             labels: outside,
         };
         self.push(live, said).await?;
-        Ok(true)
+        Ok(Some(go_on))
     }
 
     /// A person runs `name` themselves (the `Run` command, `!command`): through the gate as the
@@ -176,9 +185,20 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
     ) -> crate::tool::Output {
         let touches: Vec<_> = tool.touches(&args).into_iter().map(widen).collect();
         let mut grants = Vec::with_capacity(touches.len());
+        let args_json = Json(args.to_string());
+        let labels = live.labels();
         for t in &touches {
             match self
-                .authorize_by(live, &tool.spec().paths, name, t, &args, Some(op))
+                .authorize_by(
+                    live,
+                    &tool.spec().paths,
+                    name,
+                    t,
+                    &args,
+                    Some(op),
+                    &args_json,
+                    &labels,
+                )
                 .await
             {
                 Ok((g, _)) => grants.push(g),
@@ -218,8 +238,8 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
         let Ok(c) = live.config() else {
             return Ok(());
         };
-        let cat = self.catalog(&live.effective.borrow(), &c.role);
-        let loaded = crate::session::fold(&live.entries.borrow()).loaded;
+        let cat = self.catalog_of(live, &c.role);
+        let loaded = crate::catalog::loaded(&live.entries.borrow());
         let mut tools: Vec<String> = Vec::new();
         for p in parts {
             let Part::Text(t) = p else { continue };
@@ -234,7 +254,7 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
             }
         }
         if !tools.is_empty() {
-            self.push(live, Entry::Admin(Admin::Loaded { tools }))
+            self.push(live, Entry::Admin(Box::new(Admin::Loaded { tools })))
                 .await?;
         }
         Ok(())
@@ -265,15 +285,7 @@ impl<S: Store, M: crate::model::Model> Control for Ctl<'_, S, M> {
         model: &str,
     ) -> LocalBoxFuture<'_, Result<(), Error>> {
         let (id, model) = (id.clone(), model.to_owned());
-        Box::pin(async move {
-            let live = self.0.get(&id)?;
-            let before = live.config()?;
-            let cfg = crate::session::Config {
-                model,
-                ..before.clone()
-            };
-            self.0.record(&live, Some(before), cfg).await
-        })
+        Box::pin(async move { self.0.switch_model(&id, &model).await })
     }
 
     fn set_effort(
@@ -325,6 +337,32 @@ impl<S: Store, M: crate::model::Model> Control for Ctl<'_, S, M> {
         })
     }
 
+    fn goal(&self, id: &SessionId) -> LocalBoxFuture<'_, Result<Option<String>, Error>> {
+        let id = id.clone();
+        Box::pin(async move {
+            let live = self.0.get(&id)?;
+            Ok(crate::session::goal(&live.entries.borrow()))
+        })
+    }
+
+    fn set_goal(
+        &self,
+        _op: &Operator,
+        id: &SessionId,
+        goal: Option<&str>,
+    ) -> LocalBoxFuture<'_, Result<(), Error>> {
+        let (id, text) = (id.clone(), goal.map(str::to_owned));
+        Box::pin(async move {
+            let live = self.0.get(&id)?;
+            if crate::session::goal(&live.entries.borrow()) == text {
+                return Ok(());
+            }
+            self.0
+                .push(&live, Entry::Admin(Box::new(Admin::Goal { text })))
+                .await
+        })
+    }
+
     fn branch(
         &self,
         id: &SessionId,
@@ -348,14 +386,14 @@ impl<S: Store, M: crate::model::Model> Control for Ctl<'_, S, M> {
             let copy = entries
                 .iter()
                 .take(at)
-                .filter(|e| !matches!(e, Entry::Admin(Admin::Answer { .. })));
+                .filter(|e| !matches!(e.admin(), Some(Admin::Answer { .. })));
             for e in copy {
                 store.append(&new, e).await?;
             }
-            let mark = Entry::Admin(Admin::Fork {
+            let mark = Entry::Admin(Box::new(Admin::Fork {
                 parent: id,
                 at: Seq(at as u64),
-            });
+            }));
             store.append(&new, &mark).await?;
             Ok(new)
         })

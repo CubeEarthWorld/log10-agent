@@ -1,0 +1,566 @@
+(* Proof scaffolding shared by the statement files: list, subset, decision, permit and
+   lexicographic-order lemmas about the model. Not frozen; these are the Why3 counterparts
+   of the `have` lemmas in spec/lean/Log10/Proofs. *)
+
+module LemmasCore
+
+  use int.Int
+  use int.MinMax
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.FoldLeft
+  use list.NumOcc
+  use list.Nth
+  use option.Option
+  use core.Core
+
+  (* ---------- subset ---------- *)
+
+  lemma subset_nil: forall b: list int. subset Nil b
+
+  lemma subset_refl: forall a: list int. subset a a
+
+  lemma subset_trans: forall a b c: list int. subset a b -> subset b c -> subset a c
+
+  lemma subset_append_l: forall a b: list int. subset a (a ++ b)
+
+  lemma subset_append_r: forall a b: list int. subset b (a ++ b)
+
+  lemma subset_append_mono: forall a b c d: list int.
+    subset a b -> subset c d -> subset (a ++ c) (b ++ d)
+
+  lemma subset_cons: forall x: int, a b: list int.
+    subset a b -> subset (Cons x a) (Cons x b)
+
+  lemma subset_single_cons: forall x: int, l: list int.
+    subset (Cons x Nil) (Cons x l)
+
+  (* ---------- filter ---------- *)
+
+  let rec lemma mem_filter (p: 'a -> bool) (l: list 'a) (x: 'a)
+    ensures { mem x (filter p l) <-> (mem x l /\ p x) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> mem_filter p r x
+    end
+
+  let rec lemma filter_subset (p: 'a -> bool) (l: list 'a)
+    ensures { subset (filter p l) l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> filter_subset p r
+    end
+
+  let rec lemma filter_id (p: 'a -> bool) (l: list 'a)
+    requires { forall x. mem x l -> p x }
+    ensures { filter p l = l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> filter_id p r
+    end
+
+  let rec lemma mem_flat_map (f: 'a -> list 'b) (l: list 'a) (y: 'b)
+    ensures { mem y (flat_map f l) <-> exists x. mem x l /\ mem y (f x) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons x r -> mem_flat_map f r y
+    end
+
+  let rec lemma filter_map_mem (f: 'a -> option 'b) (l: list 'a) (y: 'b)
+    ensures { mem y (filter_map f l) <->
+      exists x. mem x l /\ f x = Some y }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons x r -> filter_map_mem f r y
+    end
+
+  let rec lemma find_first_some (p: 'a -> bool) (l: list 'a) (x: 'a)
+    requires { find_first p l = Some x }
+    ensures { mem x l /\ p x }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons y r -> if p y then ()
+      else find_first_some p r x
+    end
+
+  (* ---------- decision ---------- *)
+
+  lemma decision_le_refl: forall a. decision_le a a
+
+  lemma decision_le_trans: forall a b c. decision_le a b -> decision_le b c -> decision_le a c
+
+  lemma decision_le_antisym: forall a b. decision_le a b -> decision_le b a -> a = b
+
+  lemma decision_le_total: forall a b. decision_le a b \/ decision_le b a
+
+  lemma decision_join_ge_l: forall a b. decision_le a (decision_join a b)
+
+  lemma decision_join_ge_r: forall a b. decision_le b (decision_join a b)
+
+  lemma decision_join_mono: forall a a' b b'.
+    decision_le a a' -> decision_le b b' -> decision_le (decision_join a b) (decision_join a' b')
+
+  lemma decision_join_comm: forall a b. decision_join a b = decision_join b a
+
+  lemma decision_join_absorb_r: forall a b.
+    decision_le a b -> decision_join a b = b
+
+  lemma allow_le: forall d. decision_le AllowD d
+
+  lemma le_deny: forall d. decision_le d DenyD
+
+  lemma permit_to_decision_inj: forall p. permit_to_decision p = AllowD -> p = Allow
+
+  lemma permit_to_decision_deny: forall p. permit_to_decision p = DenyD -> p = Deny
+
+  lemma permit_to_decision_le: forall p q.
+    permit_rank p <= permit_rank q <-> decision_le (permit_to_decision p) (permit_to_decision q)
+
+  (* ---------- permit ---------- *)
+
+  lemma permit_join_ge_l: forall p q. permit_rank p <= permit_rank (permit_join p q)
+
+  lemma permit_join_ge_r: forall p q. permit_rank q <= permit_rank (permit_join p q)
+
+  lemma permit_join_le: forall p q n.
+    permit_rank p <= permit_rank n -> permit_rank q <= permit_rank n ->
+      permit_rank (permit_join p q) <= permit_rank n
+
+  lemma permit_join_mono: forall p p' q q'.
+    permit_rank p <= permit_rank p' -> permit_rank q <= permit_rank q' ->
+      permit_rank (permit_join p q) <= permit_rank (permit_join p' q')
+
+  lemma permit_eq_of_rank: forall p q. permit_rank p = permit_rank q -> p = q
+
+  lemma permit_join_allow_r: forall p. permit_join p Allow = p
+
+  lemma permit_join_comm: forall p q. permit_join p q = permit_join q p
+
+  let rec lemma fold_permit_ge (l: list rule) (acc: permit)
+    ensures { permit_rank acc <=
+      permit_rank (fold_left (fun (v: permit) (r: rule) -> permit_join v r.value) acc l) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest ->
+      fold_permit_ge rest (permit_join acc r.value)
+    end
+
+  (* bool equality for ghost code (`if` in ghost code needs a bool) *)
+  function rule_eq (a b: rule) : bool = a = b
+
+  let rec lemma fold_permit_mem (l: list rule) (acc: permit) (rr: rule)
+    requires { mem rr l }
+    ensures { permit_rank rr.value <=
+      permit_rank (fold_left (fun (v: permit) (q: rule) -> permit_join v q.value) acc l) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons q rest -> if rule_eq rr q then fold_permit_ge rest (permit_join acc q.value)
+      else fold_permit_mem rest (permit_join acc q.value) rr
+    end
+
+  let rec lemma fold_permit_le (l: list rule) (acc: permit) (n: permit)
+    requires { forall r. mem r l -> permit_rank r.value <= permit_rank n }
+    requires { permit_rank acc <= permit_rank n }
+    ensures { permit_rank (fold_left (fun (v: permit) (r: rule) -> permit_join v r.value) acc l)
+      <= permit_rank n }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest -> fold_permit_le rest (permit_join acc r.value) n
+    end
+
+  (* ---------- lexicographic order ---------- *)
+
+  let rec lemma lex_le_refl (x: list int)
+    ensures { lex_le x x }
+    variant { x }
+  = match x with
+    | Nil -> ()
+    | Cons _ r -> lex_le_refl r
+    end
+
+  let rec lemma lex_le_trans (x y z: list int)
+    requires { lex_le x y } requires { lex_le y z }
+    ensures { lex_le x z }
+    variant { x }
+  = match x with
+    | Nil -> ()
+    | Cons a as_ -> match y with
+      | Nil -> ()
+      | Cons b bs -> match z with
+        | Nil -> ()
+        | Cons c cs ->
+          if a < b then ()
+          else if a = b then
+            if b < c then ()
+            else begin
+              assert { b = c };
+              assert { a = c };
+              lex_le_trans as_ bs cs
+            end
+          else ()
+        end
+      end
+    end
+
+  let rec lemma lex_le_total (x y: list int)
+    ensures { lex_le x y \/ lex_le y x }
+    variant { x }
+  = match x with
+    | Nil -> ()
+    | Cons a as_ -> match y with
+      | Nil -> ()
+      | Cons b bs -> lex_le_total as_ bs
+      end
+    end
+
+  let rec lemma lex_le_antisym (x y: list int)
+    requires { lex_le x y } requires { lex_le y x }
+    ensures { x = y }
+    variant { x }
+  = match x with
+    | Nil -> ()
+    | Cons a as_ -> match y with
+      | Nil -> ()
+      | Cons b bs -> lex_le_antisym as_ bs
+      end
+    end
+
+  (* ---------- decision folds ---------- *)
+
+  function dfold (d: decision) (l: list rule) : decision = fold_left dj_step d l
+
+  function mfold (a: option (list int)) (l: list rule) : option (list int) =
+    fold_left mf_step a l
+
+
+  let rec lemma dfold_ge_acc (d: decision) (l: list rule)
+    ensures { decision_le d (dfold d l) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest -> dfold_ge_acc (decision_join d (permit_to_decision r.value)) rest
+    end
+
+  let rec lemma dfold_ge_mem (d: decision) (l: list rule) (r: rule)
+    requires { mem r l }
+    ensures { decision_le (permit_to_decision r.value) (dfold d l) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons q rest ->
+      if rule_eq r q then dfold_ge_acc (decision_join d (permit_to_decision q.value)) rest
+      else dfold_ge_mem (decision_join d (permit_to_decision q.value)) rest r
+    end
+
+  let rec lemma dfold_mono_acc (d d': decision) (l: list rule)
+    requires { decision_le d d' }
+    ensures { decision_le (dfold d l) (dfold d' l) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest ->
+      dfold_mono_acc (decision_join d (permit_to_decision r.value))
+        (decision_join d' (permit_to_decision r.value)) rest
+    end
+
+  let rec lemma dfold_absorb (l: list rule) (d d': decision)
+    requires { decision_le d d' }
+    requires { decision_le d' (dfold d l) }
+    ensures { dfold d' l = dfold d l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest ->
+      dfold_absorb rest (decision_join d (permit_to_decision r.value))
+        (decision_join d' (permit_to_decision r.value))
+    end
+
+  lemma dfold_collapse: forall l: list rule, d: decision.
+    dfold (dfold d l) l = dfold d l
+
+  let rec lemma dfold_mem_le (l1 l2: list rule) (d: decision)
+    requires { forall r. mem r l1 -> mem r l2 }
+    ensures { decision_le (dfold d l1) (dfold d l2) }
+    variant { l1 }
+  = match l1 with
+    | Nil -> ()
+    | Cons r rest ->
+      dfold_mem_le rest l2 (decision_join d (permit_to_decision r.value));
+      dfold_absorb l2 d (decision_join d (permit_to_decision r.value))
+    end
+
+
+  (* the roles order used by `finish`: `None` is "no restriction", `Some p` allows `p`
+     (a longer rule list only shrinks the roles) *)
+  predicate roles_le (a b: option (list int)) =
+    match a with
+    | None -> true
+    | Some p -> match b with None -> false | Some q -> subset q p end
+    end
+
+  goal roles_le_refl: forall a: option (list int). roles_le a a
+
+
+  let rec lemma max_spec_ge (l: list rule) (m: list int)
+    ensures { lex_le m (max_spec l m) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest ->
+      max_spec_ge rest (if lex_le m (rule_spec r) then rule_spec r else m)
+    end
+
+  let rec lemma max_spec_mem (l: list rule) (m: list int) (r: rule)
+    requires { mem r l }
+    ensures { lex_le (rule_spec r) (max_spec l m) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons q rest ->
+      if rule_eq q r then max_spec_ge rest (if lex_le m (rule_spec q) then rule_spec q else m)
+      else max_spec_mem rest (if lex_le m (rule_spec q) then rule_spec q else m) r
+    end
+
+  let rec lemma max_spec_ub (l: list rule) (m u: list int)
+    requires { lex_le m u }
+    requires { forall r. mem r l -> lex_le (rule_spec r) u }
+    ensures { lex_le (max_spec l m) u }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons q rest ->
+      max_spec_ub rest (if lex_le m (rule_spec q) then rule_spec q else m) u
+    end
+
+  let rec lemma max_spec_att (l: list rule) (m: list int)
+    ensures { (exists r. mem r l /\ rule_spec r = max_spec l m) \/ max_spec l m = m }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons q rest ->
+      max_spec_att rest (if lex_le m (rule_spec q) then rule_spec q else m)
+    end
+
+  predicate opt_permit_le (a b: option permit) =
+    match a with
+    | None -> true
+    | Some x -> match b with None -> x = Allow | Some y -> permit_rank x <= permit_rank y end
+    end
+
+  (* the roles a layer hands to `finish` (the meet fold over its winning rules) *)
+  function layer_roles (o: option (permit, list rule)) : option (list int) =
+    match o with None -> None | Some (_, w) -> mfold None w end
+
+  predicate opt_layer_le (a b: option (permit, list rule)) =
+    opt_permit_le (layer_value a) (layer_value b) /\
+    roles_le (layer_roles a) (layer_roles b)
+
+  let rec lemma mfold_none_allow (l: list rule)
+    requires { forall r. mem r l -> r.value = Allow }
+    ensures { mfold None l = None }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest ->
+      assert { roles_of r = None };
+      mfold_none_allow rest
+    end
+
+  let rec lemma filter_filter_id (p q: rule -> bool) (l: list rule)
+    requires { forall r. mem r l -> q r = true -> p r = true }
+    ensures { filter p (filter q l) = filter q l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons x r -> filter_filter_id p q r
+    end
+
+  let rec lemma vfold_allow_id (l: list rule) (acc: permit)
+    requires { forall r. mem r l -> r.value = Allow }
+    ensures { vfold l acc = acc }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons q rest ->
+      assert { permit_join acc q.value = acc };
+      vfold_allow_id rest (permit_join acc q.value)
+    end
+
+  let rec lemma vfold_ge_acc (l: list rule) (acc: permit)
+    ensures { permit_rank acc <= permit_rank (vfold l acc) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest -> vfold_ge_acc rest (permit_join acc r.value)
+    end
+
+  let rec lemma vfold_allow_only (l: list rule) (acc: permit)
+    requires { vfold l acc = Allow }
+    ensures { forall r. mem r l -> r.value = Allow }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons q rest ->
+      vfold_ge_acc rest (permit_join acc q.value);
+      assert { permit_rank q.value <= permit_rank Allow };
+      assert { q.value = Allow };
+      assert { permit_join acc q.value = acc };
+      vfold_allow_only rest acc
+    end
+
+  let rec lemma vfold_filter_allow (l: list rule) (p: rule -> bool) (acc: permit)
+    requires { forall r. mem r l -> p r = false -> r.value = Allow }
+    ensures { vfold (filter p l) acc = vfold l acc }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons q rest ->
+      if p q then vfold_filter_allow rest p (permit_join acc q.value)
+      else begin
+        assert { q.value = Allow };
+        assert { permit_join acc q.value = acc };
+        vfold_filter_allow rest p acc
+      end
+    end
+
+  let rec lemma filter_filter_eq (p q: rule -> bool) (l: list rule)
+    ensures { filter p (filter q l) = filter q (filter p l) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons x r ->
+      if p x then
+        if q x then filter_filter_eq p q r
+        else begin
+          assert { filter p (filter q (Cons x r)) = filter p (filter q r) };
+          assert { filter q (filter p (Cons x r)) = filter q (filter p r) };
+          filter_filter_eq p q r
+        end
+      else begin
+        assert { filter p (filter q (Cons x r)) = filter p (filter q r) };
+        assert { filter q (filter p (Cons x r)) = filter q (filter p r) };
+        filter_filter_eq p q r
+      end
+    end
+
+  let rec lemma filter_filter_imp (p q: rule -> bool) (l: list rule)
+    requires { forall x. mem x l -> p x = true -> q x = true }
+    ensures { filter p (filter q l) = filter p l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons x r ->
+      if p x then begin
+        assert { q x = true };
+        assert { filter p (filter q (Cons x r)) = Cons x (filter p (filter q r)) };
+        assert { filter p (Cons x r) = Cons x (filter p r) };
+        filter_filter_imp p q r
+      end else begin
+        assert { filter p (filter q (Cons x r)) = filter p (filter q r) };
+        assert { filter p (Cons x r) = filter p r };
+        filter_filter_imp p q r
+      end
+    end
+
+  let lemma layer_of_hits_mono (ha: list rule) (p: rule -> bool)
+    requires { forall r. mem r ha -> p r = false -> r.value = Allow }
+    ensures { opt_layer_le (layer_of_hits ha) (layer_of_hits (filter p ha)) }
+  = match ha with
+    | Nil -> ()
+    | Cons x t ->
+      let hc: list rule = filter p (Cons x t) in
+      let topA: list int = max_spec t (rule_spec x) in
+      let winA: list rule = win_of (Cons x t) topA in
+      match hc with
+      | Nil ->
+        assert { forall r. mem r (Cons x t) -> r.value = Allow };
+        assert { forall r. mem r winA -> r.value = Allow };
+        vfold_allow_id winA Allow;
+        assert { win_value winA = Allow };
+        mfold_none_allow winA;
+        assert { layer_roles (layer_of_hits (Cons x t)) = None };
+        assert { layer_value (layer_of_hits (Cons x t)) = Some Allow };
+        assert { opt_layer_le (layer_of_hits (Cons x t))
+          (layer_of_hits (filter p (Cons x t))) }
+      | Cons y u ->
+        let topC: list int = max_spec u (rule_spec y) in
+        let winC: list rule = win_of hc topC in
+        assert { mem y (Cons x t) };
+        assert { forall r. mem r u -> mem r (Cons x t) };
+        assert { lex_le (rule_spec y) topA };
+        assert { forall r. mem r u -> lex_le (rule_spec r) topA };
+        max_spec_ub u (rule_spec y) topA;
+        assert { lex_le topC topA };
+        if spec_eq topA topC then begin
+          assert { winC = filter p winA };
+          assert { forall r. mem r winA -> p r = false -> r.value = Allow };
+          vfold_filter_allow winA p Allow;
+          assert { win_value winC = win_value winA };
+          assert { layer_value (layer_of_hits hc) = Some (win_value winA) };
+          assert { layer_value (layer_of_hits (Cons x t)) = Some (win_value winA) };
+          if permit_eq (win_value winA) Allow then begin
+            mfold_none_allow winA;
+            assert { layer_roles (layer_of_hits (Cons x t)) = None }
+          end else begin
+            assert { forall r. mem r winA -> r.value = win_value winA -> p r = true };
+            assert { forall r. mem r winA -> r.value = win_value winA ->
+              mem r (Cons x t) };
+            assert { forall r. mem r winA -> r.value = win_value winA ->
+              p r = false -> r.value = Allow };
+            assert { forall r. mem r winA ->
+              permit_eq r.value (win_value winA) = true -> p r = true };
+            assert { filter p (filter (fun (r: rule) ->
+                permit_eq r.value (win_value winA)) winA)
+              = filter (fun (r: rule) -> permit_eq r.value (win_value winA)) winA };
+            assert { filter (fun (r: rule) -> permit_eq r.value (win_value winA))
+                (filter p winA)
+              = filter p (filter (fun (r: rule) ->
+                  permit_eq r.value (win_value winA)) winA) };
+            assert { filter (fun (r: rule) -> permit_eq r.value (win_value winC)) winC
+              = filter (fun (r: rule) -> permit_eq r.value (win_value winA)) winA };
+            assert { layer_value (layer_of_hits hc) = Some (win_value winC) };
+            assert { layer_value (layer_of_hits (Cons x t)) = Some (win_value winA) };
+            assert { permit_rank (win_value winC) = permit_rank (win_value winA) };
+            assert { layer_roles (layer_of_hits hc)
+              = layer_roles (layer_of_hits (Cons x t)) };
+            assert { opt_permit_le (layer_value (layer_of_hits (Cons x t)))
+              (layer_value (layer_of_hits hc)) };
+            assert { roles_le (layer_roles (layer_of_hits (Cons x t)))
+              (layer_roles (layer_of_hits hc)) };
+            assert { opt_layer_le (layer_of_hits (Cons x t)) (layer_of_hits hc) }
+          end;
+          assert { opt_layer_le (layer_of_hits (Cons x t)) (layer_of_hits hc) }
+        end else begin
+          assert { forall r. mem r winA -> p r = false };
+          assert { forall r. mem r winA -> r.value = Allow };
+          vfold_allow_id winA Allow;
+          assert { win_value winA = Allow };
+          mfold_none_allow winA;
+          assert { layer_roles (layer_of_hits (Cons x t)) = None };
+          assert { layer_value (layer_of_hits (Cons x t)) = Some Allow }
+        end
+      end
+    end
+
+  let lemma layer_labels_mono (rules: list rule) (s: subject) (ls ls': list int)
+    requires { subset ls ls' }
+    ensures { opt_layer_le (layer rules s ls) (layer rules s ls') }
+  = assert { forall r. mem r (hits rules s ls) -> hit s ls' r = false -> r.value = Allow };
+    assert { forall x. mem x (hits rules s ls) -> hit s ls' x = true -> hit s ls x = true };
+    filter_filter_imp (hit s ls') (hit s ls) rules;
+    assert { hits rules s ls' = filter (hit s ls') (hits rules s ls) };
+    layer_of_hits_mono (hits rules s ls) (hit s ls')
+
+
+end

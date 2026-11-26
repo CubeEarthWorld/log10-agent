@@ -40,22 +40,24 @@ fn pick(q: &Question, typed: &str) -> String {
 
 /// Streaming text kept for the live region; the finished Turn replaces it anyway.
 const PARTIAL_MAX: usize = 256 * 1024;
-/// A card takes no answer before it has been on screen this long (ui.md §3).
-pub const CARD_GUARD: Duration = Duration::from_millis(500);
 pub const LIST_ROWS: usize = 8;
 
 /// The operations of the `/` list (ui.md §4). Their names rank with the tools' by the host's
 /// search, so `/` finds both the same way.
-pub const OPS: [(&str, &str); 11] = [
+pub const OPS: [(&str, &str); 12] = [
     ("resume", "セッションを再開する（一覧と検索）"),
     ("model", "モデルを切り替える"),
     ("provider", "プロバイダ・接続・APIキーを設定する"),
     ("mode", "モードを選ぶ（読取・確認・全権）"),
-    ("effort", "推論の強さを切り替える（low/medium/high）"),
+    (
+        "effort",
+        "推論の強さを切り替える（default/off/low/medium/high）",
+    ),
     ("agents", "子の一覧。Enter で入る、x で止める"),
     ("new", "新しいセッション"),
     ("queue", "送信待ちの操作"),
     ("cancel", "実行を止める"),
+    ("stats", "使った費用・トークン・往復（子を含む）"),
     ("help", "操作とキーの一覧"),
     ("quit", "終了する"),
 ];
@@ -194,16 +196,6 @@ impl Stance {
         }
     }
 
-    #[allow(dead_code, reason = "used by stance indicator")]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Read => "読取",
-            Self::Confirm => "確認",
-            Self::Auto => "自動",
-            Self::Full => "全権",
-        }
-    }
-
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "read-only" | "read" | "読取" => Self::Read,
@@ -212,16 +204,6 @@ impl Stance {
             "full" | "全権" => Self::Full,
             _ => return None,
         })
-    }
-
-    /// Shift+Tab: 読取 → 確認 → 自動 → 読取. 全権 is never in the cycle.
-    #[allow(dead_code, reason = "used by stance cycling")]
-    fn next(self) -> Self {
-        match self {
-            Self::Read => Self::Confirm,
-            Self::Confirm => Self::Auto,
-            Self::Auto | Self::Full => Self::Read,
-        }
     }
 }
 
@@ -273,7 +255,13 @@ pub struct App {
     pub place: String,
     pub context: u64,
     pub cost_micros: u64,
+    /// The session's `Stats` topic (the Host prices it; `None` until its snapshot).
+    pub stats: Option<log10_proto::Stats>,
+    /// The session's `/goal` (its last `Admin::Goal`).
+    pub goal: Option<String>,
     table: Table,
+    /// The effort last chosen here (`None`: the provider's default).
+    effort: Option<String>,
     /// The answers given so far to the waiting question card, in order.
     pub asked: Vec<String>,
     // Topics.
@@ -281,7 +269,7 @@ pub struct App {
     pub card_sel: usize,
     pub card_confirm: bool,
     pub card_full: bool,
-    card_head: Option<(log10_proto::RequestId, Instant)>,
+    card_head: Option<log10_proto::RequestId>,
     pub tools: Vec<ToolInfo>,
     catalog: Catalog,
     pub fleet: Vec<Run>,
@@ -471,6 +459,42 @@ fn new_id() -> SessionId {
     SessionId(format!("tui-{ms}"))
 }
 
+/// Micro-USD as dollars; an unknown price as "—", never "$0".
+pub(crate) fn money(m: Option<u64>) -> String {
+    m.map_or_else(|| "—".into(), |m| format!("${:.4}", m as f64 / 1e6))
+}
+
+/// `/stats`: the session, each child, and the total, one line each.
+fn stats_lines(s: &log10_proto::Stats) -> Vec<String> {
+    let line = |who: &str, x: &log10_proto::Spent| {
+        let u = &x.usage;
+        let prompt = u.input.saturating_add(u.cache_read);
+        let hit = if prompt == 0 {
+            "—".to_owned()
+        } else {
+            format!("{:.0}%", u.cache_read as f64 * 100.0 / prompt as f64)
+        };
+        format!(
+            "{who:<12} {} · 往復 {} · 入力 {} · 出力 {}（推論 {}）· キャッシュ読み {} ({hit}) · {}",
+            if x.model.is_empty() { "-" } else { &x.model },
+            x.rounds,
+            u.input,
+            u.output,
+            u.reasoning,
+            u.cache_read,
+            money(x.cost_micros),
+        )
+    };
+    let mut out = vec![line("このセッション", &s.own)];
+    for c in &s.children {
+        out.push(line(&c.name, c));
+    }
+    if !s.children.is_empty() {
+        out.push(line("合計", &s.total));
+    }
+    out
+}
+
 fn catalog_of(infos: &[ToolInfo]) -> Catalog {
     let tool = |name: &str, group: &str, desc: &str| Tool {
         name: name.into(),
@@ -484,7 +508,13 @@ fn catalog_of(infos: &[ToolInfo]) -> Catalog {
         infos
             .iter()
             .filter(|t| t.exposure != Exposure::Hidden)
-            .map(|t| tool(&t.name, "tool", &t.summary)),
+            .map(|t| {
+                tool(
+                    &t.name,
+                    if t.group.is_empty() { "tool" } else { &t.group },
+                    &t.summary,
+                )
+            }),
     );
     // Every name is searchable: nothing is made direct, so the search sees them all.
     let s = catalog::Settings {
@@ -527,7 +557,10 @@ impl App {
             place,
             context: 0,
             cost_micros: 0,
+            stats: None,
+            goal: None,
             table,
+            effort: None,
             asked: Vec::new(),
             cards: Vec::new(),
             card_sel: 0,
@@ -612,7 +645,11 @@ impl App {
     /// Shows `id` (a started session or a child): its items and its tool list.
     fn view(&mut self, id: SessionId) {
         if let Some(old) = self.session.take() {
-            for topic in [Topic::Session(old.clone()), Topic::Tools(old)] {
+            for topic in [
+                Topic::Session(old.clone()),
+                Topic::Tools(old.clone()),
+                Topic::Stats(old),
+            ] {
                 self.send(Command::Unsubscribe { topic }, Req::Other);
             }
         }
@@ -621,24 +658,34 @@ impl App {
         self.calls = None;
         self.context = 0;
         self.cost_micros = 0;
+        self.goal = None;
         self.session = Some(id.clone());
-        for topic in [Topic::Session(id.clone()), Topic::Tools(id)] {
+        self.stats = None;
+        for topic in [
+            Topic::Session(id.clone()),
+            Topic::Tools(id.clone()),
+            Topic::Stats(id),
+        ] {
             self.send(Command::Subscribe { topic, from: None }, Req::Other);
         }
         self.dirty.mark(Dirty::Full);
     }
 
-    fn restart(&mut self, stance: Option<Stance>, model: Option<String>) {
+    /// Whether the restart was sent (else a hint says why not).
+    fn restart(&mut self, stance: Option<Stance>, model: Option<String>) -> bool {
         let Some(s) = self.session.clone() else {
-            return self.say_hint("セッションがまだない");
+            self.say_hint("セッションがまだない");
+            return false;
         };
         if self.running {
-            return self.say_hint("実行中は切り替えられない（Ctrl+C で止める）");
+            self.say_hint("実行中は切り替えられない（Ctrl+C で止める）");
+            return false;
         }
         let model = model.unwrap_or_else(|| self.model.clone());
         let (m, a) = stance.unwrap_or_else(|| self.stance()).parts();
         let cmd = self.start_cmd(s, (Some(m), Some(a)), model);
         self.send(cmd, Req::Start(None));
+        true
     }
 
     pub fn stance(&self) -> Stance {
@@ -706,6 +753,7 @@ impl App {
                 }
                 (Topic::Fleet, State::Fleet(runs)) => self.fleet = runs,
                 (Topic::Settings, State::Settings(v)) => self.models = v.models,
+                (Topic::Stats(s), State::Stats(st)) if self.is_mine(&s) => self.stats = Some(*st),
                 _ => {}
             },
             Event::Delta { topic, change, .. } => match (topic, *change) {
@@ -719,6 +767,7 @@ impl App {
                     }
                 }
                 (Topic::Attention, Change::Resolved(r)) => self.cards.retain(|a| a.request != r),
+                (Topic::Stats(s), Change::Stats(st)) if self.is_mine(&s) => self.stats = Some(*st),
                 (Topic::Tools(s), Change::Tool(t)) if self.is_mine(&s) => {
                     match self.tools.iter_mut().find(|x| x.name == t.name) {
                         Some(x) => *x = t,
@@ -759,7 +808,22 @@ impl App {
             Event::Partial { session, text } => {
                 if self.is_mine(&session) && self.partial.len() < PARTIAL_MAX {
                     self.partial.push_str(&sanitize(&text));
-                    self.commit_closed();
+                    if text.contains('\n') {
+                        self.commit_closed();
+                    }
+                    self.dirty.mark(Dirty::Text);
+                    return;
+                }
+            }
+            // The answer broke off and is asked again: drop what is still streaming. Blocks
+            // already in the scrollback stay; a note says the answer starts again below them.
+            Event::PartialReset { session } => {
+                if self.is_mine(&session) {
+                    if self.done > 0 {
+                        self.note("(the answer broke off; it starts again)");
+                    }
+                    self.partial.clear();
+                    self.done = 0;
                     self.dirty.mark(Dirty::Text);
                     return;
                 }
@@ -775,13 +839,20 @@ impl App {
                     match outcome {
                         TurnEnd::Done => {}
                         TurnEnd::Cancelled => self.note("止めた"),
-                        TurnEnd::Failed { message } => self.fail(&format!("失敗: {message}")),
+                        TurnEnd::Failed { message } => {
+                            let has_card = self.cards.iter().any(|c| {
+                                matches!(&c.kind, CardKind::Failure { session: s, .. } if s == &session || c.root == session)
+                            });
+                            if !has_card {
+                                self.fail(&format!("失敗: {message}"));
+                            }
+                        }
                     }
                     self.next_queued(now);
                 }
             }
         }
-        self.sync_card(now);
+        self.sync_card();
         self.dirty.mark(Dirty::Full);
     }
 
@@ -910,26 +981,29 @@ impl App {
                 }
             }
             Entry::Fold { .. } => self.note("（ここまでを要約した）"),
-            Entry::Admin(Admin::Config {
-                mode,
-                approver,
-                model,
-                workspace,
-                ..
-            }) => {
-                self.mode = mode;
-                self.approver = approver;
-                if !model.is_empty() {
-                    self.model = sanitize(&model);
+            Entry::Admin(a) => match *a {
+                Admin::Config {
+                    mode,
+                    approver,
+                    model,
+                    workspace,
+                    ..
+                } => {
+                    self.mode = mode;
+                    self.approver = approver;
+                    if !model.is_empty() {
+                        self.model = sanitize(&model);
+                    }
+                    if self.place.is_empty() {
+                        self.place = sanitize(&workspace);
+                    }
                 }
-                if self.place.is_empty() {
-                    self.place = sanitize(&workspace);
+                Admin::Goal { text } => self.goal = text.map(|g| sanitize(&g)),
+                Admin::Spawn { name, .. } => {
+                    self.note(&format!("子 {name} を始めた"));
                 }
-            }
-            Entry::Admin(Admin::Spawn { name, .. }) => {
-                self.note(&format!("子 {name} を始めた"));
-            }
-            Entry::Admin(_) => {}
+                _ => {}
+            },
         }
     }
 
@@ -972,10 +1046,10 @@ impl App {
             .find(|c| self.root.as_ref() == Some(&c.root))
     }
 
-    fn sync_card(&mut self, now: Instant) {
+    fn sync_card(&mut self) {
         let head = self.head_card().map(|c| c.request.clone());
-        if head != self.card_head.as_ref().map(|h| h.0.clone()) {
-            self.card_head = head.map(|r| (r, now));
+        if head != self.card_head {
+            self.card_head = head;
             self.asked.clear();
             self.card_sel = 0;
             self.card_confirm = false;
@@ -1041,16 +1115,7 @@ impl App {
         b
     }
 
-    fn card_ready(&self, now: Instant) -> bool {
-        self.card_head
-            .as_ref()
-            .is_some_and(|(_, since)| now.saturating_duration_since(*since) >= CARD_GUARD)
-    }
-
-    fn answer(&mut self, choice: Choice, scope: Scope, now: Instant) {
-        if !self.card_ready(now) {
-            return;
-        }
+    fn answer(&mut self, choice: Choice, scope: Scope) {
         let Some(c) = self.head_card().cloned() else {
             return;
         };
@@ -1065,7 +1130,7 @@ impl App {
             self.send(cmd, Req::Other);
         }
         self.cards.retain(|x| x.request != c.request);
-        self.sync_card(now);
+        self.sync_card();
     }
 
     /// Enter on the selected button; a wider scope than "once" asks a second time.
@@ -1082,9 +1147,6 @@ impl App {
     }
 
     fn press(&mut self, b: Button, now: Instant) {
-        if !self.card_ready(now) {
-            return;
-        }
         let Some(c) = self.head_card().cloned() else {
             return;
         };
@@ -1094,7 +1156,7 @@ impl App {
                     self.card_confirm = true;
                     return;
                 }
-                self.answer(choice, scope, now);
+                self.answer(choice, scope);
             }
             Button::Say(text) if matches!(c.kind, CardKind::Question { .. }) => {
                 self.record(text, now);
@@ -1122,7 +1184,7 @@ impl App {
                 };
                 self.send(cmd, Req::Other);
                 self.cards.retain(|x| x.request != c.request);
-                self.sync_card(now);
+                self.sync_card();
             }
         }
     }
@@ -1187,6 +1249,13 @@ impl App {
             "操作"
         } else if name.starts_with("mcp__") {
             "MCP"
+        } else if self
+            .catalog
+            .tools()
+            .iter()
+            .any(|t| t.name == name && t.group == "skills")
+        {
+            "技能"
         } else {
             "道具"
         }
@@ -1226,19 +1295,54 @@ impl App {
                 .collect();
         }
         if let Some(q) = self.at_query() {
-            let q = q.to_lowercase();
-            let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_lowercase();
-            let mut hits: Vec<&String> = self
-                .files
-                .iter()
-                .flatten()
-                .filter(|p| p.to_lowercase().contains(&q))
-                .collect();
-            hits.sort_by_key(|p| (!base(p).starts_with(&q), p.len()));
+            let ascii = q.is_ascii();
+            let qb = q.as_bytes();
+            let ql = (!ascii).then(|| q.to_lowercase());
+            let needle = ql.as_deref().unwrap_or("");
+            let matches_ci = |hay: &str| {
+                if ascii {
+                    qb.is_empty()
+                        || hay
+                            .as_bytes()
+                            .windows(qb.len())
+                            .any(|w| w.eq_ignore_ascii_case(qb))
+                } else {
+                    hay.to_lowercase().contains(needle)
+                }
+            };
+            let starts_ci = |hay: &str| {
+                if ascii {
+                    hay.as_bytes()
+                        .get(..qb.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(qb))
+                } else {
+                    hay.to_lowercase().starts_with(needle)
+                }
+            };
+            let mut hits: Vec<((bool, usize), &str)> = Vec::with_capacity(LIST_ROWS);
+            for p in self.files.iter().flatten() {
+                if !matches_ci(p) {
+                    continue;
+                }
+                let base = p.rsplit('/').next().unwrap_or(p);
+                let key = (!starts_ci(base), p.len());
+                if hits.len() < LIST_ROWS {
+                    hits.push((key, p.as_str()));
+                } else if let Some((max_i, max_k)) = hits
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, (k, _))| *k)
+                    .map(|(i, (k, _))| (i, *k))
+                    && key < max_k
+                    && let Some(slot) = hits.get_mut(max_i)
+                {
+                    *slot = (key, p.as_str());
+                }
+            }
+            hits.sort_by_key(|(k, _)| *k);
             return hits
                 .into_iter()
-                .take(LIST_ROWS)
-                .map(|p| (p.clone(), "ファイル", String::new()))
+                .map(|(_, p)| (p.to_owned(), "ファイル", String::new()))
                 .collect();
         }
         Vec::new()
@@ -1250,7 +1354,10 @@ impl App {
             return self.catalog.get(n).is_some();
         }
         if let Some(p) = tok.strip_prefix('@') {
-            return self.files.iter().flatten().any(|f| f == p);
+            return self
+                .files
+                .as_deref()
+                .is_some_and(|v| v.binary_search_by(|f| f.as_str().cmp(p)).is_ok());
         }
         false
     }
@@ -1295,7 +1402,8 @@ impl App {
         self.open(Pick::Resume, items);
     }
 
-    pub fn files_listed(&mut self, files: Vec<String>) {
+    pub fn files_listed(&mut self, mut files: Vec<String>) {
+        files.sort_unstable();
         self.files = Some(files);
         self.dirty.mark(Dirty::Full);
     }
@@ -1324,7 +1432,13 @@ impl App {
                 let cmd = self.start_cmd(id.clone(), (None, None), self.model.clone());
                 self.send(cmd, Req::Start(Some(id)));
             }
-            Pick::Model => self.restart(None, Some(value)),
+            Pick::Model => {
+                if value == "__open_provider__" {
+                    self.open_provider_picker();
+                } else {
+                    self.restart(None, Some(value));
+                }
+            }
             Pick::Provider => self.select_provider(&value),
             Pick::Mode => self.set_mode(&value),
             Pick::Effort => self.set_effort(&value),
@@ -1385,12 +1499,16 @@ impl App {
         if !self.model.is_empty() && self.model != "未設定" {
             push_id(format!("{} (現在)", self.model), self.model.clone());
         }
+        let rows = self
+            .home
+            .as_deref()
+            .and_then(|home| log10_host::db::list_providers(home).ok())
+            .unwrap_or_default();
         if let Some(home) = &self.home
             && let Ok(cache) = log10_host::db::list_model_cache(home)
         {
-            let rows = log10_host::db::list_providers(home).unwrap_or_default();
             for (prov, models) in cache {
-                if rows.get(&prov).is_some_and(|r| !r.enabled) {
+                if !rows.get(&prov).is_some_and(|r| r.enabled) {
                     continue;
                 }
                 for m in models {
@@ -1398,9 +1516,15 @@ impl App {
                 }
             }
         }
-        for id in self.table.ids() {
-            push_id(id.to_owned(), id.to_owned());
+        if rows.is_empty() {
+            for id in self.table.ids() {
+                push_id(id.to_owned(), id.to_owned());
+            }
         }
+        push_id(
+            "プロバイダ設定を開く (/provider)".into(),
+            "__open_provider__".into(),
+        );
         self.open(Pick::Model, ids);
     }
 
@@ -1442,9 +1566,16 @@ impl App {
             ),
             (
                 "opencode",
-                "OpenCode",
+                "OpenCode Zen",
                 "chat",
                 "https://opencode.ai/zen/v1",
+                "OPENCODE_API_KEY",
+            ),
+            (
+                "opencode-go",
+                "OpenCode Go",
+                "chat",
+                "https://opencode.ai/zen/go/v1",
                 "OPENCODE_API_KEY",
             ),
             (
@@ -1619,6 +1750,30 @@ impl App {
                 self.note(&format!(
                     "プロバイダ `{name}` の API キー（••••••••）を保存しました。"
                 ));
+                // OpenCode Zen and Go take the same key; set up the other unless it has its own.
+                let sib = match name {
+                    "opencode" => Some("opencode-go"),
+                    "opencode-go" => Some("opencode"),
+                    _ => None,
+                };
+                if let Some(sib) = sib
+                    && let Some((_, _, fmt, url, env)) =
+                        Self::builtin_providers().iter().find(|(id, ..)| *id == sib)
+                {
+                    let r =
+                        rows.entry(sib.to_owned())
+                            .or_insert_with(|| log10_host::db::ProviderRow {
+                                format: (*fmt).to_owned(),
+                                base_url: (*url).to_owned(),
+                                api_key_env: (*env).to_owned(),
+                                key: String::new(),
+                                enabled: true,
+                            });
+                    if r.key.is_empty() {
+                        r.key = name.to_owned();
+                        r.enabled = true;
+                    }
+                }
             }
             "url" => {
                 let u = value.trim();
@@ -1657,23 +1812,49 @@ impl App {
         }
     }
 
+    /// The effort choices for `model`; `off` only where the table says thinking can be disabled.
+    fn open_effort_picker(&mut self, model: &str) {
+        let off = self.table.info(model).can_disable_thinking;
+        let cur = self.effort.as_deref().unwrap_or("default");
+        let items = [
+            ("default", "既定 (プロバイダ既定)"),
+            ("off", "off (考えない)"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+        ]
+        .into_iter()
+        .filter(|(v, _)| *v != "off" || off)
+        .map(|(v, l)| {
+            let l = if v == cur {
+                format!("{l} (現在)")
+            } else {
+                l.to_owned()
+            };
+            (l, v.to_owned())
+        })
+        .collect();
+        self.open(Pick::Effort, items);
+    }
+
+    /// Sets the session's effort by the Host's `/effort` front command.
     fn set_effort(&mut self, arg: &str) {
         let level = arg.trim();
-        if !matches!(level, "low" | "medium" | "high") {
-            return self.say_hint("effort は low / medium / high のいずれかです");
+        if !matches!(level, "default" | "off" | "low" | "medium" | "high") {
+            return self.say_hint("effort は default / off / low / medium / high のいずれかです");
         }
-        let Some(home) = &self.home else {
-            return self.say_hint("home が未設定です");
+        let Some(session) = self.session.clone() else {
+            return self.say_hint("セッションがまだない");
         };
-        match log10_host::config::load(home).and_then(|mut cfg| {
-            cfg.effort = Some(level.to_owned());
-            log10_host::config::save(home, &cfg)
-        }) {
-            Ok(()) => self.note(&format!(
-                "推論の強さ (effort) を `{level}` に設定しました。"
-            )),
-            Err(e) => self.say_hint(&e),
+        if self.running {
+            return self.say_hint("実行中は切り替えられない（Ctrl+C で止める）");
         }
+        let parts = vec![Part::Text(format!("/effort {level}"))];
+        self.send(Command::Submit { session, parts }, Req::Other);
+        self.effort = (level != "default").then(|| level.to_owned());
+        self.note(&format!(
+            "推論の強さ (effort) を `{level}` に設定しました。"
+        ));
     }
 
     // --- attachments ---
@@ -1729,7 +1910,7 @@ impl App {
             } else {
                 Choice::Deny
             };
-            return self.answer(choice, Scope::Once, now);
+            return self.answer(choice, Scope::Once);
         }
         self.editor.set(t);
         self.submit(now);
@@ -1803,31 +1984,36 @@ impl App {
         if self.picker.is_some() {
             return self.picker_key(k);
         }
-        let items = self.list_items().len();
-        if items > 0 {
-            match k.code {
-                KeyCode::Up => return self.list_sel = self.list_sel.saturating_sub(1),
-                KeyCode::Down => return self.list_sel = (self.list_sel + 1).min(items - 1),
-                KeyCode::Esc => return self.list_closed = Some(self.editor.rev),
-                KeyCode::Tab => return self.accept_list(),
-                KeyCode::Enter if !shift && !alt && !ctrl => {
-                    // A finished `/name` runs; anything shorter is completed first.
-                    let done = self.slash_query().is_some_and(|q| {
-                        self.list_items()
-                            .get(self.list_sel)
-                            .is_some_and(|(n, _, _)| *n == q)
-                    });
-                    if !done {
-                        return self.accept_list();
+        if matches!(
+            k.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Esc | KeyCode::Tab
+        ) || (k.code == KeyCode::Enter && !shift && !alt && !ctrl)
+        {
+            let items = self.list_items();
+            if !items.is_empty() {
+                match k.code {
+                    KeyCode::Up => return self.list_sel = self.list_sel.saturating_sub(1),
+                    KeyCode::Down => {
+                        return self.list_sel = (self.list_sel + 1).min(items.len() - 1);
                     }
+                    KeyCode::Esc => return self.list_closed = Some(self.editor.rev),
+                    KeyCode::Tab => return self.accept_list(),
+                    KeyCode::Enter => {
+                        // A finished `/name` runs; anything shorter is completed first.
+                        let done = self.slash_query().is_some_and(|q| {
+                            items.get(self.list_sel).is_some_and(|(n, _, _)| *n == q)
+                        });
+                        if !done {
+                            return self.accept_list();
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-        // The card has the keys only while nothing is typed and once it has been seen for
-        // CARD_GUARD: it never takes focus from text, and a key meant for the composer before
-        // the card appeared stays text.
-        if self.editor.is_empty() && self.card_ready(now) && !ctrl && !alt {
+        // The card has the keys only while nothing is typed: it never takes focus from text,
+        // and a key meant for the composer before the card appeared stays text.
+        if self.editor.is_empty() && self.card_head.is_some() && !ctrl && !alt {
             let n = self
                 .head_card()
                 .map_or(0, |c| Self::buttons(c, self.asked.len()).len());
@@ -1842,10 +2028,10 @@ impl App {
                 }
                 KeyCode::Enter => return self.card_enter(now),
                 KeyCode::Char('y') if !self.card_confirm => {
-                    return self.answer(Choice::Allow, Scope::Once, now);
+                    return self.answer(Choice::Allow, Scope::Once);
                 }
                 KeyCode::Char('n') if !self.card_confirm => {
-                    return self.answer(Choice::Deny, Scope::Once, now);
+                    return self.answer(Choice::Deny, Scope::Once);
                 }
                 KeyCode::Char('v') => return self.card_full = !self.card_full,
                 KeyCode::Esc => {
@@ -2016,15 +2202,14 @@ impl App {
             "resume" if arg.is_empty() => self.effects.push(Effect::ListSessions),
             "resume" => self.pick(Pick::Resume, arg.to_owned()),
             "model" if arg.is_empty() => self.open_model_picker(),
-            "model" => self.restart(None, Some(arg.to_owned())),
+            "model" => {
+                self.restart(None, Some(arg.to_owned()));
+            }
             "provider" | "connect" if arg.is_empty() => self.open_provider_picker(),
             "provider" | "connect" => self.provider_cmd(arg),
             "effort" if arg.is_empty() => {
-                let items = ["low", "medium", "high"]
-                    .into_iter()
-                    .map(|e| (e.to_owned(), e.to_owned()))
-                    .collect();
-                self.open(Pick::Effort, items);
+                let model = self.model.clone();
+                self.open_effort_picker(&model);
             }
             "effort" => self.set_effort(arg),
             "mode" if arg.is_empty() => {
@@ -2090,6 +2275,14 @@ impl App {
                 self.open(Pick::Queue, items);
             }
             "cancel" => self.cancel(),
+            "stats" => match self.stats.clone() {
+                Some(s) => {
+                    for line in stats_lines(&s) {
+                        self.note(&line);
+                    }
+                }
+                None => self.say_hint("統計がまだ届いていない"),
+            },
             "help" => {
                 for (n, d) in OPS {
                     self.note(&format!("/{n:<8} {d}"));
@@ -2346,6 +2539,21 @@ mod tests {
     }
 
     #[test]
+    fn a_goal_entry_sets_and_clears_the_shown_goal() {
+        let mut a = ready(None);
+        let now = Instant::now();
+        let goal = |t: Option<&str>| {
+            Entry::Admin(Box::new(Admin::Goal {
+                text: t.map(str::to_owned),
+            }))
+        };
+        item(&mut a, 1, goal(Some("ship v2")), now);
+        assert_eq!(a.goal.as_deref(), Some("ship v2"));
+        item(&mut a, 2, goal(None), now);
+        assert_eq!(a.goal, None);
+    }
+
+    #[test]
     fn streaming_commits_closed_paragraphs_and_the_turn_the_rest_once() {
         let mut a = ready(None);
         let now = Instant::now();
@@ -2390,6 +2598,65 @@ mod tests {
             now,
         );
         assert!(a.commit.is_empty());
+    }
+
+    /// `/stats` words the Host's numbers; an unknown price stays "—".
+    #[test]
+    fn stats_lines_show_children_and_an_unknown_cost_as_a_dash() {
+        use log10_proto::{Spent, Stats};
+        let own = Spent {
+            model: "m".into(),
+            rounds: 2,
+            usage: Usage {
+                input: 250,
+                output: 10,
+                cache_read: 750,
+                ..Usage::default()
+            },
+            cost_micros: Some(1_120),
+            ..Spent::new(sid())
+        };
+        let child = Spent {
+            name: "task".into(),
+            cost_micros: None,
+            ..Spent::new(SessionId("c".into()))
+        };
+        let s = Stats {
+            own: own.clone(),
+            children: vec![child],
+            total: Spent {
+                cost_micros: None,
+                ..own
+            },
+        };
+        let l = stats_lines(&s);
+        assert_eq!(l.len(), 3);
+        assert!(l[0].contains("往復 2") && l[0].contains("(75%)") && l[0].contains("$0.0011"));
+        assert!(l[1].starts_with("task") && l[1].ends_with("—"));
+        assert!(l[2].starts_with("合計") && l[2].ends_with("—"));
+    }
+
+    /// A stream that broke and is asked again: the broken half is not shown twice.
+    #[test]
+    fn a_partial_reset_drops_the_broken_attempt() {
+        let mut a = ready(None);
+        let now = Instant::now();
+        let part = |a: &mut App, t: &str| {
+            a.on_host(
+                Event::Partial {
+                    session: sid(),
+                    text: t.into(),
+                },
+                now,
+            );
+        };
+        part(&mut a, "half an ans");
+        a.on_host(Event::PartialReset { session: sid() }, now);
+        assert_eq!(a.streaming(), "");
+        assert!(a.commit.is_empty(), "nothing was in the scrollback yet");
+        part(&mut a, "Whole answer.");
+        item(&mut a, 1, turn("Whole answer.", Vec::new()), now);
+        assert_eq!(texts(&mut a), ["Whole answer."]);
     }
 
     #[test]
@@ -2471,7 +2738,7 @@ mod tests {
             },
             t0,
         );
-        let later = t0 + CARD_GUARD;
+        let later = t0;
         assert_eq!(a.question().map(|(k, n, _)| (k, n)), Some((1, 3)));
         // A button for the first, numbers for the second, words for the third (as lines, too).
         press(&mut a, KeyCode::Right, later);
@@ -2501,7 +2768,7 @@ mod tests {
     }
 
     #[test]
-    fn cards_wait_500ms_and_never_take_typed_text() {
+    fn cards_answer_at_once_and_never_take_typed_text() {
         let mut a = ready(None);
         let t0 = Instant::now();
         a.on_host(
@@ -2512,20 +2779,18 @@ mod tests {
             },
             t0,
         );
-        press(&mut a, KeyCode::Enter, t0 + Duration::from_millis(100));
-        assert!(answers(&a).is_empty(), "too soon after the card appeared");
-        let later = t0 + CARD_GUARD;
-        // While text is typed, y and Enter belong to the composer.
-        typ(&mut a, "y");
-        assert_eq!(a.editor.text(), "y");
-        press(&mut a, KeyCode::Backspace, later);
-        // A wider scope asks again; Enter twice answers it.
-        press(&mut a, KeyCode::Right, later);
-        press(&mut a, KeyCode::Enter, later);
-        assert!(a.card_confirm && answers(&a).is_empty());
-        press(&mut a, KeyCode::Enter, later);
-        assert_eq!(answers(&a), [(Choice::Allow, Scope::Session)]);
-        assert!(a.head_card().is_none());
+        // An answer goes out the moment the card is seen.
+        press(&mut a, KeyCode::Enter, t0);
+        assert_eq!(
+            answers(&a),
+            [(Choice::Allow, Scope::Once)],
+            "no delay after the card appeared"
+        );
+        let mut d = ready(None);
+        d.cards.push(card(1));
+        d.sync_card();
+        press(&mut d, KeyCode::Char('n'), t0);
+        assert_eq!(answers(&d), [(Choice::Deny, Scope::Once)]);
 
         let mut b = ready(None);
         b.on_host(
@@ -2537,17 +2802,18 @@ mod tests {
             t0,
         );
         assert_eq!(App::buttons(&b.cards[0], 0)[0].1, "1回だけ許可 (3)");
-        press(&mut b, KeyCode::Enter, later);
-        assert_eq!(
-            answers(&b),
-            [(Choice::Allow, Scope::Once)],
-            "Enter alone: once"
-        );
-        let mut c = ready(None);
-        c.cards.push(card(1));
-        c.sync_card(t0);
-        press(&mut c, KeyCode::Char('n'), later);
-        assert_eq!(answers(&c), [(Choice::Deny, Scope::Once)]);
+        // While text is typed, y and Enter belong to the composer.
+        typ(&mut b, "my");
+        assert_eq!(b.editor.text(), "my");
+        press(&mut b, KeyCode::Backspace, t0);
+        press(&mut b, KeyCode::Backspace, t0);
+        // A wider scope asks again; Enter twice answers it.
+        press(&mut b, KeyCode::Right, t0);
+        press(&mut b, KeyCode::Enter, t0);
+        assert!(b.card_confirm && answers(&b).is_empty());
+        press(&mut b, KeyCode::Enter, t0);
+        assert_eq!(answers(&b), [(Choice::Allow, Scope::Session)]);
+        assert!(b.head_card().is_none());
     }
 
     #[test]
@@ -2562,6 +2828,8 @@ mod tests {
                     summary: "Read a file".into(),
                     exposure: Exposure::Direct,
                     loaded: true,
+                    group: "files".into(),
+                    asks: false,
                 }]),
             },
             Instant::now(),
@@ -2696,6 +2964,62 @@ mod tests {
         );
     }
 
+    fn effort_items(a: &App) -> Vec<String> {
+        let p = a.picker.as_ref().unwrap();
+        assert_eq!(p.kind, Pick::Effort);
+        p.items.iter().map(|x| x.1.clone()).collect()
+    }
+
+    fn sent_effort(a: &App) -> Option<String> {
+        a.out.iter().rev().find_map(|e| match &e.cmd {
+            Command::Submit { parts, .. } => match parts.as_slice() {
+                [Part::Text(t)] if t.starts_with("/effort ") => Some(t.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn effort_is_chosen_apart_from_the_model() {
+        let mut a = ready(None);
+        a.pick(Pick::Model, "claude-sonnet-5-5".into());
+        assert!(a.out.iter().any(
+            |e| matches!(&e.cmd, Command::Start { model, .. } if model == "claude-sonnet-5-5")
+        ));
+        // Picking a model opens nothing more; `/effort` opens the effort picker.
+        assert!(a.picker.is_none());
+        a.model = "claude-sonnet-5-5".into();
+        a.op("effort", "");
+        assert_eq!(
+            effort_items(&a),
+            ["default", "off", "low", "medium", "high"]
+        );
+        press(&mut a, KeyCode::Down, Instant::now());
+        press(&mut a, KeyCode::Down, Instant::now());
+        press(&mut a, KeyCode::Enter, Instant::now());
+        assert_eq!(sent_effort(&a).as_deref(), Some("/effort low"));
+        // A model that cannot turn thinking off has no `off`; Esc leaves effort alone.
+        let mut b = ready(None);
+        b.model = "claude-opus-5-5".into();
+        b.op("effort", "");
+        assert_eq!(effort_items(&b), ["default", "low", "medium", "high"]);
+        press(&mut b, KeyCode::Esc, Instant::now());
+        assert!(b.picker.is_none() && sent_effort(&b).is_none());
+    }
+
+    #[test]
+    fn effort_default_clears_and_off_is_accepted() {
+        let mut a = ready(None);
+        a.op("effort", "high");
+        assert_eq!(a.effort.as_deref(), Some("high"));
+        a.op("effort", "default");
+        assert_eq!(a.effort, None);
+        assert_eq!(sent_effort(&a).as_deref(), Some("/effort default"));
+        a.op("effort", "off");
+        assert_eq!(sent_effort(&a).as_deref(), Some("/effort off"));
+    }
+
     #[test]
     fn ctrl_c_cancels_then_quits() {
         let mut a = ready(None);
@@ -2758,5 +3082,59 @@ mod tests {
         };
         item(&mut a, 1, said(op, "fix it\u{1b}[2J"), now);
         assert_eq!(texts(&mut a), ["", "› fix it"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench() {
+        use std::hint::black_box;
+        use std::io::Write;
+        use std::time::Instant;
+        let mut a = ready(None);
+        let files: Vec<String> = (0..20_000)
+            .map(|i| format!("crates/mod{}/src/file_{i}.rs", i % 50))
+            .collect();
+        a.files_listed(files);
+        a.editor.insert("@file_12");
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            black_box(a.list_items().len());
+            black_box(a.recognised("crates/mod1/src/file_1201.rs"));
+        }
+        let at_us = t0.elapsed().as_micros();
+
+        let mut b = ready(None);
+        let mut tail = String::from("```rust\n");
+        for i in 0..400 {
+            tail.push_str(&format!("let x_{i} = {i} + 1; // streaming line\n"));
+        }
+        let now = Instant::now();
+        let t1 = Instant::now();
+        for _ in 0..60 {
+            b.partial = tail.clone();
+            b.done = 0;
+            b.on_host(
+                Event::Partial {
+                    session: SessionId("s".into()),
+                    text: "delta".into(),
+                },
+                now,
+            );
+            black_box(crate::tui::view::live(&b, 120, 40, now));
+        }
+        let stream_us = t1.elapsed().as_micros();
+
+        let big_page = "line of output in pager with enough chars to wrap nicely\n".repeat(15_000);
+        let t2 = Instant::now();
+        let wrapped = crate::tui::screen::wrap_page(&big_page, 80);
+        for i in 0..30 {
+            black_box(crate::tui::screen::page_from(&wrapped, 30, i * 10));
+        }
+        let page_us = t2.elapsed().as_micros();
+
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "tui_at_20k_files (50x)             {at_us:>8} us").ok();
+        writeln!(out, "tui_stream_live_400l (60x)         {stream_us:>8} us").ok();
+        writeln!(out, "tui_pager_15k_lines (30x)          {page_us:>8} us").ok();
     }
 }

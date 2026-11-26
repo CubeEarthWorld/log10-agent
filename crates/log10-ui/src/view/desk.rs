@@ -44,7 +44,7 @@ fn along(axis: Axis, x: f64, y: f64) -> f64 {
 pub(super) fn Desk() -> Element {
     let ctx = use_context::<Ctx>();
     let mut drag = use_signal(|| None::<Drag>);
-    let mut lay = layout::rects(&ctx.desk.read(), &view_decls());
+    let mut lay = layout::rects(&ctx.desk.read(), view_decls());
     let collapsed = *ctx.sidebar_collapsed.read() && drag.read().is_none();
     if collapsed
         && lay.panes.len() > 1
@@ -101,7 +101,7 @@ pub(super) fn Desk() -> Element {
                 value,
             }) => {
                 let px = value + along(axis, p.x, p.y) - from;
-                let res = layout::set_split(&ctx.desk.peek(), &reg, &path, px);
+                let res = layout::set_split(&ctx.desk.peek(), reg, &path, px);
                 if let Ok(next) = res {
                     let mut desk = ctx.desk;
                     desk.set(next);
@@ -113,8 +113,8 @@ pub(super) fn Desk() -> Element {
                     return;
                 }
                 let d = ctx.desk.peek();
-                let target = layout::hit(&d, &reg, p.x, p.y, Some(pane)).and_then(|(to, zone)| {
-                    layout::preview(&d, &reg, to, zone).map(|r| (to, zone, r))
+                let target = layout::hit(&d, reg, p.x, p.y, Some(pane)).and_then(|(to, zone)| {
+                    layout::preview(&d, reg, to, zone).map(|r| (to, zone, r))
                 });
                 drop(d);
                 drag.set(Some(Drag::Tab {
@@ -133,7 +133,7 @@ pub(super) fn Desk() -> Element {
             target: Some((to, zone, _)),
             ..
         }) => {
-            let res = layout::dock(&ctx.desk.peek(), &view_decls(), &view, to, zone);
+            let res = layout::dock(&ctx.desk.peek(), view_decls(), &view, to, zone);
             match res {
                 Ok(next) => ctx.set_desk(next),
                 Err(e) => ctx.say(format!("{}: {e:?}", t("ここには置けません"))),
@@ -215,7 +215,7 @@ fn Splitter(split: SplitGeom, drag: Signal<Option<Drag>>) -> Element {
                     _ => return,
                 };
                 e.prevent_default();
-                let res = layout::step_split(&ctx.desk.peek(), &view_decls(), &path2, key);
+                let res = layout::step_split(&ctx.desk.peek(), view_decls(), &path2, key);
                 if let Ok(next) = res {
                     ctx.set_desk(next);
                 }
@@ -284,6 +284,7 @@ fn tab_title(
             Some(super::Viewer::Result { .. }) => t("結果"),
             Some(super::Viewer::Browser { .. }) => t("ブラウザ"),
             Some(super::Viewer::Desktop) => t("デスクトップ"),
+            Some(super::Viewer::Stats { .. }) => t("統計"),
             None => t(title(VIEWER)),
         },
         _ => t(title(v.contrib)),
@@ -375,7 +376,7 @@ fn Window(pane: PaneGeom, drag: Signal<Option<Drag>>) -> Element {
                                             onpointerdown: move |e| e.stop_propagation(),
                                             onclick: move |e| {
                                                 e.stop_propagation();
-                                                let res = layout::close(&ctx.desk.peek(), &view_decls(), &tab_shut);
+                                                let res = layout::close(&ctx.desk.peek(), view_decls(), &tab_shut);
                                                 if let Ok(next) = res {
                                                     ctx.set_desk(next);
                                                 }
@@ -397,7 +398,7 @@ fn Window(pane: PaneGeom, drag: Signal<Option<Drag>>) -> Element {
                     }
                 }
                 div { class: "pane-actions",
-                    if active.contrib == SESSION {
+                    if collapsed && active.contrib == SESSION {
                         button {
                             class: "chip-choice pane-toggle",
                             r#type: "button",
@@ -406,8 +407,18 @@ fn Window(pane: PaneGeom, drag: Signal<Option<Drag>>) -> Element {
                             crate::ui::Icon { name: crate::ui::IconName::Terminal }
                             {t("指揮")}
                             if waiting > 0 {
-                                span { class: "badge", "data-tone": "warn", "{waiting}" }
+                                crate::ui::Badge { tone: crate::ui::BadgeTone::Warn, "{waiting}" }
                             }
+                        }
+                        button {
+                            class: "chip-choice",
+                            r#type: "button",
+                            onclick: move |_| {
+                                let mut ov = ctx.overlay;
+                                ov.set(Overlay::Settings);
+                            },
+                            crate::ui::Icon { name: crate::ui::IconName::Settings }
+                            {t("設定")}
                         }
                     }
                     if closable {
@@ -415,7 +426,7 @@ fn Window(pane: PaneGeom, drag: Signal<Option<Drag>>) -> Element {
                             icon: crate::ui::IconName::Close,
                             label: t("閉じる"),
                             onclick: move |_| {
-                                let res = layout::close(&ctx.desk.peek(), &view_decls(), &shut);
+                                let res = layout::close(&ctx.desk.peek(), view_decls(), &shut);
                                 if let Ok(next) = res {
                                     ctx.set_desk(next);
                                 }
@@ -439,9 +450,14 @@ fn Window(pane: PaneGeom, drag: Signal<Option<Drag>>) -> Element {
     }
 }
 
+fn norm_ws_bytes(s: &str) -> impl Iterator<Item = u8> + '_ {
+    s.trim_end_matches(['/', '\\'])
+        .bytes()
+        .map(|c| if c == b'\\' { b'/' } else { c.to_ascii_lowercase() })
+}
+
 pub(crate) fn same_ws(a: &str, b: &str) -> bool {
-    let norm = |s: &str| s.trim_end_matches(['/', '\\']).replace('\\', "/");
-    norm(a).eq_ignore_ascii_case(&norm(b))
+    norm_ws_bytes(a).eq(norm_ws_bytes(b))
 }
 
 /// The fixed left column (ui.md §5 "場"): search, the command window with what waits for the
@@ -477,10 +493,8 @@ fn Field() -> Element {
         let s_ws = ctx
             .slot(&Topic::Session(SessionId(s.clone())))
             .and_then(|sl| match &sl.read().state {
-                Some(State::Session(items)) => items.iter().rev().find_map(|i| match &i.entry {
-                    log10_proto::Entry::Admin(log10_proto::Admin::Config { workspace, .. }) => {
-                        Some(workspace.clone())
-                    }
+                Some(State::Session(items)) => items.iter().rev().find_map(|i| match i.entry.admin() {
+                    Some(log10_proto::Admin::Config { workspace, .. }) => Some(workspace.clone()),
                     _ => None,
                 }),
                 _ => None,
@@ -567,11 +581,11 @@ fn Field() -> Element {
                     span { {t(title(COMMAND))} }
                     if waiting > 0 {
                         span { class: "spacer" }
-                        span { class: "badge", "data-tone": "warn", "{waiting}" }
+                        crate::ui::Badge { tone: crate::ui::BadgeTone::Warn, "{waiting}" }
                     }
                 }
                 button {
-                    class: "row-button settings-entry",
+                    class: "row-button",
                     onclick: move |_| overlay.set(Overlay::Settings),
                     crate::ui::Icon { name: crate::ui::IconName::Settings }
                     {t("設定")}
@@ -593,9 +607,6 @@ fn SessionRow(id: String, waiting: bool) -> Element {
             key: Some(id.as_str().into()),
         },
     );
-    let running = ctx
-        .slot(&Topic::Session(sid.clone()))
-        .is_some_and(|s| !s.read().partial.is_empty());
     let title_text = session_title(&ctx, &id);
     rsx! {
         button {
@@ -604,16 +615,27 @@ fn SessionRow(id: String, waiting: bool) -> Element {
             title: "{title_text}",
             "aria-current": is_current.then_some("true"),
             onclick: move |_| ctx.open_session(&sid),
-            if running {
-                span { class: "spinner", aria_hidden: "true" }
-            } else if waiting {
-                span { class: "status-dot", "data-state": "waiting", aria_hidden: "true" }
-            }
+            SessionRowStatus { id: id.clone(), waiting }
             span { class: "session-name", "{cut(&title_text, 26)}" }
             if waiting {
-                span { class: "badge", "data-tone": "warn", {t("承認")} }
+                crate::ui::Badge { tone: crate::ui::BadgeTone::Warn, {t("承認")} }
             }
         }
+    }
+}
+
+#[component]
+fn SessionRowStatus(id: String, waiting: bool) -> Element {
+    let ctx = use_context::<Ctx>();
+    let running = ctx
+        .partial(&SessionId(id))
+        .is_some_and(|p| !p.read().is_empty());
+    if running {
+        rsx! { span { class: "spinner", aria_hidden: "true" } }
+    } else if waiting {
+        rsx! { span { class: "status-dot", "data-state": "waiting", aria_hidden: "true" } }
+    } else {
+        rsx! {}
     }
 }
 
@@ -636,23 +658,13 @@ pub(super) fn WorkspaceChooser(
         "pane-menu"
     };
     rsx! {
-        div {
-            class: "menu-backdrop",
-            onclick: move |_| done.call(()),
-        }
-        div {
-            class: "{panel_class}",
+        crate::ui::Popover {
+            panel_class: panel_class,
             role: "menu",
-            onkeydown: move |e: KeyboardEvent| {
-                if e.key() == Key::Escape {
-                    e.stop_propagation();
-                    done.call(());
-                }
-            },
+            onclose: move |_| done.call(()),
             div { class: "composer-search",
-                button {
-                    class: "btn",
-                    "data-kind": "primary",
+                crate::ui::Button {
+                    variant: crate::ui::ButtonVariant::Primary,
                     onclick: move |_| {
                         ctx.pick_folder(switch_session);
                         done.call(());
@@ -660,12 +672,11 @@ pub(super) fn WorkspaceChooser(
                     crate::ui::Icon { name: crate::ui::IconName::Folder }
                     {t("フォルダを選択…")}
                 }
-                input {
-                    class: "field-input",
+                crate::ui::Input {
+                    value: typed(),
                     aria_label: t("フォルダのパス"),
                     placeholder: t("フォルダのパスを入れて Enter"),
-                    value: "{typed}",
-                    oninput: move |e| typed.set(e.value()),
+                    oninput: move |e: FormEvent| typed.set(e.value()),
                     onkeydown: move |e: KeyboardEvent| {
                         if e.key() == Key::Escape {
                             e.stop_propagation();

@@ -15,6 +15,10 @@
 # max_output           the provider's cap on one answer
 # attachments          media types the model reads itself (others go through a converter)
 # labels               data labels the model may be shown beyond the default
+# price_input …        USD per million tokens: price_input (uncached), price_output (reasoning
+#   price_cache_write  included), price_cache_read, price_cache_write. Unset is unknown: the cost is
+#                      shown as "—", never as 0, unless the provider reports it. Prices below are from
+#                      models.dev (opencode cache, 2026-11-24); claude-fable-5-2 has none listed.
 
 [models."claude-sonnet-5-5"]
 cache_control = true
@@ -23,6 +27,10 @@ tier_boundary = 200000
 can_disable_thinking = true
 prompt_cache_key = true
 attachments = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]
+price_input = 2.0
+price_output = 10.0
+price_cache_read = 0.1
+price_cache_write = 2.5
 
 [models."claude-opus-5-5"]
 cache_control = true
@@ -30,6 +38,10 @@ window = 1000000
 tier_boundary = 200000
 prompt_cache_key = true
 attachments = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]
+price_input = 4.0
+price_output = 20.0
+price_cache_read = 0.2
+price_cache_write = 5.0
 
 [models."claude-fable-5-2"]
 cache_control = true
@@ -45,6 +57,10 @@ forced_choice = true
 can_disable_thinking = true
 prompt_cache_key = true
 attachments = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+price_input = 0.1
+price_output = 0.5
+price_cache_read = 0.01
+price_cache_write = 0.125
 
 [models."deepseek-v4-flash"]
 window = 1000000
@@ -52,3 +68,20 @@ forced_choice = true
 can_disable_thinking = true
 reasoning_content = true
 max_output = 32768
+price_input = 0.15
+price_output = 0.6
+price_cache_read = 0.003
+
+# A point release is its own row: ids are matched exactly, never by family. The cap also bounds a
+# runaway reasoning pass (TB4: one 131k-token answer ate a 30-minute budget); a cut answer is
+# continued once with its reasoning replayed.
+[models."deepseek-v4.1-flash"]
+window = 1000000
+forced_choice = true
+can_disable_thinking = true
+reasoning_content = true
+max_output = 32768
+attachments = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+price_input = 0.15
+price_output = 0.6
+price_cache_read = 0.003

@@ -1,0 +1,114 @@
+(* FROZEN. Equivalence theorems justifying kernel optimizations (zero change to observable
+   results). Port of spec/lean/Log10/Statements/Optimizations.lean: the optimization
+   helpers and every `def NAME : Prop` are here with the same meaning. *)
+
+module StatementsOptimizations
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.FoldLeft
+  use list.Nth
+  use option.Option
+  use core.Core
+  use project.Project
+  use sched.Sched
+  use lemmas_sched.LemmasSched
+
+  (* Single-pass `layer` accumulator step. *)
+  function layer_step (s: subject) (ls: list int)
+    (acc: option (list int, permit, list rule)) (r: rule) :
+    option (list int, permit, list rule) =
+    if not (matches r s && (r.value <> Allow || subset ls r.labels)) then acc
+    else match acc with
+      | None -> Some (rule_spec r, r.value, Cons r Nil)
+      | Some (top, v, win) ->
+        if rule_spec r = top then
+          if permit_rank v < permit_rank r.value then Some (top, r.value, Cons r Nil)
+          else if r.value = v then Some (top, v, win ++ Cons r Nil)
+          else Some (top, v, win)
+        else if lex_le top (rule_spec r) then Some (rule_spec r, r.value, Cons r Nil)
+        else Some (top, v, win)
+        end
+
+  (* Single-pass equivalent of `layer`. *)
+  function layer_fast (rules: list rule) (s: subject) (ls: list int) :
+    option (permit, list rule) =
+    match fold_left (layer_step s ls) None rules with
+    | None -> None
+    | Some (_, v, win) -> Some (v, win)
+    end
+
+  (* Incremental in-place unique label insertion. *)
+  function insert_label (acc: list int) (x: int) : list int =
+    if mem x acc then acc else acc ++ Cons x Nil
+
+  function insert_labels (acc: list int) (ys: list int) : list int =
+    fold_left insert_label acc ys
+
+  (* No pending slot depends on a failed or cancelled slot. *)
+  predicate no_pending_orphan (ts: list slot) =
+    forall i t j. nth i ts = Some t -> t.s_status = Pending -> mem j t.s_after ->
+      match nth j ts with
+      | None -> true
+      | Some u -> u.s_status <> Failed /\ u.s_status <> CancelledS
+      end
+
+  (* Pre-indexed result list for a single `callId`. *)
+  function results_for (tail: list (int, entry)) (c: int) : list (int, outcome, int) =
+    filter_map (fun (je: (int, entry)) -> match je with
+      | (i, Result c' st b _) -> if c' = c then Some (i, st, b) else None
+      | _ -> None
+      end) tail
+
+  (* Cursor scan over `results_for`, skipping indices `≤ i` or already `used`. *)
+  function scan_results (rs: list (int, outcome, int)) (i: int) (used: list int) :
+    option (int, outcome, int) =
+    find_first (fun r -> i < tri_fst r && not (mem (tri_fst r) used)) rs
+
+  (* helper: `insert_label` keeps exactly the old labels plus `x` *)
+  let lemma insert_label_mem (acc: list int) (x y: int)
+    ensures { mem y (insert_label acc x) <-> (mem y acc \/ y = x) }
+  = ()
+
+  let rec lemma insert_labels_mem (acc ys: list int) (x: int)
+    ensures { mem x (insert_labels acc ys) <-> (mem x acc \/ mem x ys) }
+    variant { ys }
+  = match ys with
+    | Nil -> ()
+    | Cons y r -> insert_labels_mem (insert_label acc y) r x
+    end
+
+  (* helper: the cursor scan of the pre-indexed list is `find_result` *)
+  (* unproved scaffolding removed; the obligation is recorded in README.md: results_for_equiv *)
+  (* Opt 1: if `d ≥ Decision.ask`, `unjudged` escalation (`d.join .ask`) is a no-op. *)
+  goal decide_unjudged_noop_when_ask:
+    forall d. decision_le AskD d -> decision_join d AskD = d
+
+  (* Opt 2: if `d ≥ Decision.askHuman`, `restrictedHit` escalation
+     (`d.join .askHuman`) is a no-op. *)
+  goal decide_restricted_noop_when_askHuman:
+    forall d. decision_le AskHuman d -> decision_join d AskHuman = d
+
+  (* Opt 3: `layerFast` (single pass) equals `layer` (multi-pass) for all inputs. *)
+  goal layer_single_pass_equiv:
+    forall rules s ls. layer_fast rules s ls = layer rules s ls
+
+  (* Opt 4: incremental label insertion preserves exact set membership. *)
+  goal insertLabels_mem_equiv:
+    forall acc ys x. mem x (insert_labels acc ys) <-> (mem x acc \/ mem x ys)
+
+  (* Opt 5: setting a slot to `.done` leaves `cancelOrphans` as a no-op when
+     `noPendingOrphan` holds. *)
+  goal sched_complete_no_new_orphans:
+    forall ts i t. no_pending_orphan ts ->
+      let ts' = set_at ts i { t with s_status = Done } in
+      cancel_orphans ts' = ts'
+
+  (* Opt 6: scanning pre-indexed `resultsFor tail c` equals `findResult tail i used c`. *)
+  goal project_resultsFor_equiv:
+    forall tail i used c. scan_results (results_for tail c) i used = find_result tail i used c
+
+end

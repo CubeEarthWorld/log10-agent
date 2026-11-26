@@ -45,6 +45,8 @@ impl Client {
         };
         let io = match open(&d.name).await {
             Ok(io) => io,
+            // A live Host that stays busy: its file stays, and no second Host is started.
+            Err(e) if transport::busy(&e) => return Err(format!("the host is busy: {e}")),
             Err(_) => {
                 if transport::discover(dir).as_ref() == Some(&d) {
                     std::fs::remove_file(dir.join(DISCOVERY)).ok();

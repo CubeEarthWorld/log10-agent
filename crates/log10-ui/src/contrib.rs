@@ -56,8 +56,8 @@ const VIEWS: &[ViewDecl] = &[
 ];
 
 /// Every view declaration, for the layout engine.
-pub(crate) fn view_decls() -> Vec<ViewDecl> {
-    VIEWS.to_vec()
+pub(crate) fn view_decls() -> &'static [ViewDecl] {
+    VIEWS
 }
 
 /// The tab title of a window kind.

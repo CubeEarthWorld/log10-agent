@@ -26,8 +26,8 @@ pub struct View {
 }
 
 pub fn config(entries: &[Entry]) -> Option<Config> {
-    entries.iter().rev().find_map(|e| match e {
-        Entry::Admin(Admin::Config {
+    entries.iter().rev().find_map(|e| match e.admin() {
+        Some(Admin::Config {
             mode,
             approver,
             role,
@@ -50,6 +50,14 @@ pub fn config(entries: &[Entry]) -> Option<Config> {
         }),
         _ => None,
     })
+}
+
+/// The goal of the last `Admin::Goal`; `None` when never set or cleared.
+pub fn goal(entries: &[Entry]) -> Option<String> {
+    entries.iter().rev().find_map(|e| match e.admin() {
+        Some(Admin::Goal { text }) => Some(text.clone()),
+        _ => None,
+    })?
 }
 
 pub fn fold(entries: &[Entry]) -> View {

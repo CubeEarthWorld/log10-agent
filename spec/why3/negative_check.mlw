@@ -1,0 +1,18 @@
+(* Sanity check: these goals are false and must not be reported Valid. Prover answers
+   Unknown (sat) are the expected result. Note: a lemma that stays unproved is still assumed by
+   the goals after it, so every lemma in the other models must be Valid (they are). *)
+module NegativeCheck
+
+  use int.Int
+
+  goal must_fail_goal: forall a b: int. a = b
+
+  let f (x: int) : unit
+    ensures { x = x + 1 }
+  = ()
+
+  let g (a: int) (b: int) : unit
+    ensures { a = b }
+  = ()
+
+end

@@ -22,7 +22,7 @@ fn main() {
         mode: Mode::Normal,
         rules: vec![],
         budget: Budget {
-            tokens: 1, cost_micros: 1, deadline_ms: None, agents: 1, concurrency: 1, writers: 1, questions: 1,
+            tokens: 1, deadline_ms: None, agents: 1, concurrency: 1, writers: 1, questions: 1,
         },
     };
     let pending = Pending::new(

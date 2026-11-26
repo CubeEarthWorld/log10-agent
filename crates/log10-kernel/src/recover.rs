@@ -16,10 +16,14 @@ pub enum Recovery {
 /// `project` pairs them: each call claims the first unclaimed Result with its id after its own
 /// Turn, so a repeated (or empty) id is judged per Turn, never log-wide.
 pub fn recover(entries: &[Entry], retryable: impl Fn(&Call) -> bool) -> Vec<(Call, Recovery)> {
-    let mut results: HashMap<&CallId, Vec<(usize, bool)>> = HashMap::new();
+    let mut results: HashMap<&CallId, (usize, Vec<usize>)> = HashMap::new();
     for (j, e) in entries.iter().enumerate() {
         if let Entry::Result { call, .. } = e {
-            results.entry(call).or_default().push((j, false));
+            results
+                .entry(call)
+                .or_insert_with(|| (0, Vec::new()))
+                .1
+                .push(j);
         }
     }
     let mut open = Vec::new();
@@ -28,12 +32,20 @@ pub fn recover(entries: &[Entry], retryable: impl Fn(&Call) -> bool) -> Vec<(Cal
             continue;
         };
         for c in calls {
-            let hit = results
-                .get_mut(&c.id)
-                .and_then(|v| v.iter_mut().find(|(j, used)| *j > i && !*used));
-            if let Some(h) = hit {
-                h.1 = true;
-            } else {
+            let hit = results.get_mut(&c.id).is_some_and(|(cur, v)| {
+                while let Some(&j) = v.get(*cur)
+                    && j <= i
+                {
+                    *cur += 1;
+                }
+                if v.get(*cur).is_some() {
+                    *cur += 1;
+                    true
+                } else {
+                    false
+                }
+            });
+            if !hit {
                 let r = if retryable(c) {
                     Recovery::Retry
                 } else {

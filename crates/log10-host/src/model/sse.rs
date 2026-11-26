@@ -4,7 +4,10 @@ use super::{Event, Format, Stop};
 use crate::error::ModelError;
 use log10_proto::{Call, CallId, Json, Usage};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+
+/// A Chat call being assembled: id, name, arguments, `extra_content`.
+type ChatCall = (String, String, String, Option<Value>);
 
 fn num(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(0)
@@ -12,6 +15,15 @@ fn num(v: &Value, k: &str) -> u64 {
 
 fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+/// The cost a router reports with the usage (OpenRouter `usage.cost`, USD), in micro-USD; 0 none.
+fn reported_cost(u: &Value) -> u64 {
+    let usd = u
+        .get("cost")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c > 0.0);
+    usd.map_or(0, |c| (c * 1e6).round() as u64)
 }
 
 fn retry(m: impl Into<String>) -> ModelError {
@@ -167,12 +179,19 @@ impl Anth {
                 self.stop = Some(
                     match v.get("delta").map_or("", |d| str_of(d, "stop_reason")) {
                         "tool_use" => Stop::ToolUse,
-                        "max_tokens" => Stop::MaxTokens,
+                        // Both mean the answer was cut, not finished.
+                        "max_tokens" | "model_context_window_exceeded" => Stop::MaxTokens,
                         _ => Stop::EndTurn,
                     },
                 );
+                // Cumulative counts; some endpoints report input only here, not at the start.
                 if let Some(u) = v.get("usage") {
-                    self.usage.output = num(u, "output_tokens").max(self.usage.output);
+                    let at = |k: &str, was: u64| num(u, k).max(was);
+                    self.usage.input = at("input_tokens", self.usage.input);
+                    self.usage.output = at("output_tokens", self.usage.output);
+                    self.usage.cache_read = at("cache_read_input_tokens", self.usage.cache_read);
+                    self.usage.cache_write =
+                        at("cache_creation_input_tokens", self.usage.cache_write);
                 }
             }
             "message_stop" => {
@@ -191,7 +210,10 @@ impl Anth {
 #[derive(Default)]
 struct Chat {
     reasoning: String,
-    calls: BTreeMap<u64, (String, String, String, Option<Value>)>,
+    /// Calls in the order they first appeared: (id, name, arguments, extra_content).
+    calls: Vec<ChatCall>,
+    /// The stream's `index` of a call -> its place in `calls`.
+    at: HashMap<u64, usize>,
     usage: Option<Usage>,
     stop: Option<Stop>,
     flushed: bool,
@@ -234,7 +256,7 @@ impl Chat {
                 cache_read: hit,
                 cache_write: 0,
                 reasoning: reasoned,
-                cost_micros: 0,
+                cost_micros: reported_cost(u),
             };
             self.usage = Some(usage);
         }
@@ -242,8 +264,12 @@ impl Chat {
             return Ok(());
         };
         let d = ch.get("delta").unwrap_or(ch);
-        let rc = [str_of(d, "reasoning_content"), str_of(d, "reasoning")];
-        self.reasoning.extend(rc);
+        // One of the two: routers that send both send the same text twice.
+        let rc = match str_of(d, "reasoning_content") {
+            "" => str_of(d, "reasoning"),
+            rc => rc,
+        };
+        self.reasoning.push_str(rc);
         if !str_of(d, "content").is_empty() {
             self.flush_reasoning(out);
             out.push(Event::Text(str_of(d, "content").into()));
@@ -256,19 +282,31 @@ impl Chat {
         {
             self.flush_reasoning(out);
             let f = tc.get("function").unwrap_or(tc);
-            let e = self.calls.entry(num(tc, "index")).or_default();
+            let p = self.slot(tc);
+            let Some(e) = self.calls.get_mut(p) else {
+                continue;
+            };
             if !str_of(tc, "id").is_empty() {
                 e.0 = str_of(tc, "id").into();
             }
             e.1.push_str(str_of(f, "name"));
-            e.2.push_str(str_of(f, "arguments"));
+            match f.get("arguments") {
+                Some(Value::String(a)) => e.2.push_str(a),
+                // A server that sends the arguments as an object sends them whole.
+                Some(a @ Value::Object(_)) => e.2 = a.to_string(),
+                _ => {}
+            }
             if let Some(ec) = tc.get("extra_content")
                 && !ec.is_null()
             {
                 e.3 = Some(ec.clone());
             }
         }
-        if let Some(r) = ch.get("finish_reason").and_then(Value::as_str) {
+        if let Some(r) = ch
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty())
+        {
             self.stop = Some(match r {
                 "tool_calls" | "function_call" => Stop::ToolUse,
                 "length" => Stop::MaxTokens,
@@ -280,10 +318,43 @@ impl Chat {
         Ok(())
     }
 
+    /// The call a `tool_calls` delta continues, or a new one. A delta joins a call by its id, else
+    /// by its `index` unless that index already holds a call with another id (servers that send
+    /// whole calls on one index); with neither (servers that send no index) it continues the
+    /// last call, or starts one when it carries a new id.
+    fn slot(&mut self, tc: &Value) -> usize {
+        let id = str_of(tc, "id");
+        let idx = tc.get("index").and_then(Value::as_u64);
+        let by_id = if id.is_empty() {
+            None
+        } else {
+            self.calls.iter().position(|c| c.0 == id)
+        };
+        let by_idx = idx
+            .and_then(|i| self.at.get(&i).copied())
+            .filter(|&p| id.is_empty() || self.calls.get(p).is_some_and(|c| c.0.is_empty()));
+        let last = if idx.is_none() && id.is_empty() {
+            self.calls.len().checked_sub(1)
+        } else {
+            None
+        };
+        let p = by_id.or(by_idx).or(last).unwrap_or_else(|| {
+            self.calls.push(ChatCall::default());
+            self.calls.len() - 1
+        });
+        if let Some(i) = idx {
+            self.at.insert(i, p);
+        }
+        p
+    }
+
     fn flush_calls(&mut self, out: &mut Vec<Event>) -> Result<(), ModelError> {
         let cut = self.stop == Some(Stop::MaxTokens);
         let mut bad = false;
-        for (id, name, raw, extra) in std::mem::take(&mut self.calls).into_values() {
+        self.at.clear();
+        // A call without an id (some local servers) keeps it empty: the Host names it, uniquely
+        // in the session's log.
+        for (id, name, raw, extra) in std::mem::take(&mut self.calls) {
             if let Some(ec) = extra {
                 out.push(Event::Reasoning(
                     json!({"tool_call_id": id, "extra_content": ec}).to_string(),
@@ -356,7 +427,7 @@ impl Resp {
                     reasoning: u
                         .get("output_tokens_details")
                         .map_or(0, |d| num(d, "reasoning_tokens")),
-                    cost_micros: 0,
+                    cost_micros: reported_cost(u),
                 };
                 let stop = if t == "response.incomplete" {
                     Stop::MaxTokens
@@ -394,8 +465,14 @@ pub struct Decoder {
     scan: usize,
     ev: String,
     data: String,
+    /// The first lines that are not SSE fields: a gateway that answers 200 with a plain JSON
+    /// error instead of a stream sends only these.
+    raw: String,
     proto: Proto,
 }
+
+/// Cap of `Decoder::raw`.
+const RAW_MAX: usize = 64 << 10;
 
 impl Decoder {
     pub fn new(format: Format) -> Self {
@@ -404,6 +481,7 @@ impl Decoder {
             scan: 0,
             ev: String::new(),
             data: String::new(),
+            raw: String::new(),
             proto: match format {
                 Format::Anthropic => Proto::Anth(Anth::default()),
                 Format::Chat => Proto::Chat(Chat::default()),
@@ -449,6 +527,9 @@ impl Decoder {
                 self.data.push_str(v);
             } else if let Some(v) = line.strip_prefix("event:") {
                 self.ev = v.trim().into();
+            } else if !line.starts_with(':') && self.raw.len() + line.len() < RAW_MAX {
+                self.raw.push_str(line);
+                self.raw.push('\n');
             }
         }
         self.buf = buf;
@@ -462,8 +543,15 @@ impl Decoder {
 
     /// End of the byte stream: flushes a trailing frame, then errors if the stream was cut short.
     pub fn finish(&mut self) -> Result<Vec<Event>, ModelError> {
-        let mut out = Vec::new();
+        // A last line without its newline still counts (a server that closes right after it).
+        let mut out = self.feed(b"\n")?;
         self.dispatch(&mut out)?;
+        if !self.is_done()
+            && let Ok(v) = serde_json::from_str::<Value>(&self.raw)
+            && let Some(e) = v.get("error")
+        {
+            return Err(api_error(e));
+        }
         if let Proto::Chat(c) = &mut self.proto
             && c.stop.is_some()
         {

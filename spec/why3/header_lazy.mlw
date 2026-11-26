@@ -1,0 +1,205 @@
+(* Candidate C1: FsStore::append rewrites the session header file after every entry
+   (crates/log10-host/src/store/fs.rs append: write_header after each line; write_header at
+   fs.rs:280-290). The header is a cache of the journal. open_writer (fs.rs:253-262) uses the
+   stored header only when its seq equals the log length, and rebuilds it from the log otherwise.
+
+   Proposed: append writes the log line and updates the in-memory header only; the file is
+   written at the group commit (Store::sync, fs.rs:328) and when open_writer rebuilds a header.
+
+   Abstractions (see README.md): an entry is an int; Header::apply is a concrete fold step
+   (the proofs use no property of it); the header keeps seq (hseq) and the fold of its entries
+   (hsum). The real header has more fields built by the same fold; the crash model is a
+   truncation of the log to a prefix (the torn-tail repair, fs.rs:237-241), which is what the
+   hash chain allows. *)
+
+module HeaderLazy
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Append
+
+  type entry = int
+
+  function step (acc: int) (e: entry) : int = 31 * acc + e
+
+  (* left fold: the from-scratch rebuild *)
+  function fold (acc: int) (l: list entry) : int =
+    match l with
+    | Nil -> acc
+    | Cons e r -> fold (step acc e) r
+    end
+
+  (* the first n entries *)
+  function take (n: int) (l: list entry) : list entry =
+    match l with
+    | Nil -> Nil
+    | Cons e r -> if n <= 0 then Nil else Cons e (take (n - 1) r)
+    end
+
+  type header = { hseq: int; hsum: int }
+
+  type state = {
+    log: list entry;  (* the journal lines, in order *)
+    mem: header;      (* the writer's in-memory header: always current while open *)
+    disk: header;     (* the header file *)
+  }
+
+  (* I_mem: the in-memory header is the header of the whole log *)
+  predicate inv_mem (s: state) =
+    s.mem.hseq = length s.log && s.mem.hsum = fold 0 s.log
+
+  (* I_disk: the file is the header of a prefix of the log *)
+  predicate inv_disk (s: state) =
+    0 <= s.disk.hseq && s.disk.hseq <= length s.log
+    && s.disk.hsum = fold 0 (take s.disk.hseq s.log)
+
+  (* ---- list facts, by induction ---- *)
+
+  let rec lemma fold_snoc (acc: int) (l: list entry) (e: entry)
+    variant { l }
+    ensures { fold acc (l ++ Cons e Nil) = step (fold acc l) e }
+  = match l with
+    | Nil -> ()
+    | Cons x r -> fold_snoc (step acc x) r e
+    end
+
+  let rec lemma take_snoc (n: int) (l: list entry) (e: entry)
+    requires { 0 <= n <= length l }
+    variant { l }
+    ensures { take n (l ++ Cons e Nil) = take n l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if n > 0 then take_snoc (n - 1) r e
+    end
+
+  let rec lemma take_all (l: list entry)
+    variant { l }
+    ensures { take (length l) l = l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> take_all r
+    end
+
+  let rec lemma take_of_take (n: int) (k: int) (l: list entry)
+    requires { 0 <= n <= k }
+    variant { l }
+    ensures { take n (take k l) = take n l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if n > 0 then take_of_take (n - 1) (k - 1) r
+    end
+
+  let rec lemma length_take (k: int) (l: list entry)
+    requires { 0 <= k <= length l }
+    variant { l }
+    ensures { length (take k l) = k }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if k > 0 then length_take (k - 1) r
+    end
+
+  (* ---- operations ---- *)
+
+  (* eager (current code): the file is rewritten after every append *)
+  function append_eager (s: state) (e: entry) : state =
+    let h = { hseq = s.mem.hseq + 1; hsum = step s.mem.hsum e } in
+    { log = s.log ++ Cons e Nil; mem = h; disk = h }
+
+  (* lazy (proposed): the file is not touched by an append *)
+  function append_lazy (s: state) (e: entry) : state =
+    let h = { hseq = s.mem.hseq + 1; hsum = step s.mem.hsum e } in
+    { s with log = s.log ++ Cons e Nil; mem = h }
+
+  (* group commit (Store::sync): the file takes the in-memory header *)
+  function flush (s: state) : state = { s with disk = s.mem }
+
+  (* a crash that leaves the first k journal lines (torn-tail repair) *)
+  function crashed (s: state) (k: int) : state = { s with log = take k s.log }
+
+  (* open_writer as it is in the code: the file is used when its seq equals the length,
+     otherwise rebuilt in memory; the file is left as it was. *)
+  function reopen_v1 (s: state) : state =
+    let m = if s.disk.hseq = length s.log then s.disk
+            else { hseq = length s.log; hsum = fold 0 s.log } in
+    { s with mem = m }
+
+  (* proposed open_writer: when it rebuilds, it also writes the rebuilt header to the file *)
+  function reopen_v2 (s: state) : state =
+    if s.disk.hseq = length s.log then { s with mem = s.disk }
+    else
+      let h = { hseq = length s.log; hsum = fold 0 s.log } in
+      { s with mem = h; disk = h }
+
+  (* ---- the invariants are kept by each operation ---- *)
+
+  let lemma eager_keeps (s: state) (e: entry)
+    requires { inv_mem s && inv_disk s }
+    ensures { inv_mem (append_eager s e) && inv_disk (append_eager s e) }
+  = fold_snoc 0 s.log e
+
+  let lemma lazy_append_keeps_mem (s: state) (e: entry)
+    requires { inv_mem s }
+    ensures { inv_mem (append_lazy s e) }
+  = fold_snoc 0 s.log e
+
+  let lemma lazy_append_keeps_disk (s: state) (e: entry)
+    requires { inv_disk s }
+    ensures { inv_disk (append_lazy s e) }
+  = take_snoc s.disk.hseq s.log e
+
+  let lemma flush_keeps (s: state)
+    requires { inv_mem s }
+    ensures { inv_disk (flush s) && inv_mem (flush s) }
+  = take_all s.log
+
+  (* The seq check is sound after a crash: if the file's seq equals the kept length, its hsum
+     is the fold of the kept lines. *)
+  let lemma seq_check_sound (s: state) (k: int)
+    requires { inv_disk s && 0 <= k <= length s.log && s.disk.hseq = k }
+    ensures { s.disk.hsum = fold 0 (crashed s k).log }
+  = take_of_take k k s.log
+
+  (* reopen_v2 restores both invariants after any crash, from any state with inv_disk. *)
+  let lemma reopen_v2_restores (s: state) (k: int)
+    requires { inv_disk s && 0 <= k <= length s.log }
+    ensures { let r = reopen_v2 (crashed s k) in inv_mem r && inv_disk r }
+  = length_take k s.log;
+    if s.disk.hseq = k then take_of_take k k s.log
+    else take_all (take k s.log)
+
+  (* A lazy append after a crash with reopen_v1 breaks inv_disk, so the lazy scheme needs
+     reopen_v2. Concrete run: log 1,2,3; the file holds seq 3; the log is cut to 2 lines
+     (rebuilt in memory, file not written); line 4 is appended; the next crash keeps 3 lines,
+     the file's seq 3 is accepted, and the in-memory header is the stale one. *)
+  let ghost counterexample_v1 () =
+    let l3 = Cons 1 (Cons 2 (Cons 3 Nil)) in
+    let s0 = { log = l3; mem = { hseq = 3; hsum = fold 0 l3 };
+               disk = { hseq = 3; hsum = fold 0 l3 } } in
+    let s1 = reopen_v1 (crashed s0 2) in
+    let s2 = append_lazy s1 4 in
+    let s3 = reopen_v1 (crashed s2 3) in
+    assert { not inv_mem s3 }
+
+  (* The same run with reopen_v2 ends with the correct header. *)
+  let ghost counterexample_v2 () =
+    let l3 = Cons 1 (Cons 2 (Cons 3 Nil)) in
+    let s0 = { log = l3; mem = { hseq = 3; hsum = fold 0 l3 };
+               disk = { hseq = 3; hsum = fold 0 l3 } } in
+    let s1 = reopen_v2 (crashed s0 2) in
+    let s2 = append_lazy s1 4 in
+    let s3 = reopen_v2 (crashed s2 3) in
+    assert { inv_mem s3 && inv_disk s3 }
+
+  (* After a group commit the file is the file the eager code writes. *)
+  let lemma flushed_file_is_eager_file (s: state) (e: entry)
+    ensures { (flush (append_lazy s e)).disk = (append_eager s e).disk }
+  = ()
+
+  (* The log and the in-memory header are identical in the lazy and eager runs. *)
+  let lemma same_log_and_mem (s: state) (e: entry)
+    ensures { (append_lazy s e).log = (append_eager s e).log
+              && (append_lazy s e).mem = (append_eager s e).mem }
+  = ()
+
+end

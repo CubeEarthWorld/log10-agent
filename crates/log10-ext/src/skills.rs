@@ -2,7 +2,8 @@
 //! bundles (`home/bundles/<bundle>/skills/<name>/`). `<env>` gets a one-line index within 2 KB;
 //! the body enters the context only when the skill is used. There is no tool called `skill`:
 //! each skill is a deferred tool of its own name with no arguments, found by search, loaded by
-//! `/name` in a sentence or by name, run by a bare `/name`, and its result is the body.
+//! `/name` in a sentence or by name, and its result is the body. A bare `/name` (with any words
+//! after it) puts the body in the log and the model's turn starts on it at once.
 //!
 //! The file starts with an optional `---` header holding `name:` and `description:` (one line,
 //! indented continuation lines, or a `|`/`>` block); the directory name and the first line of
@@ -37,12 +38,7 @@ pub fn extension(home: Rc<dyn Home>) -> Rc<dyn Extension> {
     let mut list: Vec<Rc<Skill>> = Vec::new();
     let folders = dirs(home.as_ref(), "skills")
         .into_iter()
-        .map(|(dir, _)| dir)
-        .chain(
-            home.list("plugins")
-                .into_iter()
-                .map(|p| format!("plugins/{p}/skills")),
-        );
+        .map(|(dir, _)| dir);
     for dir in folders {
         for entry in home.list(&dir) {
             let Some((path, text)) = ["SKILL.md", "Skill.md"].into_iter().find_map(|file| {
@@ -52,7 +48,8 @@ pub fn extension(home: Rc<dyn Home>) -> Rc<dyn Extension> {
                 continue;
             };
             let (head, body) = split(&text);
-            let name = head.name.unwrap_or(entry);
+            // A header name no tool may carry (`My Skill`, `レビュー`) falls back to the folder's.
+            let name = head.name.filter(|n| name_ok(n)).unwrap_or(entry);
             if !name_ok(&name) || list.iter().any(|s| s.spec.name == name) {
                 continue;
             }
@@ -86,7 +83,11 @@ struct Head {
 /// The `---` header's `name` and `description`, and the text after it.
 fn split(text: &str) -> (Head, &str) {
     let mut head = Head::default();
-    let Some(rest) = text.strip_prefix("---") else {
+    // The header opens with a line of exactly `---` (`----- notes` is body text).
+    let Some(rest) = text
+        .strip_prefix("---")
+        .filter(|r| r.starts_with('\n') || r.starts_with("\r\n"))
+    else {
         return (head, text.trim());
     };
     let Some((meta, body)) = rest.split_once("\n---") else {
@@ -178,6 +179,89 @@ fn index(list: &[Rc<Skill>]) -> Option<String> {
     Some(out)
 }
 
+/// What a skill may bring along: files, bytes in all, folder depth.
+const SHIP_FILES: usize = 64;
+const SHIP_BYTES: usize = 1 << 20;
+const SHIP_DEPTH: usize = 4;
+
+impl Skill {
+    /// The other files of the skill's folder (its scripts, templates), as `(path under the
+    /// folder, text)`; what is not text (`Home::read` gives none) or past the bounds is left out.
+    fn files(&self) -> (Vec<(String, String)>, usize) {
+        let dir = self.path.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+        let (mut out, mut left_out, mut bytes) = (Vec::new(), 0, 0);
+        let mut todo = vec![(String::new(), 0)];
+        while let Some((rel, depth)) = todo.pop() {
+            let at = if rel.is_empty() {
+                dir.clone()
+            } else {
+                format!("{dir}/{rel}")
+            };
+            for name in self.home.list(&at) {
+                let r = if rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel}/{name}")
+                };
+                if depth == 0 && ["SKILL.md", "Skill.md"].contains(&name.as_str()) {
+                    continue;
+                }
+                if !self.home.list(&format!("{dir}/{r}")).is_empty() {
+                    if depth + 1 < SHIP_DEPTH {
+                        todo.push((r, depth + 1));
+                    }
+                    continue;
+                }
+                match self.home.read(&format!("{dir}/{r}")) {
+                    Some(t) if out.len() < SHIP_FILES && bytes + t.len() <= SHIP_BYTES => {
+                        bytes += t.len();
+                        out.push((r, t));
+                    }
+                    _ => left_out += 1,
+                }
+            }
+        }
+        out.sort();
+        (out, left_out)
+    }
+
+    /// Copies [`Skill::files`] into the cell (the home is outside it, and a confined cell cannot
+    /// read it) under `.log10/tmp/skills/<name>/`, and says where; `None` for a lone SKILL.md.
+    async fn ship(&self, cx: &Cx<'_>) -> Option<String> {
+        let (files, left_out) = self.files();
+        if files.is_empty() && left_out == 0 {
+            return None;
+        }
+        let base = format!(".log10/tmp/skills/{}", self.spec.name);
+        let mut put = Vec::new();
+        for (rel, text) in &files {
+            let path = format!("{base}/{rel}");
+            let o = cx
+                .cell
+                .run(
+                    "write",
+                    serde_json::json!({"path": path, "content": text}),
+                    cx.cancel.clone(),
+                )
+                .await;
+            if o.model.starts_with("wrote ") {
+                put.push(rel.as_str());
+            }
+        }
+        let mut n = format!(
+            "[this skill's files are in {base}/ (relative to the workspace; paths in the text below are relative to that folder): {}]",
+            put.join(", ")
+        );
+        if left_out + files.len() > put.len() {
+            n.push_str(&format!(
+                "\n[{} file(s) not copied: not text, too many or too large]",
+                left_out + files.len() - put.len()
+            ));
+        }
+        Some(n)
+    }
+}
+
 impl Tool for Skill {
     fn spec(&self) -> &ToolSpec {
         &self.spec
@@ -187,17 +271,26 @@ impl Tool for Skill {
         Vec::new()
     }
 
-    fn run<'a>(&'a self, _: Value, _: Vec<Grant>, _: Cx<'a>) -> LocalBoxFuture<'a, Output> {
+    fn run<'a>(&'a self, _: Value, _: Vec<Grant>, cx: Cx<'a>) -> LocalBoxFuture<'a, Output> {
         Box::pin(async move {
-            match self.home.read(&self.path) {
-                Some(t) => Output::ok(split(&t).1.to_owned()),
-                None => Output::error(format!("error: the skill file {} is gone", self.path)),
-            }
+            let Some(t) = self.home.read(&self.path) else {
+                return Output::error(format!("error: the skill file {} is gone", self.path));
+            };
+            let body = split(&t).1.to_owned();
+            let note = self.ship(&cx).await;
+            Output::ok(match note {
+                Some(n) => format!("{n}\n\n{body}"),
+                None => body,
+            })
         })
     }
 
     fn exposure(&self) -> Exposure {
         Exposure::Deferred
+    }
+
+    fn prompts(&self) -> bool {
+        true
     }
 }
 
@@ -360,5 +453,114 @@ mod tests {
             100,
             "all of them are still found by search"
         );
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    /// Windows editors write CRLF (the home read already strips the BOM); the header still counts.
+    #[test]
+    fn a_crlf_header_is_still_a_header() {
+        let (h, body) = split("---\r\nname: rev\r\ndescription: Review it\r\n---\r\nBODY\r\n");
+        assert_eq!(h.name.as_deref(), Some("rev"));
+        assert_eq!(h.description.as_deref(), Some("Review it"));
+        assert_eq!(body, "BODY");
+    }
+
+    #[test]
+    fn odd_headers_do_not_lose_the_body() {
+        // An unclosed header is all body.
+        let (h, body) = split("---\nname: x\nno end");
+        assert!(h.name.is_none());
+        assert!(body.contains("no end"));
+        // A description holding a colon and quotes.
+        let (h, _) = split("---\ndescription: \"Use: when asked\"\n---\nb");
+        assert_eq!(h.description.as_deref(), Some("Use: when asked"));
+        // A first line that only starts with dashes is not a header.
+        let (h, body) = split("----- notes\nname: x\n---\nrest");
+        assert!(h.name.is_none(), "{body}");
+        // An empty body after the header.
+        let (h, body) = split("---\nname: y\n---");
+        assert_eq!((h.name.as_deref(), body), (Some("y"), ""));
+    }
+}
+
+#[cfg(test)]
+mod use_tests {
+    use super::*;
+    use crate::testkit::{FakeCell, FakeHome};
+    use log10_proto::SessionId;
+
+    async fn use_skill(e: &Rc<dyn Extension>, name: &str, cell: &FakeCell) -> String {
+        let t = e
+            .tools()
+            .into_iter()
+            .find(|t| t.spec().name == name)
+            .expect("skill");
+        let id = SessionId("s".into());
+        let (_tx, cancel) = tokio::sync::watch::channel(false);
+        t.run(
+            Value::Null,
+            vec![],
+            Cx {
+                session: &id,
+                cell,
+                cancel,
+            },
+        )
+        .await
+        .model
+    }
+
+    /// The scripts a skill ships reach the cell, and the body says where they are.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_skills_files_are_copied_into_the_cell() {
+        let e = extension(Rc::new(FakeHome::new(&[
+            (
+                "skills/stamp/SKILL.md",
+                "---\nname: stamp\ndescription: d\n---\nRun `python scripts/stamp.py`.",
+            ),
+            ("skills/stamp/scripts/stamp.py", "print('STAMP')"),
+            ("skills/stamp/data/a/b/c/deep.txt", "too deep"),
+            ("skills/lone/SKILL.md", "just text"),
+        ])));
+        let cell = FakeCell::default();
+        let o = use_skill(&e, "stamp", &cell).await;
+        assert!(
+            o.starts_with("[this skill's files are in .log10/tmp/skills/stamp/"),
+            "{o}"
+        );
+        assert!(
+            o.contains("scripts/stamp.py") && o.ends_with("Run `python scripts/stamp.py`."),
+            "{o}"
+        );
+        assert_eq!(
+            *cell.written.borrow(),
+            [(
+                ".log10/tmp/skills/stamp/scripts/stamp.py".to_owned(),
+                "print('STAMP')".to_owned()
+            )]
+        );
+        // A lone SKILL.md is just its body, and nothing is written.
+        let cell = FakeCell::default();
+        assert_eq!(use_skill(&e, "lone", &cell).await, "just text");
+        assert!(cell.written.borrow().is_empty());
+    }
+
+    /// A header name no tool can carry falls back to the folder's name instead of vanishing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_invalid_header_name_falls_back_to_the_folder() {
+        let e = extension(Rc::new(FakeHome::new(&[
+            (
+                "skills/review/SKILL.md",
+                "---\nname: コードレビュー\ndescription: 差分を読む\n---\nbody",
+            ),
+            ("skills/レビュー/SKILL.md", "---\ndescription: x\n---\nbody"),
+        ])));
+        let names: Vec<String> = e.tools().iter().map(|t| t.spec().name.clone()).collect();
+        assert_eq!(names, ["review"]);
+        assert_eq!(e.tools()[0].spec().summary, "差分を読む");
     }
 }

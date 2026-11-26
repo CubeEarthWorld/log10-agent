@@ -108,7 +108,17 @@ pub enum Entry {
     Fold {
         summary: String,
     },
-    Admin(Admin),
+    Admin(Box<Admin>),
+}
+
+impl Entry {
+    /// Returns the inner `Admin` payload when this entry is `Entry::Admin`.
+    pub fn admin(&self) -> Option<&Admin> {
+        match self {
+            Self::Admin(a) => Some(a),
+            _ => None,
+        }
+    }
 }
 
 /// Who answered a card.
@@ -189,11 +199,23 @@ pub enum Admin {
     },
     /// Deferred tools loaded until the next Fold.
     Loaded { tools: Vec<String> },
+    /// The person's goal for the session (`/goal`), shown to the model every round; the last one
+    /// wins, `None` clears it.
+    Goal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     /// This log began as a copy of `parent` before position `at`.
     Fork { parent: SessionId, at: Seq },
-    /// Model use that is not a Turn of this session (the reviewer's rounds): counted in the
-    /// session's and so the run's charges, never shown to the model.
-    Charge { by: String, usage: Usage },
+    /// Model use that is not a Turn of this session (the reviewer's rounds, compaction
+    /// summaries): counted in the session's and so the run's charges, never shown to the model.
+    Charge {
+        by: String,
+        usage: Usage,
+        /// The model that was used, to price it; empty in logs from before it was recorded.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model: String,
+    },
 }
 
 #[cfg(test)]
@@ -229,7 +251,6 @@ mod tests {
                 tokens: 1,
                 agents: 2,
                 concurrency: 3,
-                cost_micros: 4,
                 deadline_ms: Some(5),
                 writers: 6,
                 questions: 7,
@@ -327,7 +348,7 @@ mod tests {
             By::Reviewer { model: "m".into() },
         ];
         for (by, scope) in by.into_iter().zip([Scope::Once, Scope::Always]) {
-            entries.push(Entry::Admin(Admin::Answer {
+            entries.push(Entry::Admin(Box::new(Admin::Answer {
                 request: RequestId("r".into()),
                 instance: InstanceKey("ab".into()),
                 scope_key: ScopeKey {
@@ -339,9 +360,9 @@ mod tests {
                 choice: Choice::Allow,
                 scope,
                 by,
-            }));
+            })));
         }
-        entries.push(Entry::Admin(Admin::Config {
+        entries.push(Entry::Admin(Box::new(Admin::Config {
             mode: Mode::Full,
             approver: Approver::Reviewer,
             role: RoleName("code".into()),
@@ -351,8 +372,8 @@ mod tests {
             course: Course::Paused,
             effort: Some("low".into()),
             provider: Some("fast".into()),
-        }));
-        entries.push(Entry::Admin(Admin::Spawn {
+        })));
+        entries.push(Entry::Admin(Box::new(Admin::Spawn {
             session: SessionId("s".into()),
             name: "n".into(),
             after: vec!["a".into()],
@@ -366,27 +387,36 @@ mod tests {
             provider: Some("fast".into()),
             agent: None,
             command: Some(vec!["cli".into(), "{prompt}".into()]),
-        }));
-        entries.push(Entry::Admin(Admin::End {
+        })));
+        entries.push(Entry::Admin(Box::new(Admin::End {
             status: Status::Completed,
             verified: true,
             summary: "ok".into(),
-        }));
-        entries.push(Entry::Admin(Admin::Loaded {
+        })));
+        entries.push(Entry::Admin(Box::new(Admin::Loaded {
             tools: vec!["t".into()],
-        }));
-        entries.push(Entry::Admin(Admin::Fork {
+        })));
+        entries.push(Entry::Admin(Box::new(Admin::Goal {
+            text: Some("ship".into()),
+        })));
+        entries.push(Entry::Admin(Box::new(Admin::Goal { text: None })));
+        entries.push(Entry::Admin(Box::new(Admin::Fork {
             parent: SessionId("p".into()),
             at: Seq(3),
-        }));
-        entries.push(Entry::Admin(Admin::Charge {
+        })));
+        entries.push(Entry::Admin(Box::new(Admin::Charge {
             by: "reviewer".into(),
+            model: "m".into(),
             usage: Usage {
                 input: 9,
                 cost_micros: 4,
                 ..Usage::default()
             },
-        }));
+        })));
+        assert_eq!(
+            serde_json::to_string(&Entry::Admin(Box::new(Admin::Goal { text: None }))).unwrap(),
+            r#"{"admin":{"goal":{}}}"#
+        );
         for e in entries {
             round(e);
         }

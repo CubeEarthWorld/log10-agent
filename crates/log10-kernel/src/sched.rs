@@ -15,7 +15,6 @@ pub struct Task {
     pub after: Vec<String>,
     /// Reserved at start; the Host caps the child at these (its mandate's budget).
     pub tokens: u64,
-    pub cost_micros: u64,
     /// Counts against `Budget::writers`.
     pub write: bool,
 }
@@ -33,9 +32,9 @@ pub struct Slot {
 pub struct State {
     budget: Budget,
     tasks: Vec<Slot>,
+    index: HashMap<String, usize>,
     limit: u32,
     spent: u64,
-    spent_cost: u64,
     streak: u32,
     /// The Operator paused the run (the `course` of the root log's Config).
     paused: bool,
@@ -56,12 +55,10 @@ pub enum Event {
         name: String,
         ok: bool,
         tokens: u64,
-        cost_micros: u64,
     },
     /// Spent outside the tasks (the leader's turns), recorded as it was.
     Charged {
         tokens: u64,
-        cost_micros: u64,
     },
     /// The end of a replay: from here on the run is live.
     Replayed,
@@ -111,9 +108,9 @@ impl State {
         Self {
             budget,
             tasks: Vec::new(),
+            index: HashMap::new(),
             limit: budget.concurrency,
             spent: 0,
-            spent_cost: 0,
             streak: 0,
             paused: false,
             replaying: false,
@@ -142,8 +139,8 @@ impl State {
         self.limit
     }
 
-    pub fn spent(&self) -> (u64, u64) {
-        (self.spent, self.spent_cost)
+    pub fn spent(&self) -> u64 {
+        self.spent
     }
 
     fn running(&self) -> impl Iterator<Item = &Task> {
@@ -153,11 +150,9 @@ impl State {
             .map(|t| &t.task)
     }
 
-    /// Reserved by running tasks: (tokens, cost).
-    pub fn reserved(&self) -> (u64, u64) {
-        self.running().fold((0, 0), |(a, b), t| {
-            (a.saturating_add(t.tokens), b.saturating_add(t.cost_micros))
-        })
+    /// Tokens reserved by running tasks.
+    pub fn reserved(&self) -> u64 {
+        self.running().fold(0, |a, t| a.saturating_add(t.tokens))
     }
 
     pub fn running_count(&self) -> u32 {
@@ -185,31 +180,13 @@ impl State {
     }
 
     fn find(&self, name: &str) -> Option<usize> {
-        self.tasks.iter().position(|t| t.task.name == name)
+        self.index.get(name).copied()
     }
 
     fn deps_done(&self, t: &Slot) -> bool {
         t.deps
             .iter()
             .all(|&j| self.status(j) == Some(Status::Completed))
-    }
-
-    fn affordable(&self, t: &Task) -> bool {
-        let (r, rc) = self.reserved();
-        let b = &self.budget;
-        let sum = |a: u64, b: u64, c: u64| u128::from(a) + u128::from(b) + u128::from(c);
-        sum(self.spent, r, t.tokens) <= u128::from(b.tokens)
-            && sum(self.spent_cost, rc, t.cost_micros) <= u128::from(b.cost_micros)
-            && self.started() < b.agents
-    }
-
-    fn ready(&self, t: &Slot) -> bool {
-        let writers = self.running().filter(|t| t.write).count();
-        t.status == Status::Submitted
-            && self.deps_done(t)
-            && self.affordable(&t.task)
-            && self.running_count() < self.capacity()
-            && (!t.task.write || writers < self.budget.writers as usize)
     }
 
     fn add(&mut self, tasks: Vec<Task>) -> Result<(), Refusal> {
@@ -262,6 +239,10 @@ impl State {
             }
             rest = later;
         }
+        let base = self.tasks.len();
+        for (offset, slot) in new.iter().enumerate() {
+            self.index.insert(slot.task.name.clone(), base + offset);
+        }
         self.tasks.extend(new);
         self.cancel_orphans();
         Ok(())
@@ -298,6 +279,11 @@ impl State {
 }
 
 pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
+    let out = step_mut(&mut s, ev);
+    (s, out)
+}
+
+pub fn step_mut(s: &mut State, ev: Event) -> Vec<Action> {
     let mut out = Vec::new();
     match ev {
         Event::PlanAdded(tasks) => {
@@ -308,12 +294,7 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
                 out.push(Action::WakeLeader(Wake::Failed));
             }
         }
-        Event::Finished {
-            name,
-            ok,
-            tokens,
-            cost_micros,
-        } => {
+        Event::Finished { name, ok, tokens } => {
             let i = s.find(&name);
             let st = i.and_then(|i| s.status(i));
             // A replay also takes finishes of tasks it has not started: they are facts.
@@ -330,11 +311,10 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
                         };
                     }
                     s.spent = s.spent.saturating_add(tokens);
-                    s.spent_cost = s.spent_cost.saturating_add(cost_micros);
                     if !ok {
                         out.push(Action::WakeLeader(Wake::Failed));
+                        s.cancel_orphans();
                     }
-                    s.cancel_orphans();
                     if s.tasks.iter().all(|t| terminal(t.status)) {
                         out.push(Action::WakeLeader(Wake::Finished));
                     }
@@ -342,12 +322,8 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
                 _ => out.push(Action::Refuse(Refusal::NotRunning(name))),
             }
         }
-        Event::Charged {
-            tokens,
-            cost_micros,
-        } => {
+        Event::Charged { tokens } => {
             s.spent = s.spent.saturating_add(tokens);
-            s.spent_cost = s.spent_cost.saturating_add(cost_micros);
         }
         Event::Replayed => s.replaying = false,
         Event::Clock(now) => {
@@ -374,39 +350,79 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
         Event::HumanActive(on) => s.human = on,
     }
     // A true spend beyond the budget stops the run: nothing more starts or is reserved.
-    if !s.stopped && (s.spent > s.budget.tokens || s.spent_cost > s.budget.cost_micros) {
+    if !s.stopped && s.spent > s.budget.tokens {
         s.stop();
         out.push(Action::WakeLeader(Wake::BudgetThreshold));
     }
     let live = !s.paused && !s.replaying && !s.stopped;
     if live {
-        for i in 0..s.tasks.len() {
-            if s.tasks.get(i).is_some_and(|t| s.ready(t))
-                && let Some(t) = s.tasks.get_mut(i)
-            {
-                t.status = Status::Working;
-                out.push(Action::Start(t.task.name.clone()));
+        // The start loop's only in-loop mutations are the Working transitions, so the four counts it
+        // reads are maintained incrementally in a single pass instead of re-folding per candidate.
+        let cap = s.capacity();
+        let writers_max = s.budget.writers as usize;
+        let mut running = 0u32;
+        let mut writers = 0usize;
+        let mut reserved = 0u64;
+        let mut started = 0u32;
+        for t in &s.tasks {
+            match t.status {
+                Status::Working => {
+                    running = running.saturating_add(1);
+                    started = started.saturating_add(1);
+                    writers += usize::from(t.task.write);
+                    reserved = reserved.saturating_add(t.task.tokens);
+                }
+                Status::Completed | Status::Failed => {
+                    started = started.saturating_add(1);
+                }
+                Status::Submitted | Status::Canceled => {}
             }
         }
+        let sum = |a: u64, b: u64, c: u64| u128::from(a) + u128::from(b) + u128::from(c);
+        let fits = |t: &Task, r: u64, started: u32| {
+            sum(s.spent, r, t.tokens) <= u128::from(s.budget.tokens) && started < s.budget.agents
+        };
+        for i in 0..s.tasks.len() {
+            let ok = s.tasks.get(i).is_some_and(|t| {
+                t.status == Status::Submitted
+                    && s.deps_done(t)
+                    && fits(&t.task, reserved, started)
+                    && running < cap
+                    && (!t.task.write || writers < writers_max)
+            });
+            if ok && let Some(t) = s.tasks.get_mut(i) {
+                t.status = Status::Working;
+                out.push(Action::Start(t.task.name.clone()));
+                running += 1;
+                started += 1;
+                writers += usize::from(t.task.write);
+                reserved = reserved.saturating_add(t.task.tokens);
+            }
+        }
+        let over = s.spent > 0 && u128::from(s.spent) * 5 >= u128::from(s.budget.tokens) * 4;
+        let runnable = |t: &Slot| t.status == Status::Submitted && s.deps_done(t);
+        let idle = running == 0;
+        let stalled = idle
+            && s.tasks
+                .iter()
+                .any(|t| runnable(t) && !fits(&t.task, reserved, started));
+        let starved = idle
+            && cap == 0
+            && s.tasks
+                .iter()
+                .any(|t| runnable(t) && fits(&t.task, reserved, started));
+        if !s.warned && (over || stalled) {
+            s.warned = true;
+            out.push(Action::WakeLeader(Wake::BudgetThreshold));
+        }
+        if starved && !s.starved {
+            out.push(Action::WakeLeader(Wake::NoCapacity));
+        }
+        s.starved = starved;
+    } else {
+        s.starved = false;
     }
-    let over = s.spent > 0 && u128::from(s.spent) * 5 >= u128::from(s.budget.tokens) * 4;
-    let runnable = |t: &Slot| t.status == Status::Submitted && s.deps_done(t);
-    let idle = live && s.running_count() == 0;
-    let stalled = idle
-        && s.tasks
-            .iter()
-            .any(|t| runnable(t) && !s.affordable(&t.task));
-    let starved =
-        idle && s.capacity() == 0 && s.tasks.iter().any(|t| runnable(t) && s.affordable(&t.task));
-    if live && !s.warned && (over || stalled) {
-        s.warned = true;
-        out.push(Action::WakeLeader(Wake::BudgetThreshold));
-    }
-    if starved && !s.starved {
-        out.push(Action::WakeLeader(Wake::NoCapacity));
-    }
-    s.starved = starved;
-    (s, out)
+    out
 }
 
 #[cfg(test)]
@@ -425,15 +441,13 @@ mod tests {
             arb_name(),
             prop::collection::vec(arb_name(), 0..3),
             0..40u64,
-            0..40u64,
             any::<bool>(),
         )
-            .prop_map(|(name, after, tokens, cost_micros, write)| Task {
+            .prop_map(|(name, after, tokens, write)| Task {
                 name,
                 tier: Tier::default(),
                 after,
                 tokens,
-                cost_micros,
                 write,
             })
     }
@@ -441,9 +455,9 @@ mod tests {
     fn arb_event() -> impl Strategy<Value = Event> {
         prop_oneof![
             3 => prop::collection::vec(arb_task(), 1..4).prop_map(Event::PlanAdded),
-            6 => (arb_name(), prop::bool::weighted(0.8), 0..60u64, 0..60u64)
-                .prop_map(|(name, ok, tokens, cost_micros)| Event::Finished { name, ok, tokens, cost_micros }),
-            2 => (0..60u64, 0..60u64).prop_map(|(tokens, cost_micros)| Event::Charged { tokens, cost_micros }),
+            6 => (arb_name(), prop::bool::weighted(0.8), 0..60u64)
+                .prop_map(|(name, ok, tokens)| Event::Finished { name, ok, tokens }),
+            2 => (0..60u64).prop_map(|tokens| Event::Charged { tokens }),
             1 => (0..400u64).prop_map(Event::Clock),
             1 => Just(Event::RateLimited),
             3 => Just(Event::Succeeded),
@@ -458,16 +472,14 @@ mod tests {
     fn arb_budget() -> impl Strategy<Value = Budget> {
         (
             0..200u64,
-            0..200u64,
             prop::option::of(0..400u64),
             0..6u32,
             0..4u32,
             0..3u32,
         )
             .prop_map(
-                |(tokens, cost_micros, deadline_ms, agents, concurrency, writers)| Budget {
+                |(tokens, deadline_ms, agents, concurrency, writers)| Budget {
                     tokens,
-                    cost_micros,
                     deadline_ms,
                     agents,
                     concurrency,
@@ -491,16 +503,15 @@ mod tests {
                 let before = s.clone();
                 let (next, actions) = step(s, e.clone());
                 s = next;
-                let (r, rc) = s.reserved();
+                let r = s.reserved();
                 prop_assert!(s.limit <= b.concurrency);
                 prop_assert!(s.running().filter(|t| t.write).count() <= b.writers as usize);
                 // An overspend (true spend beyond the budget) stops the run.
-                prop_assert!((s.spent <= b.tokens && s.spent_cost <= b.cost_micros) || s.stopped);
+                prop_assert!(s.spent <= b.tokens || s.stopped);
                 let started = actions.iter().any(|a| matches!(a, Action::Start(_)));
                 if started {
                     // Nothing starts or is reserved beyond the budget.
                     prop_assert!(u128::from(s.spent) + u128::from(r) <= u128::from(b.tokens));
-                    prop_assert!(u128::from(s.spent_cost) + u128::from(rc) <= u128::from(b.cost_micros));
                 }
                 for a in &actions {
                     if let Action::Start(n) = a {
@@ -540,7 +551,6 @@ mod tests {
             tier: Tier::default(),
             after: after.iter().map(|s| s.to_string()).collect(),
             tokens: 10,
-            cost_micros: 10,
             write: false,
         }
     }
@@ -548,7 +558,6 @@ mod tests {
     fn big(concurrency: u32) -> Budget {
         Budget {
             tokens: 10_000,
-            cost_micros: 10_000,
             deadline_ms: Some(1_000),
             agents: 100,
             concurrency,
@@ -566,7 +575,6 @@ mod tests {
             name: name.into(),
             ok,
             tokens: 1,
-            cost_micros: 1,
         }
     }
 
@@ -596,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn writers_deadline_and_cost() {
+    fn writers_deadline_and_tokens() {
         let w = |n: &str| Task {
             write: true,
             ..task(n, &[])
@@ -617,7 +625,7 @@ mod tests {
         let (_, a) = step(s, Event::PlanAdded(vec![task("late", &[])]));
         assert_eq!(a, vec![Action::Refuse(Refusal::Stopped)]);
         let poor = Budget {
-            cost_micros: 15,
+            tokens: 15,
             ..big(3)
         };
         let (s, a) = step(
@@ -628,7 +636,7 @@ mod tests {
         assert_eq!(
             status(&s, "b"),
             Status::Submitted,
-            "the cost budget holds b back"
+            "the token budget holds b back"
         );
     }
 
@@ -686,18 +694,15 @@ mod tests {
         };
         let plan = vec![task("a", &[]), task("b", &["a"])];
         let (s, _) = step(State::new(b), Event::PlanAdded(plan));
-        let charge = |tokens| Event::Charged {
-            tokens,
-            cost_micros: 0,
-        };
+        let charge = |tokens| Event::Charged { tokens };
         let (s, _) = step(s, charge(50));
-        assert_eq!((s.spent().0, s.reserved().0), (50, 10));
+        assert_eq!((s.spent(), s.reserved()), (50, 10));
         let (s, a) = step(s, charge(60));
-        assert_eq!(s.spent().0, 110);
+        assert_eq!(s.spent(), 110);
         assert_eq!(a, vec![Action::WakeLeader(Wake::BudgetThreshold)]);
         assert_eq!(status(&s, "b"), Status::Canceled);
         let (s, a) = step(s, fin("a", true));
-        assert_eq!(s.spent().0, 111);
+        assert_eq!(s.spent(), 111);
         assert!(!a.iter().any(|a| matches!(a, Action::Start(_))));
     }
 

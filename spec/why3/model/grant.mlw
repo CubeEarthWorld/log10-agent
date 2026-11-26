@@ -1,0 +1,186 @@
+(* Grants, the boundary ports, and the attention queue: crates/log10-kernel/src/grant.rs,
+   seal.rs and attention.rs. Port of spec/lean/Log10/Model/Grant.lean.
+   Cards are flattened into their instances (a card is the instances with one `req`); the
+   verdict join on coalescing is not modelled (the first verdict is kept). *)
+
+module Grant
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.Map
+  use option.Option
+  use core.Core
+
+  (* mirrors crates/log10-kernel/src/grant.rs:Grant (tool, Touch, argument hash). Equal to
+     the subject's instance key, which is a hash of the same parts. *)
+  type grant = { g_tool: list int; g_target: list int; g_cls: klass; g_hash: int }
+
+  (* mirrors crates/log10-kernel/src/grant.rs:Grant::mint (crate-private) *)
+  function mint (s: subject) : grant =
+    { g_tool = s.st_tool; g_target = s.st_target; g_cls = s.st_cls; g_hash = s.hash }
+
+  (* mirrors crates/log10-kernel/src/grant.rs:Grant::redeem *)
+  function redeem (g: grant) (s: subject) : bool = g = mint s
+
+  (* the predicate a queue/port count uses: `mint s = g` *)
+  function minted (g: grant) (s: subject) : bool = mint s = g
+
+  (* mirrors crates/log10-kernel/src/grant.rs:authorize *)
+  function authorize (s: subject) (rs: rules) (ls: list int) (m: mandate) : option grant =
+    if (decide_touch s rs ls m).dec = AllowD then Some (mint s) else None
+
+  (* mirrors crates/log10-host/src/host.rs:nested_call and authorize_with
+     (may_ask = false) *)
+  function authorize_nested (waits: bool) (s: subject) (rs: rules) (ls: list int)
+    (m: mandate) : option grant =
+    if waits || inside s.st_target then None else authorize s rs ls m
+
+  (* mirrors crates/log10-host/src/host.rs:serving and nested_call (in-flight label
+     fold) *)
+  function step_nested (waits: bool) (s: subject) (out: list int) (rs: rules)
+    (ls: list int) (m: mandate) : option (grant, list int) =
+    match authorize_nested waits s rs ls m with
+    | None -> None
+    | Some g -> Some (g, ls ++ Cons external_label out)
+    end
+
+  (* A port spends one grant that redeems for its call (the Grant is taken by value). *)
+  function take_grant (gs: list grant) (s: subject) : option (list grant) =
+    match gs with
+    | Nil -> None
+    | Cons g rest -> if redeem g s then Some rest
+      else match take_grant rest s with
+        | None -> None
+        | Some gs' -> Some (Cons g gs')
+        end
+      end
+
+  (* The Host's outside-the-cell calls, in order, each through a port. *)
+  function run_ports (gs: list grant) (ss: list subject) : option (list grant) =
+    match ss with
+    | Nil -> Some gs
+    | Cons s rest -> match take_grant gs s with
+      | None -> None
+      | Some gs' -> run_ports gs' rest
+      end
+    end
+
+  (* mirrors crates/log10-proto/src/lib.rs:Scope *)
+  type scope_kind = Once | Session | RunScope | Always
+
+  (* mirrors crates/log10-proto/src/lib.rs:Choice *)
+  type choice = CAllow | CDeny
+
+  (* mirrors crates/log10-proto/src/entry.rs:By (an Operator with a role, or the
+     reviewer) *)
+  type by_kind = OperatorBy int | ReviewerBy
+
+  (* mirrors crates/log10-kernel/src/seal.rs:Answer (`inst` is the instance key) *)
+  type ans = {
+    who: by_kind;
+    a_req: int;
+    a_inst: grant;
+    a_choice: choice;
+    a_scope: scope_kind;
+  }
+
+  (* mirrors crates/log10-kernel/src/seal.rs:Reviewer::answer (always once) *)
+  function reviewer_answer (req: int) (inst: grant) (c: choice) : ans =
+    { who = ReviewerBy; a_req = req; a_inst = inst; a_choice = c; a_scope = Once }
+
+  (* mirrors crates/log10-proto/src/lib.rs:ScopeKey *)
+  type scope_key = { k_tool: list int; k_target: list int; k_cls: klass }
+
+  (* mirrors crates/log10-kernel/src/key.rs:Subject::scope *)
+  function subject_scope (s: subject) : scope_key =
+    { k_tool = s.st_tool; k_target = s.st_target; k_cls = s.st_cls }
+
+  (* mirrors crates/log10-kernel/src/seal.rs:AnswerRule::new *)
+  function answer_rule (k: scope_key) (ls: list int) (c: choice) : rule =
+    { tool = Exact k.k_tool; target = Exact k.k_target; cls = k.k_cls; args = Nil;
+      labels = ls; roles = Nil;
+      value = match c with CAllow -> Allow | CDeny -> Deny end }
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Instance (with its card's req, root and
+     labels) *)
+  type inst = {
+    i_req: int;
+    i_root: int;
+    i_labels: list int;
+    i_subj: subject;
+    i_verdict: verdict;
+    i_waiters: list int;
+  }
+
+  (* mirrors crates/log10-kernel/src/attention.rs:scopes *)
+  function offered (v: verdict) : list scope_kind =
+    if v.flr || v.v_roles <> None then Cons Once Nil
+    else Cons Once (Cons Session (Cons RunScope (Cons Always Nil)))
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Attention::answer (who may answer) *)
+  function allowed_by (v: verdict) (who: by_kind) : bool = match who with
+    | ReviewerBy -> v.dec = AskD
+    | OperatorBy r -> match v.v_roles with
+      | None -> true
+      | Some rs -> mem r rs
+      end
+    end
+
+  function same_card (root: int) (k: scope_key) (ls: list int) (i: inst) : bool =
+    i.i_root = root && subject_scope i.i_subj = k && i.i_labels = ls
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Attention::ask *)
+  function ask (q: list inst) (req root waiter: int) (s: subject) (ls: list int)
+    (v: verdict) : list inst =
+    if not (v.dec = AskD || v.dec = AskHuman) then q
+    else
+      let same = fun (i: inst) -> same_card root (subject_scope s) ls i
+        && mint i.i_subj = mint s in
+      if exists i. mem i q /\ same i then
+        map (fun (i: inst) -> if same i then { i with i_waiters = i.i_waiters ++ Cons waiter Nil }
+          else i) q
+      else
+        let r = match find_first (same_card root (subject_scope s) ls) q with
+          | Some i -> i.i_req
+          | None -> req
+          end in
+        q ++ Cons { i_req = r; i_root = root; i_labels = ls; i_subj = s;
+                    i_verdict = v; i_waiters = Cons waiter Nil } Nil
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Resolved (`rest`: the queue afterwards) *)
+  type resolved = {
+    rw_waiters: list int;
+    rs_grants: list grant;
+    r_rule: option rule;
+    r_rest: list inst;
+  }
+
+  (* the instance an answer hits (`Attention::answer`'s `rust` filter) *)
+  function answer_hits (a: ans) (i: inst) : bool =
+    i.i_req = a.a_req && mint i.i_subj = a.a_inst
+
+  (* `n` grants, all for `g` (`i.waiters.map(|_| mint(subj))`) *)
+  function grants_for (g: grant) (l: list int) : list grant = map (fun _ -> g) l
+
+  (* the result of answering instance `i` in queue `q` *)
+  function answer_of (i: inst) (q: list inst) (a: ans) : resolved =
+    { rw_waiters = i.i_waiters;
+      rs_grants = if a.a_choice = CAllow then grants_for (mint i.i_subj) i.i_waiters
+        else Nil;
+      r_rule = if a.a_scope = Once then None
+        else Some (answer_rule (subject_scope i.i_subj) i.i_labels a.a_choice);
+      r_rest = filter (fun j -> not (answer_hits a j)) q }
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Attention::answer *)
+  function answer (q: list inst) (a: ans) : option resolved =
+    match find_first (answer_hits a) q with
+    | None -> None
+    | Some i ->
+      if mem a.a_scope (offered i.i_verdict) && allowed_by i.i_verdict a.who
+      then Some (answer_of i q a) else None
+      end
+
+end

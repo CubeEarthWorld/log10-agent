@@ -4,7 +4,7 @@
 //!
 //! Two-tier policy:
 //! - Read-only (`apps`, `see`, `shot`): `Target("ui:<app>")`, `Class::Read`.
-//! - Control (`click`, `type`, `key`, `scroll`): `Target("host:desktop")`, `Class::Commit`.
+//! - Control (`click`, `type`, `key`, `scroll`): `Target("host:desktop/<app>")`, `Class::Commit`.
 //!
 //! Browsers, terminals and password managers are forced read-only; OS-wide shortcuts and
 //! log10's own window are refused. Every observation carries both `private` and `external`.
@@ -199,17 +199,17 @@ impl Tool for DesktopTool {
             return Vec::new();
         }
         let op = args.get("do").and_then(Value::as_str).unwrap_or("apps");
-        if is_control(op) {
-            return vec![Touch {
-                target: Target("host:desktop".into()),
-                class: Class::Commit,
-            }];
-        }
         let app = args
             .get("app")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("desktop");
+        if is_control(op) {
+            return vec![Touch {
+                target: Target(format!("host:desktop/{app}")),
+                class: Class::Commit,
+            }];
+        }
         vec![Touch {
             target: Target(format!("ui:{app}")),
             class: Class::Read,
@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(
             ctrl_t,
             vec![Touch {
-                target: Target("host:desktop".into()),
+                target: Target("host:desktop/notepad.exe".into()),
                 class: Class::Commit
             }]
         );

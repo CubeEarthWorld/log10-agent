@@ -9,6 +9,7 @@
 //!
 //! The text is only text: nothing here parses it, so a place's instructions cannot loosen a rule.
 
+use crate::declared::bundles;
 use futures_util::future::LocalBoxFuture;
 use log10_host::tool::{Extension, SessionCx, Tool};
 use log10_proto::Part;
@@ -39,6 +40,12 @@ impl Extension for Instructions {
             let mut layers = Vec::new();
             if let Some(t) = cx.home.read("AGENTS.md") {
                 layers.push(("home".to_owned(), t));
+            }
+            for b in bundles(cx.home) {
+                if let Some(t) = cx.home.read(&format!("{b}/AGENTS.md")) {
+                    let name = b.split_once('/').map_or(b.as_str(), |(_, n)| n);
+                    layers.push((format!("bundle {name}"), t));
+                }
             }
             if let Some(t) = cx.home.read(&format!("roles/{}/AGENTS.md", cx.role.0)) {
                 layers.push((format!("role {}", cx.role.0), t));
@@ -115,7 +122,9 @@ fn assemble(layers: Vec<(String, String)>) -> Option<String> {
     let mut out = String::new();
     let mut left = Vec::new();
     for (name, text) in layers {
-        let text = text.trim().replace("</instructions", "<\\/instructions");
+        let text = crate::declared::no_bom(&text)
+            .trim()
+            .replace("</instructions", "<\\/instructions");
         if text.is_empty() {
             continue;
         }
@@ -192,6 +201,7 @@ mod tests {
     async fn three_layers_come_in_order_and_the_place_is_read_through_the_cell() {
         let home = FakeHome::new(&[
             ("AGENTS.md", "common rule"),
+            ("plugins/ponytail/AGENTS.md", "bundle rule"),
             ("roles/code/AGENTS.md", "code rule"),
         ]);
         let cell = FakeCell::new(
@@ -203,11 +213,12 @@ mod tests {
         );
         let t = context(&home, &cell, "code", &RoleData::default(), "/w/sub").await;
         let pos = |s: &str| t.find(s).unwrap_or_else(|| panic!("{s} in {t}"));
-        assert!(pos("common rule") < pos("code rule"));
+        assert!(pos("common rule") < pos("bundle rule"));
+        assert!(pos("bundle rule") < pos("code rule"));
         assert!(pos("code rule") < pos("root place") && pos("root place") < pos("sub place"));
         assert_eq!(
             t.matches("</instructions>").count(),
-            4,
+            5,
             "the text cannot close a block"
         );
         // Only relative paths, only through the cell, none that climbs out of it.
@@ -299,5 +310,47 @@ mod tests {
             .await
             .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    #[test]
+    fn a_bom_does_not_reach_the_model_and_empty_layers_vanish() {
+        let t = assemble(vec![
+            ("home".into(), "\u{feff}rule one\r\n".into()),
+            ("role x".into(), "  \n\t".into()),
+            ("place AGENTS.md".into(), "\u{feff}".into()),
+        ])
+        .unwrap_or_default();
+        assert!(!t.contains('\u{feff}'), "{t:?}");
+        assert!(
+            t.contains("rule one") && !t.contains("role x") && !t.contains("place"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn a_huge_multibyte_layer_is_cut_on_a_char_boundary_within_the_limit() {
+        let t = assemble(vec![
+            ("home".into(), "あ".repeat(20_000)),
+            ("place a\"b\nc".into(), "x".into()),
+        ])
+        .unwrap_or_default();
+        assert!(t.len() <= LIMIT, "{}", t.len());
+        assert!(t.contains("[truncated: layer home"));
+        assert!(t.contains("layer place a'b'c"), "names are sanitised: {t}");
+    }
+
+    #[test]
+    fn place_paths_walk_down_from_the_root() {
+        assert_eq!(
+            place_paths("/w", Path::new("/w/a/b")),
+            ["AGENTS.md", "a/AGENTS.md", "a/b/AGENTS.md"]
+        );
+        assert!(place_paths("", Path::new("/w")).is_empty());
+        assert_eq!(place_paths("/w", Path::new("/elsewhere")), ["AGENTS.md"]);
     }
 }

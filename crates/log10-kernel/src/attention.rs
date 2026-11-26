@@ -68,33 +68,37 @@ impl Pending {
 #[derive(Debug, Clone)]
 struct Instance {
     subject: Subject,
-    /// Distinct details within `DETAIL_MAX` bytes; `more` counts the distinct ones left out.
+    /// Distinct details within `DETAIL_MAX` bytes; `more` counts the distinct ones left out,
+    /// `used` is their byte total (so adding one does not re-sum them all).
     details: Vec<String>,
+    used: usize,
     more: u32,
     verdict: Verdict,
     waiters: Vec<SessionId>,
 }
 
 impl Instance {
-    fn new(p: Pending) -> Self {
+    fn new(mut p: Pending) -> Self {
         let mut i = Self {
-            subject: p.subject,
             details: Vec::new(),
+            used: 0,
             more: 0,
-            verdict: p.verdict,
             waiters: vec![p.waiter],
+            subject: p.subject,
+            verdict: p.verdict,
         };
-        i.add_detail(&p.detail);
+        i.add_detail(std::mem::take(&mut p.detail));
         i
     }
 
-    fn add_detail(&mut self, d: &str) {
-        let d = cut(d);
+    fn add_detail(&mut self, d: String) {
+        // The owned string is taken by value: most details fit and need no copy at all.
+        let d = if d.len() <= DETAIL_MAX { d } else { cut(&d) };
         if self.details.contains(&d) {
             return;
         }
-        let used: usize = self.details.iter().map(String::len).sum();
-        if self.details.is_empty() || used + d.len() <= DETAIL_MAX {
+        if self.details.is_empty() || self.used + d.len() <= DETAIL_MAX {
+            self.used += d.len();
             self.details.push(d);
         } else {
             self.more = self.more.saturating_add(1);
@@ -120,6 +124,8 @@ pub struct Attention {
 pub enum AskError {
     /// A new card's id is already on the queue.
     DuplicateRequest,
+    /// Two waiters for the same instance require disjoint operator roles, leaving nobody to answer.
+    DisjointRoles,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,13 +149,16 @@ pub struct Resolved {
     pub record: Admin,
 }
 
+const SCOPES_ONCE: &[Scope] = &[Scope::Once];
+const SCOPES_ALL: &[Scope] = &[Scope::Once, Scope::Session, Scope::Run, Scope::Always];
+
 /// Floor items and role-restricted requests are answered for one call only (safe side: a scoped
 /// rule has no argument conditions, so it would cover more than the role-restricted request).
-fn scopes(v: &Verdict) -> Vec<Scope> {
+fn scopes(v: &Verdict) -> &'static [Scope] {
     if v.floor() || v.roles().is_some() {
-        vec![Scope::Once]
+        SCOPES_ONCE
     } else {
-        vec![Scope::Once, Scope::Session, Scope::Run, Scope::Always]
+        SCOPES_ALL
     }
 }
 
@@ -198,9 +207,14 @@ impl Attention {
                 .find(|i| i.subject.instance() == p.subject.instance())
             {
                 Some(i) => {
+                    if let (Some(a), Some(b)) = (i.verdict.roles(), p.verdict.roles())
+                        && a.is_disjoint(b)
+                    {
+                        return Err(AskError::DisjointRoles);
+                    }
                     i.waiters.push(p.waiter);
-                    i.add_detail(&p.detail);
-                    i.verdict = i.verdict.clone().join(p.verdict);
+                    i.add_detail(p.detail);
+                    i.verdict.join_with(p.verdict);
                 }
                 None => card.instances.push(Instance::new(p)),
             }
@@ -236,7 +250,7 @@ impl Attention {
                         details: i.details.clone(),
                         more: i.more,
                         count: u32::try_from(i.waiters.len()).unwrap_or(u32::MAX),
-                        scopes: scopes(&i.verdict),
+                        scopes: scopes(&i.verdict).to_vec(),
                         roles: i.verdict.roles().into_iter().flatten().cloned().collect(),
                         human: i.verdict.decision() >= Decision::AskHuman,
                     })

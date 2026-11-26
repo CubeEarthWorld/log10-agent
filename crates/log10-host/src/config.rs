@@ -49,9 +49,9 @@ pub fn load(home: &Path) -> Result<FileConfig, String> {
             .map_err(|e| format!("db config: invalid ({:?}, line {})", e.classify(), e.line()));
     }
     let path = home.join("config.json");
-    match std::fs::read(&path) {
+    match crate::tool::read_text(&path) {
         // serde's message can quote a value, so only its category and line are reported.
-        Ok(b) => serde_json::from_slice(&b).map_err(|e| {
+        Ok(b) => serde_json::from_str(&b).map_err(|e| {
             format!(
                 "{}: invalid config ({:?}, line {})",
                 path.display(),
@@ -170,7 +170,7 @@ fn load_provider_entries(
         return Ok(out);
     }
     let path = home.join(PROVIDERS);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match crate::tool::read_text(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(format!("{}: {}", path.display(), e.kind())),
@@ -215,6 +215,8 @@ enum Source {
     File(PathBuf),
 }
 
+type NamedMap = BTreeMap<String, (ProviderConfig, Source, Shared)>;
+
 /// `Model` that builds its `HttpModel` per send, so the key lives only for that call. The TLS
 /// config (the root store and cipher tables) and the connection are built once and shared by
 /// every send.
@@ -225,8 +227,14 @@ pub struct ConfiguredModel {
     table: Table,
     tls: OnceLock<Arc<rustls::ClientConfig>>,
     conn: Arc<Mutex<Option<Conn>>>,
-    /// The person's named connections, each with its own reused connection.
-    named: BTreeMap<String, (ProviderConfig, Source, Shared)>,
+    /// The person's named connections, each with its own reused connection, cached by `log10.redb` mtime.
+    named: std::sync::Mutex<(Option<std::time::SystemTime>, NamedMap)>,
+}
+
+fn db_mtime(home: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(home.join(crate::db::FILE))
+        .and_then(|m| m.modified())
+        .ok()
 }
 
 impl ConfiguredModel {
@@ -238,7 +246,7 @@ impl ConfiguredModel {
             table: Table::builtin(),
             tls: OnceLock::new(),
             conn: Arc::new(Mutex::new(None)),
-            named: BTreeMap::new(),
+            named: std::sync::Mutex::new((None, BTreeMap::new())),
         }
     }
 
@@ -246,10 +254,11 @@ impl ConfiguredModel {
     pub fn with_providers(mut self, home: &Path) -> Result<Self, String> {
         self.home = Some(home.to_path_buf());
         self.table = Table::load(home)?;
-        self.named = load_provider_entries(home)?
+        let map = load_provider_entries(home)?
             .into_iter()
             .map(|(n, (c, s))| (n, (c, s, Arc::new(Mutex::new(None)))))
             .collect();
+        self.named = std::sync::Mutex::new((db_mtime(home), map));
         Ok(self)
     }
 
@@ -297,23 +306,32 @@ impl Model for ConfiguredModel {
         let (c, source, conn) = match &settings.provider {
             None => (self.cfg.clone(), self.source.clone(), self.conn.clone()),
             Some(n) => {
-                // Reload from disk when home is known so GUI edits take effect immediately.
-                let disk = self
-                    .home
-                    .as_deref()
-                    .and_then(|h| load_provider_entries(h).ok())
-                    .and_then(|mut entries| entries.remove(n));
-                if let Some((c, s)) = disk {
-                    let conn = self
-                        .named
-                        .get(n)
-                        .map(|(_, _, conn)| conn.clone())
-                        .unwrap_or_else(|| Arc::new(Mutex::new(None)));
-                    (c, s, conn)
-                } else if let Some((c, s, conn)) = self.named.get(n) {
+                let mut guard = self
+                    .named
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(h) = self.home.as_deref() {
+                    let stamp = db_mtime(h);
+                    if stamp != guard.0
+                        && let Ok(entries) = load_provider_entries(h)
+                    {
+                        guard.0 = stamp;
+                        let mut next = BTreeMap::new();
+                        for (k, (c, s)) in entries {
+                            let conn = guard
+                                .1
+                                .get(&k)
+                                .map(|(_, _, conn)| conn.clone())
+                                .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+                            next.insert(k, (c, s, conn));
+                        }
+                        guard.1 = next;
+                    }
+                }
+                if let Some((c, s, conn)) = guard.1.get(n) {
                     (c.clone(), s.clone(), conn.clone())
                 } else {
-                    let names: Vec<&str> = self.named.keys().map(String::as_str).collect();
+                    let names: Vec<&str> = guard.1.keys().map(String::as_str).collect();
                     return Err(ModelError::Fatal(format!(
                         "no provider `{n}` in {PROVIDERS}; configured: [{}]",
                         names.join(", ")
@@ -327,7 +345,7 @@ impl Model for ConfiguredModel {
             Source::Env => std::env::var(&c.api_key_env).map_err(|_| {
                 ModelError::Fatal(format!("environment variable {} is not set", c.api_key_env))
             })?,
-            Source::File(p) => std::fs::read_to_string(p)
+            Source::File(p) => crate::tool::read_text(p.as_ref())
                 .map(|k| k.trim().to_owned())
                 .map_err(|e| {
                     ModelError::Fatal(format!("cannot read the key file ({})", e.kind()))
@@ -342,7 +360,29 @@ impl Model for ConfiguredModel {
     }
 
     fn providers(&self) -> Vec<String> {
-        self.named.keys().cloned().collect()
+        let mut guard = self
+            .named
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(h) = self.home.as_deref() {
+            let stamp = db_mtime(h);
+            if stamp != guard.0
+                && let Ok(entries) = load_provider_entries(h)
+            {
+                guard.0 = stamp;
+                let mut next = BTreeMap::new();
+                for (k, (c, s)) in entries {
+                    let conn = guard
+                        .1
+                        .get(&k)
+                        .map(|(_, _, conn)| conn.clone())
+                        .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+                    next.insert(k, (c, s, conn));
+                }
+                guard.1 = next;
+            }
+        }
+        guard.1.keys().cloned().collect()
     }
 }
 

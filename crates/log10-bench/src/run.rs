@@ -15,6 +15,7 @@ use log10_host::store::FsStore;
 use serde_json::json;
 use std::io::Write;
 use std::path::PathBuf;
+use std::cell::Cell;
 use std::rc::Rc;
 
 pub const HELP: &str = "log10-bench run --size 30|300|1000|all --arm direct|deferred|auto|all --tasks all|single|two|none|ID,ID \\\n  --out DIR [--model ID] [--format chat|anthropic|responses] [--scripted [follow|confused|no-search]] \\\n  [--price IN,CACHED,OUT] [--effort E] [--rounds N]\n\n\
@@ -155,8 +156,20 @@ async fn run_cell<M: Model>(
     tasks: &[Task],
     rows: &mut Vec<Row>,
 ) -> Result<(), String> {
+    run_cell_with_bytes(model, None, c, w, tasks, rows).await
+}
+
+async fn run_cell_with_bytes<M: Model>(
+    model: Rc<M>,
+    bytes: Option<Rc<Cell<u64>>>,
+    c: &Ctx<'_>,
+    w: &World,
+    tasks: &[Task],
+    rows: &mut Vec<Row>,
+) -> Result<(), String> {
     let rig = Rig {
         model,
+        bytes,
         store: c.store.clone(),
         provider: Provider::new(c.f, c.base_url, "", c.name),
         settings: Settings {
@@ -252,9 +265,19 @@ pub fn execute(o: &Opts) -> Result<(Vec<Row>, String), String> {
                     if let Some(v) = o.scripted {
                         for t in &o.tasks {
                             let p = Provider::new(f, base, "", &name);
-                            let m = Scripted::new(plan(t, &w, v), p);
-                            run_cell(Rc::new(m), &c, &w, std::slice::from_ref(t), &mut rows)
-                                .await?;
+                            // The wire-length cell is shared with `Shared` so the scripted
+                            // model's token estimate reuses one encode instead of two.
+                            let bytes = Rc::new(Cell::new(0u64));
+                            let m = Scripted::with_total(plan(t, &w, v), p, Some(bytes.clone()));
+                            run_cell_with_bytes(
+                                Rc::new(m),
+                                Some(bytes),
+                                &c,
+                                &w,
+                                std::slice::from_ref(t),
+                                &mut rows,
+                            )
+                            .await?;
                         }
                         Ok(())
                     } else {

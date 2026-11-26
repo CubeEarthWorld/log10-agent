@@ -1,0 +1,433 @@
+(* The v2 kernel's decision (spec/v2/design.md §3.3, §3.5): crates/log10-proto and
+   crates/log10-kernel/src/decide.rs. Port of spec/lean/Log10/Model/Core.lean.
+
+   Model choices (shared by every file), unchanged from the Lean model:
+   * a name (tool, target) is a list of `int` segments, already normalised
+     (`key::canonical_target` / `key::canonical_pattern`). A target's first segment is
+     its namespace: `0` = `cell:` (inside), `1` = `config:` (the floor). A prefix pattern
+     covers a name when it is a segment prefix (`List.isPrefixOf`): the boundary rule of
+     `key::under`. The explicit `*.` host labels of `key::covers` are not modelled.
+   * labels, roles and argument facts are `int` ids; label `0` is `private`. An argument
+     condition is a fact the subject's arguments satisfy: a rule's `args` hold when all
+     are among `facts`.
+   * hashes (instance keys, argument hashes) are injective: blake3 is assumed
+     collision-free.
+   * integers stand for Rust `u64`/`usize`: Rust's saturating adds are assumed never to
+     saturate. Subtractions that the Rust code cannot underflow are written with `max 0`
+     so that they keep the Lean `Nat` reading. *)
+
+module Core
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.FoldLeft
+  use list.NumOcc
+  use option.Option
+
+  (* `a ⊆ b` on id lists (`Labels::is_subset`, `BTreeSet::is_subset`) *)
+  predicate subset (a b: list 'a) = forall x. mem x a -> mem x b
+
+  (* `List.filter` (keeps the order) *)
+  function filter (p: 'a -> bool) (l: list 'a) : list 'a =
+    match l with
+    | Nil -> Nil
+    | Cons x r -> if p x then Cons x (filter p r) else filter p r
+    end
+
+  (* `List.find?` (the first element that satisfies `p`) *)
+  function find_first (p: 'a -> bool) (l: list 'a) : option 'a =
+    match l with
+    | Nil -> None
+    | Cons x r -> if p x then Some x else find_first p r
+    end
+
+  (* `List.findIdx?` (the first index whose element satisfies `p`) *)
+  function find_index (p: 'a -> bool) (l: list 'a) (i: int) : option int =
+    match l with
+    | Nil -> None
+    | Cons x r -> if p x then Some i else find_index p r (i + 1)
+    end
+
+  (* `List.filterMap` *)
+  function filter_map (p: 'a -> option 'b) (l: list 'a) : list 'b =
+    match l with
+    | Nil -> Nil
+    | Cons x r -> match p x with
+      | None -> filter_map p r
+      | Some y -> Cons y (filter_map p r)
+      end
+    end
+
+  (* accessors of a triple *)
+  function tri_fst (t: ('a, 'b, 'c)) : 'a = match t with (x, _, _) -> x end
+  function tri_snd (t: ('a, 'b, 'c)) : 'b = match t with (_, y, _) -> y end
+  function tri_thd (t: ('a, 'b, 'c)) : 'c = match t with (_, _, z) -> z end
+
+  (* `List.flatten` *)
+  function flatten (l: list (list 'a)) : list 'a =
+    match l with
+    | Nil -> Nil
+    | Cons x r -> x ++ flatten r
+    end
+
+  (* `List.Pairwise` *)
+  predicate pairwise (p: 'a -> 'a -> bool) (l: list 'a) =
+    match l with
+    | Nil -> true
+    | Cons x r -> (forall y. mem y r -> p x y) && pairwise p r
+    end
+
+  (* `List.flatMap` *)
+  function flat_map (p: 'a -> list 'b) (l: list 'a) : list 'b =
+    match l with
+    | Nil -> Nil
+    | Cons x r -> p x ++ flat_map p r
+    end
+
+  (* `List.set` (out of range: unchanged) *)
+  function set_at (l: list 'a) (i: int) (v: 'a) : list 'a =
+    match l with
+    | Nil -> Nil
+    | Cons x r -> if i = 0 then Cons v r else Cons x (set_at r (i - 1) v)
+    end
+
+  (* `List.range` (ascending) *)
+  let rec function iota (i n: int) : list int
+    variant { n - i }
+  = if i >= n then Nil else Cons i (iota (i + 1) n)
+
+  function range (n: int) : list int = iota 0 n
+
+  (* mirrors crates/log10-proto/src/lib.rs:Class (derived Ord) *)
+  type klass = Read | Change | Commit
+
+  function class_rank (c: klass) : int = match c with
+    | Read -> 0 | Change -> 1 | Commit -> 2 end
+
+  (* mirrors crates/log10-proto/src/lib.rs:Mode *)
+  type mode = ReadOnly | Normal | Full
+
+  (* mirrors crates/log10-kernel/src/decide.rs:strictness *)
+  function strictness (m: mode) : int = match m with
+    | Full -> 0 | Normal -> 1 | ReadOnly -> 2 end
+
+  (* mirrors crates/log10-proto/src/lib.rs:Permit (derived Ord; the join is `max`) *)
+  type permit = Allow | Ask | Deny
+
+  function permit_rank (p: permit) : int = match p with
+    | Allow -> 0 | Ask -> 1 | Deny -> 2 end
+
+  function permit_join (a b: permit) : permit =
+    if permit_rank a <= permit_rank b then b else a
+
+  (* mirrors crates/log10-kernel/src/decide.rs:Decision (derived Ord; the join is `max`) *)
+  type decision = AllowD | AskD | AskHuman | DenyD
+
+  function decision_rank (d: decision) : int = match d with
+    | AllowD -> 0 | AskD -> 1 | AskHuman -> 2 | DenyD -> 3 end
+
+  predicate decision_le (a b: decision) = decision_rank a <= decision_rank b
+
+  function decision_join (a b: decision) : decision =
+    if decision_rank a <= decision_rank b then b else a
+
+  (* mirrors crates/log10-kernel/src/decide.rs:From<Permit> for Decision *)
+  function permit_to_decision (p: permit) : decision = match p with
+    | Allow -> AllowD | Ask -> AskD | Deny -> DenyD end
+
+  (* mirrors crates/log10-proto/src/lib.rs:Target::domain (`cell:` is the only inside) *)
+  function inside (t: list int) : bool = match t with
+    | Nil -> false | Cons x _ -> x = 0 end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:floor (`config:`) *)
+  function is_floor (t: list int) : bool = match t with
+    | Nil -> false | Cons x _ -> x = 1 end
+
+  (* the label id of `private` (crates/log10-proto/src/lib.rs:PRIVATE) *)
+  constant private_label : int = 0
+
+  (* the label id of `external` (crates/log10-proto/src/lib.rs:EXTERNAL) *)
+  constant external_label : int = 1
+
+  (* mirrors crates/log10-proto/src/lib.rs:Pattern *)
+  type pattern = Any | Pre (list int) | Exact (list int)
+
+  (* `List.isPrefixOf` on segments *)
+  function is_prefix (p s: list int) : bool =
+    match p with
+    | Nil -> true
+    | Cons x q -> match s with
+      | Nil -> false
+      | Cons y r -> x = y && is_prefix q r
+      end
+    end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:name_matches (with key::under) *)
+  function covers (p: pattern) (s: list int) : bool = match p with
+    | Any -> true
+    | Pre q -> is_prefix q s
+    | Exact n -> n = s
+    end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:spec (one pattern) *)
+  function pattern_spec (p: pattern) : list int = match p with
+    | Any -> Cons 0 (Cons 0 Nil)
+    | Pre q -> Cons 1 (Cons (length q) Nil)
+    | Exact n -> Cons 2 (Cons (length n) Nil)
+    end
+
+  (* mirrors crates/log10-proto/src/lib.rs:Rule (`cls` is the class ceiling) *)
+  type rule = {
+    tool: pattern;
+    target: pattern;
+    cls: klass;
+    args: list int;
+    labels: list int;
+    roles: list int;
+    value: permit;
+  }
+
+  (* mirrors crates/log10-kernel/src/key.rs:Subject (`facts`: the argument conditions the
+     arguments satisfy; `hash`: the normalised argument hash) *)
+  type subject = {
+    st_tool: list int;
+    st_target: list int;
+    st_cls: klass;
+    facts: list int;
+    hash: int;
+  }
+
+  (* `List.countP` at the one type the frozen statements use (a monomorphic encoding keeps
+     the cross-file axiom usable by the prover) *)
+  function count_p (p: subject -> bool) (l: list subject) : int =
+    match l with
+    | Nil -> 0
+    | Cons x r -> (if p x then 1 else 0) + count_p p r
+    end
+
+  (* `List.countP`, generic (scheduler counters) *)
+  function count_gen (p: 'a -> bool) (l: list 'a) : int =
+    match l with
+    | Nil -> 0
+    | Cons x r -> (if p x then 1 else 0) + count_gen p r
+    end
+
+
+  (* mirrors crates/log10-kernel/src/decide.rs:matches and covers_touch: an allow's class
+     is a ceiling, an ask's or deny's a lower bound. (Ports, the `net:` form of a web
+     origin and unjudged conditions are not modelled: names carry no port, facts are
+     always judged.) *)
+  predicate matches (r: rule) (s: subject) =
+    covers r.tool s.st_tool && covers r.target s.st_target
+    && (if r.value = Allow then class_rank s.st_cls <= class_rank r.cls
+        else class_rank r.cls <= class_rank s.st_cls)
+    && subset r.args s.facts
+
+  (* mirrors crates/log10-kernel/src/decide.rs:spec (compared lexicographically) *)
+  function rule_spec (r: rule) : list int =
+    pattern_spec r.target ++ pattern_spec r.tool ++ Cons (length r.args) Nil
+
+  (* the derived lexicographic `Ord` of the Rust tuple *)
+  function lex_le (a b: list int) : bool =
+    match a with
+    | Nil -> true
+    | Cons x xs -> match b with
+      | Nil -> false
+      | Cons y ys -> x < y || (x = y && lex_le xs ys)
+      end
+    end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:Rules (the source is the slot) *)
+  type rules = {
+    developer: list rule;
+    operator: list rule;
+    answers: list rule;
+    project_rules: list rule;
+    votes: list rule;
+    label_rules: list rule;
+    restricted: list (int, list pattern);
+  }
+
+  (* mirrors crates/log10-proto/src/lib.rs:View *)
+  type view = {
+    workspace: int;
+    hidden: list int;
+    readonly: list int;
+    labelled: list (int, list int);
+  }
+
+  (* mirrors crates/log10-proto/src/lib.rs:Budget (`deadline` = deadline_ms) *)
+  type budget = {
+    tokens: int;
+    deadline: option int;
+    agents: int;
+    concurrency: int;
+    writers: int;
+    questions: int;
+  }
+
+  (* mirrors crates/log10-proto/src/lib.rs:Mandate (`rules` only tighten) *)
+  type mandate = {
+    view: view;
+    mode: mode;
+    rules: list rule;
+    budget: budget;
+  }
+
+  (* the `layer` filter (`matches` and an allow's labels) *)
+  predicate hit (s: subject) (ls: list int) (r: rule) =
+    matches r s && (r.value <> Allow || subset ls r.labels)
+
+  function hits (rules: list rule) (s: subject) (ls: list int) : list rule =
+    filter (hit s ls) rules
+
+  (* the lexicographic maximum of a list's `rule_spec`s, starting at `m` *)
+  function max_spec (l: list rule) (m: list int) : list int =
+    fold_left (fun (a: list int) (r: rule) ->
+      if lex_le a (rule_spec r) then rule_spec r else a) m l
+
+  function spec_eq (a b: list int) : bool = a = b
+
+  function permit_eq (a b: permit) : bool = a = b
+
+  function win_of (h: list rule) (top: list int) : list rule =
+    filter (fun r -> spec_eq (rule_spec r) top) h
+
+  function vfold (l: list rule) (acc: permit) : permit =
+    fold_left (fun (a: permit) (r: rule) -> permit_join a r.value) acc l
+
+  function win_value (w: list rule) : permit = vfold w Allow
+
+  (* mirrors crates/log10-kernel/src/decide.rs:layer (over its filtered hits) *)
+  function layer_of_hits (h: list rule) : option (permit, list rule) =
+    match h with
+    | Nil -> None
+    | Cons x t ->
+      let top = max_spec t (rule_spec x) in
+      let win = win_of h top in
+      let v = win_value win in
+      Some (v, filter (fun r -> permit_eq r.value v) win)
+    end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:layer *)
+  function layer (rules: list rule) (s: subject) (ls: list int) : option (permit, list rule) =
+    layer_of_hits (hits rules s ls)
+
+  function layer_value (o: option (permit, list rule)) : option permit =
+    match o with None -> None | Some (v, _) -> Some v end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:base (the mode table) *)
+  function base (m: mode) (s: subject) : permit =
+    if inside s.st_target then Allow
+    else match (m, s.st_cls) with
+      | (Full, _) -> Allow
+      | (_, Read) -> Ask
+      | (Normal, _) -> Ask
+      | (ReadOnly, _) -> Deny
+      end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:meet *)
+  function meet (a b: option (list int)) : option (list int) = match a, b with
+    | Some x, Some y -> Some (filter (fun z -> mem z y) x)
+    | a, None -> a
+    | None, b -> b
+    end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:roles_of *)
+  function roles_of (r: rule) : option (list int) =
+    if r.value = Ask && r.roles <> Nil then Some r.roles else None
+
+  (* mirrors crates/log10-kernel/src/decide.rs:Verdict (without `used`) *)
+  type verdict = {
+    dec: decision;
+    v_roles: option (list int);
+    flr: bool;
+  }
+
+  (* mirrors crates/log10-kernel/src/decide.rs:finish *)
+  function finish (d: decision) (roles: option (list int)) (fl: bool) : verdict =
+    let asks = d = AskD || d = AskHuman in
+    match (if asks then roles else None) with
+    | None -> { dec = d; v_roles = None; flr = fl }
+    | Some Nil -> { dec = DenyD; v_roles = None; flr = fl }
+    | Some rs -> { dec = decision_join d AskHuman; v_roles = Some rs; flr = fl }
+    end
+
+  (* accessors of a `(label, patterns)` pair *)
+  function pair_fst (d: (int, list pattern)) : int = match d with (k, _) -> k end
+  function pair_snd (d: (int, list pattern)) : list pattern = match d with (_, p) -> p end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:restricted_hit *)
+  predicate restricted_hit (rs: rules) (ls: list int) (t: list int) =
+    exists l. mem l ls /\
+      (l = private_label \/ exists d. mem d rs.restricted /\ pair_fst d = l) /\
+      (forall d. mem d rs.restricted -> pair_fst d = l ->
+        forall p. mem p (pair_snd d) -> not (covers p t))
+
+  (* mirrors crates/log10-kernel/src/decide.rs:decide (step 3: a later layer replaces an
+     earlier) *)
+  function replace_by (acc: option (permit, list rule))
+    (o: option (permit, list rule)) : option (permit, list rule) =
+    match o with
+    | Some x -> Some x
+    | None -> acc
+    end
+
+  function mode_readonly (m: mode) : bool = match m with ReadOnly -> true | _ -> false end
+
+  function cls_read (c: klass) : bool = match c with Read -> true | _ -> false end
+
+  function dev_deny_of (o: option (permit, list rule)) : bool =
+    match o with Some (Deny, _) -> true | _ -> false end
+
+  (* step 3: the later layer replaces the earlier one; a developer deny sticks *)
+  function top_layer (dev op ans: option (permit, list rule)) :
+    option (permit, list rule) =
+    if dev_deny_of dev then dev else replace_by (replace_by dev op) ans
+
+  function layer_or_base (top: option (permit, list rule)) (b: permit) : permit =
+    match top with Some (v, _) -> v | None -> b end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:decide (steps 1 to 5) *)
+  function decide_loose (s: subject) (rs: rules) (ls: list int) (m: mandate) :
+    (decision, option (list int)) =
+    let dev = layer rs.developer s ls in
+    if is_floor s.st_target then
+      ((if dev_deny_of dev then DenyD else AskHuman), None)
+    else
+      let top = top_layer dev (layer rs.operator s ls) (layer rs.answers s ls) in
+      let p = layer_or_base top (base m.mode s) in
+      let roles = match top with
+        | Some (_, w) -> fold_left (fun a (r: rule) -> meet a (roles_of r)) None w
+        | None -> None
+        end in
+      let p = if m.mode = ReadOnly && s.st_cls <> Read then Deny else p in
+      let d = permit_to_decision p in
+      ((if restricted_hit rs ls s.st_target then decision_join d AskHuman else d), roles)
+
+  function loose_dec (s: subject) (rs: rules) (ls: list int) (m: mandate) : decision =
+    match decide_loose s rs ls m with (d, _) -> d end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:decide (step 6: the tightening rules) *)
+  function tight (s: subject) (rs: rules) (ls: list int) (m: mandate) : list rule =
+    filter (fun r -> subset r.labels ls && matches r s)
+      (rs.project_rules ++ rs.votes ++ rs.label_rules ++ m.rules)
+
+  (* the two fold steps of `decide_touch` (named so helper lemmas see one symbol) *)
+  function dj_step (d: decision) (r: rule) : decision =
+    decision_join d (permit_to_decision r.value)
+
+  function mf_step (a: option (list int)) (r: rule) : option (list int) =
+    meet a (roles_of r)
+
+  (* mirrors crates/log10-kernel/src/decide.rs:decide *)
+  function decide_touch (s: subject) (rs: rules) (ls: list int) (m: mandate) : verdict =
+    let (d, roles) = decide_loose s rs ls m in
+    let ts = tight s rs ls m in
+    finish (fold_left dj_step d ts) (fold_left mf_step roles ts)
+      (is_floor s.st_target)
+
+end

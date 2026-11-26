@@ -2,7 +2,7 @@
 //! registry and the model wires.
 #![forbid(unsafe_code)]
 
-pub mod b64;
+pub use log10_cell::b64;
 pub mod catalog;
 pub mod cell;
 pub mod config;

@@ -15,19 +15,28 @@
 .tool-fold{margin:var(--s2) 0;color:var(--muted);font-size:var(--type-12)}
 .tool-fold>summary{display:flex;align-items:center;gap:var(--s2);list-style:none;cursor:pointer;min-height:var(--control-h);padding:var(--s1) var(--s3);border-radius:var(--r-row)}
 .tool-fold>summary::-webkit-details-marker{display:none}
-.tool-fold>summary:hover{background:var(--surface2)}
-.tool-fold>summary::before{content:"▸";font-size:1.15rem;flex:none}
+.tool-fold>summary::before{content:"▸";font-size:1.15rem;flex:none;display:inline-grid;place-items:center;width:1em;line-height:1}
 .tool-fold[open]>summary::before{content:"▾"}
 .tool-list{display:flex;flex-direction:column;gap:var(--s1)}
-.tool-item{min-height:2.5rem;display:flex;align-items:center;width:100%;text-align:left;justify-content:flex-start;padding:var(--s2) var(--s3);border-radius:var(--r-row);gap:var(--s3);color:var(--text)}
+.tool-item{min-height:2.5rem;display:flex;align-items:center;width:100%;text-align:left;justify-content:flex-start;padding:var(--s2) var(--s3);border-radius:var(--r-xs);gap:var(--s3);color:var(--text)}
 .tool-item code{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--type-12)/1.6 var(--mono);color:var(--text)}
+.composer-picker .tool-item code{flex:none;max-width:45%}
+.tool-hint{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:var(--type-12)}
+.composer-hint{display:flex;gap:var(--s2);align-items:baseline;margin-bottom:var(--s1);color:var(--muted);font-size:var(--type-12)}
+.composer-hint code{flex:none;font:var(--type-12)/1.6 var(--mono);color:var(--text)}
+.goal-bar{display:flex;align-items:center;gap:var(--s2);flex:none;margin-top:var(--s2);padding:var(--s1) var(--s3);border:1px solid var(--line);border-radius:var(--radius-window);background:var(--surface);font-size:var(--type-12)}
+.goal-label{flex:none;font-weight:600;color:var(--muted)}
+.goal-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.goal-clear{flex:none}
 .composer{position:relative;align-self:stretch;flex:none;width:100%;margin:var(--s2) 0 var(--s4);padding:var(--s3) var(--s4);background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-window);box-shadow:var(--shadow)}
 .composer textarea{width:100%;min-height:48px;max-height:40vh;resize:none;border:0;background:transparent;outline:none;padding:0}
 .composer-bottom{display:flex;align-items:center;gap:var(--s2);margin-top:var(--s2)}
 .composer .chip{display:inline-flex;align-items:center;gap:var(--s1);max-width:70%;color:var(--text)}
 .composer .icon-btn:disabled{background:var(--surface2);color:var(--muted);opacity:1}
 .restored{color:var(--muted);font-size:var(--type-12)}
-.composer-picker{position:absolute;bottom:calc(100% + var(--s2));left:0;width:min(100%,32rem);max-height:min(55vh,32rem);overflow:auto;padding:var(--s3);border:1px solid var(--line);border-radius:var(--radius-window);background:var(--surface);box-shadow:var(--shadow-modal);z-index:20}
+/* A composer popover is a sheet centred in the window: fixed, so no window or history edge can
+   clip the list (the model list used to be cut at the top of a short window). */
+.composer-picker{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);width:min(34rem,calc(100vw - 2*var(--s4)));max-height:min(70vh,32rem);overflow:auto;padding:var(--s2);border:1px solid var(--line);border-radius:var(--radius-window);background:var(--surface);box-shadow:var(--shadow-modal);z-index:52}
 .picker-footer{display:flex;gap:var(--s2);justify-content:flex-end;margin-top:var(--s2)}
 .session-with-sidebar:has(>.session-sidebar){display:grid;grid-template-columns:minmax(0,3fr) minmax(22rem,2fr);gap:var(--g)}
 .session-with-sidebar:has(>.session-sidebar)>.conversation{width:calc(100% - 2*var(--g))}
@@ -59,11 +68,14 @@
 .approval-flags,.approval-actions{display:flex;flex-wrap:wrap;gap:var(--s3)}
 .approval-actions{align-items:center}
 .approval-card .meta,.approval-card .hint{color:var(--s-muted);margin:0}
-.approval-card .review-document{flex:none;padding:var(--s2);background:var(--s-native);border-radius:var(--r-row);max-height:10rem;overflow:auto}
-.approval-body{background:var(--s-native);color:var(--s-text);padding:var(--s2);border-radius:var(--r-row)}
-.approval-allow,.approval-deny{min-width:72px;padding:var(--s2) var(--s4);border-radius:var(--r-pill);color:var(--s-text)}
+.approval-card .review-document{flex:none;padding:var(--s2);background:var(--s-native);border-radius:var(--r-sm);max-height:10rem;overflow:auto}
+.approval-body{background:var(--s-native);color:var(--s-text);padding:var(--s2);border-radius:var(--r-sm)}
+.approval-allow,.approval-deny{--corner:round;min-width:72px;padding:var(--s2) var(--s4);border-radius:var(--r-pill);color:var(--s-text)}
 .approval-allow{background:var(--s-pill);color:var(--s-pill-text)}
-.approval-allow:hover:not(:disabled){background:var(--s-pill);color:var(--s-pill-text);filter:brightness(1.15)}
+@media (hover:hover) and (pointer:fine){
+  .tool-fold>summary:hover{background:var(--surface2)}
+  .approval-allow:hover:not(:disabled){background:var(--s-pill);color:var(--s-pill-text);filter:brightness(1.15)}
+}
 .approval-card button:disabled{background:var(--s-disabled);color:var(--s-disabled-text);opacity:1}
 .approval-options>.quiet{margin-left:auto;min-height:var(--control-h)}
 .approval-scopes,.approval-patterns{display:flex;flex-direction:column;gap:var(--s1);margin:var(--s2) 0}
@@ -156,3 +168,23 @@
 .history{--read:min(100%,48rem)}
 .log-row[data-kind=Assistant],.log-row[data-kind=Observation],.history>.tool-fold,.history>.empty-start{max-width:var(--read)}
 .log-row[data-kind=User]{max-width:min(85%,var(--read))}
+/* The statistics panel (ui.md §5): at the right of the conversation, beside it when the window is wide and over it when narrow. */
+.session-with-sidebar{container:stats-view/inline-size}
+.session-with-sidebar[data-stats=open]{display:grid;grid-template-columns:minmax(0,1fr) 18rem}
+.stats-panel{display:flex;flex-direction:column;gap:var(--s2);min-width:0;min-height:0;overflow:auto;padding:var(--s3) var(--s4);border-left:1px solid var(--line);background:var(--bg)}
+.stats-head{display:flex;align-items:center;justify-content:space-between}
+.stats-list{display:grid;grid-template-columns:1fr auto;gap:var(--s1) var(--s3);margin:0;font-size:var(--type-12)}
+.stats-list dt{color:var(--muted)}
+.stats-list dd{margin:0;text-align:right}
+.stats-sub{margin:var(--s3) 0 0;color:var(--muted);font-size:var(--type-11);font-weight:600}
+.stats-children{display:flex;flex-direction:column;gap:var(--s2);margin:0;padding:0;list-style:none;font-size:var(--type-12)}
+.stats-child-head{display:flex;justify-content:space-between;gap:var(--s2);min-width:0}
+.stats-child-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@container stats-view (max-width:46rem){
+.session-with-sidebar[data-stats=open]{display:block}
+.stats-panel{position:absolute;inset:0 0 0 auto;width:min(20rem,92%);z-index:4;background:var(--surface);box-shadow:var(--shadow-modal)}
+}
+/* The `/` list sits right above the field (ui.md §2), not centred like the model and permission sheets. */
+.composer-picker.slash-list{position:absolute;inset:auto 0 calc(100% + var(--s1)) 0;transform:none;width:auto;max-height:min(22rem,50vh);z-index:5}
+.slash-kind,.slash-asks{flex:none;font-size:var(--type-11);color:var(--muted)}
+.slash-asks{padding:0 var(--s2);border:1px solid var(--line);border-radius:var(--r-pill)}

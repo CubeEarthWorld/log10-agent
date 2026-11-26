@@ -22,6 +22,7 @@ mod markdown;
 mod search;
 mod session;
 mod settings;
+mod stats_panel;
 mod viewer;
 
 /// The shell boundary: wasm-bindgen imports and exports only (no `eval`, so the page's CSP can
@@ -113,6 +114,11 @@ pub(crate) enum Viewer {
         url: String,
     },
     Desktop,
+    /// What a session and its children spent. The panel in the session view replaced this tab;
+    /// it stays so a saved layout that holds one still loads.
+    Stats {
+        session: String,
+    },
 }
 
 /// The saved screen state (ui.md §1: the screen keeps only layout, scroll, focus and drafts).
@@ -170,6 +176,7 @@ pub(crate) struct DirListing {
 pub(crate) struct Ctx {
     pub link: Signal<Link>,
     slots: Signal<HashMap<Topic, Signal<Slot>>>,
+    partials: Signal<HashMap<SessionId, Signal<String>>>,
     /// Topics subscribed on the current connection, and sessions started on it.
     subscribed: Signal<HashSet<Topic>>,
     started: Signal<HashSet<SessionId>>,
@@ -269,6 +276,11 @@ impl Ctx {
             if let Some(mut slot) = self.slot(&Topic::Session(session.clone())) {
                 slot.write().partial.clear();
             }
+            if let Some(mut p) = self.partial(session)
+                && !p.peek().is_empty()
+            {
+                p.with_mut(String::clear);
+            }
             self.finish_turn(session);
         } else {
             self.send(Command::Cancel {
@@ -284,6 +296,11 @@ impl Ctx {
     /// The topic's slot, if it is subscribed. Reading it subscribes the caller to its changes.
     pub fn slot(&self, t: &Topic) -> Option<Signal<Slot>> {
         self.slots.read().get(t).copied()
+    }
+
+    /// Streaming text buffer of `session`, kept outside `Slot` so tokens only redraw its view.
+    pub fn partial(&self, session: &SessionId) -> Option<Signal<String>> {
+        self.partials.read().get(session).copied()
     }
 
     pub fn say(mut self, text: impl Into<String>) {
@@ -345,7 +362,7 @@ impl Ctx {
     pub fn open_view(self, view: ViewRef) {
         let res = {
             let cur = self.desk.peek();
-            match layout::open(&cur, &view_decls(), &view) {
+            match layout::open(&cur, view_decls(), &view) {
                 Ok(d) => Ok(d),
                 Err(layout::LayoutError::Present) => layout::focus(&cur, &view),
                 Err(e) => Err(e),
@@ -383,7 +400,7 @@ impl Ctx {
                 let cur = self.desk.peek();
                 layout::close(
                     &cur,
-                    &view_decls(),
+                    view_decls(),
                     &ViewRef {
                         contrib: COMMAND,
                         key: None,
@@ -470,11 +487,10 @@ impl Ctx {
                     .get(&Topic::Session(sid.clone()))
                     .and_then(|sl| match &sl.peek().state {
                         Some(log10_proto::State::Session(items)) => {
-                            items.iter().rev().find_map(|i| match &i.entry {
-                                log10_proto::Entry::Admin(log10_proto::Admin::Config {
-                                    workspace,
-                                    ..
-                                }) => Some(workspace.clone()),
+                            items.iter().rev().find_map(|i| match i.entry.admin() {
+                                Some(log10_proto::Admin::Config { workspace, .. }) => {
+                                    Some(workspace.clone())
+                                }
                                 _ => None,
                             })
                         }
@@ -623,10 +639,17 @@ impl Ctx {
                 self.send(start(&id, "", role));
             }
             want.push(Topic::Session(id.clone()));
-            want.push(Topic::Tools(id));
+            want.push(Topic::Tools(id.clone()));
+            want.push(Topic::Stats(id));
         }
         let had = self.subscribed.peek().clone();
         for t in want.iter().filter(|t| !had.contains(*t)) {
+            if let Topic::Session(id) = t {
+                self.partials
+                    .write()
+                    .entry(id.clone())
+                    .or_insert_with(|| Signal::new_in_scope(String::new(), ScopeId::APP));
+            }
             self.slots
                 .write()
                 .entry(t.clone())
@@ -639,6 +662,9 @@ impl Ctx {
         for t in had.iter().filter(|t| !want.contains(t)) {
             self.send(Command::Unsubscribe { topic: t.clone() });
             self.slots.write().remove(t);
+            if let Topic::Session(id) = t {
+                self.partials.write().remove(id);
+            }
         }
         self.subscribed.set(want.into_iter().collect());
     }
@@ -691,7 +717,7 @@ impl Ctx {
                 let bounds = self.desk.peek().bounds;
                 if let Some(root) = &saved.layout
                     && let Ok(d) =
-                        layout::decode(&view_decls(), root, saved.initial.as_ref(), bounds, 1.)
+                        layout::decode(view_decls(), root, saved.initial.as_ref(), bounds, 1.)
                 {
                     self.desk.set(d);
                 }
@@ -810,12 +836,41 @@ impl Ctx {
             }
             return;
         }
+        if let Event::Partial { session, text } = ev {
+            if let Some(mut p) = self.partials.peek().get(&session).copied() {
+                p.with_mut(|s| s.push_str(&text));
+            }
+            if let Some(mut slot) = self.slots.peek().get(&Topic::Session(session)).copied()
+                && slot.peek().ended.is_some()
+            {
+                slot.with_mut(|s| s.ended = None);
+            }
+            return;
+        }
         if let Event::TurnDone { session, .. } = &ev {
             self.finish_turn(session);
         }
         let Some(topic) = topic_of(&ev) else {
             return;
         };
+        let clear_partial = match &ev {
+            Event::Snapshot { .. } | Event::TurnDone { .. } | Event::PartialReset { .. } => true,
+            Event::Delta { change, .. } => {
+                matches!(
+                    change.as_ref(),
+                    log10_proto::Change::Item(i)
+                        if matches!(i.entry, log10_proto::Entry::Turn { .. })
+                )
+            }
+            _ => false,
+        };
+        if clear_partial
+            && let Topic::Session(id) = &topic
+            && let Some(mut p) = self.partials.peek().get(id).copied()
+            && !p.peek().is_empty()
+        {
+            p.with_mut(String::clear);
+        }
         let Some(mut slot) = self.slots.peek().get(&topic).copied() else {
             return;
         };
@@ -848,7 +903,7 @@ fn initial_desk(bounds: Size) -> Desktop {
     let mut d = layout::product_default(bounds);
     if let Ok(closed) = layout::close(
         &d,
-        &view_decls(),
+        view_decls(),
         &ViewRef {
             contrib: COMMAND,
             key: None,
@@ -856,7 +911,7 @@ fn initial_desk(bounds: Size) -> Desktop {
     ) {
         d = closed;
     }
-    if let Ok(sized) = layout::set_split(&d, &view_decls(), &layout::SplitPath(Vec::new()), 240.) {
+    if let Ok(sized) = layout::set_split(&d, view_decls(), &layout::SplitPath(Vec::new()), 240.) {
         d = sized;
     }
     d
@@ -867,6 +922,7 @@ fn App() -> Element {
     let ctx = use_context_provider(|| Ctx {
         link: Signal::new(Link::Connecting),
         slots: Signal::new(HashMap::new()),
+        partials: Signal::new(HashMap::new()),
         subscribed: Signal::new(HashSet::new()),
         started: Signal::new(HashSet::new()),
         nonces: Signal::new(HashMap::new()),

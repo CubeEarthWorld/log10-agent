@@ -113,7 +113,7 @@ fn read_dir(dir: &Path, trusted: bool, out: &mut BTreeMap<String, RoleData>) -> 
             continue;
         };
         let text =
-            std::fs::read_to_string(&p).map_err(|e| format!("{}: {}", p.display(), e.kind()))?;
+            crate::tool::read_text(&p).map_err(|e| format!("{}: {}", p.display(), e.kind()))?;
         let mut d = parse(&text, &p.display().to_string())?;
         if !trusted {
             d.rules.clear();
@@ -132,17 +132,32 @@ pub fn load(home: &Path) -> Result<Loaded, String> {
     for (name, text) in BUILTIN {
         all.insert(name.to_owned(), parse(text, name)?);
     }
-    let mut bundles: Vec<_> = std::fs::read_dir(home.join("bundles"))
-        .map(|d| d.filter_map(Result::ok).map(|e| e.path()).collect())
-        .unwrap_or_default();
-    bundles.sort();
-    for b in bundles {
-        read_dir(&b.join("roles"), false, &mut all)?;
+    for root in ["bundles", "plugins"] {
+        let mut bundles: Vec<_> = std::fs::read_dir(home.join(root))
+            .map(|d| d.filter_map(Result::ok).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        bundles.sort();
+        for b in bundles {
+            read_dir(&b.join("roles"), false, &mut all)?;
+        }
     }
     read_dir(&home.join("roles"), true, &mut all)?;
     let mut roles = Vec::new();
     let mut data = BTreeMap::new();
-    for (name, d) in all {
+    let common_sys = crate::tool::read_text(&home.join("SYSTEM.md"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    for (name, mut d) in all {
+        if let Some(s) = crate::tool::read_text(&home.join("roles").join(&name).join("SYSTEM.md"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            d.system = s;
+        } else if let Some(ref s) = common_sys {
+            d.system = s.clone();
+        }
         roles.push(Role {
             name: RoleName(name.clone()),
             system: d.system.clone(),
@@ -195,5 +210,22 @@ mod tests {
         std::fs::write(home.join("roles/bad.toml"), "system = [").unwrap();
         let e = load(&home).err().unwrap();
         assert!(e.contains("bad.toml"), "{e}");
+    }
+
+    #[test]
+    fn system_md_overrides_common_and_per_role() {
+        let home = tmp("roles-system-md");
+        std::fs::create_dir_all(home.join("roles/lead")).unwrap();
+        std::fs::write(home.join("SYSTEM.md"), "Common system prompt.\n").unwrap();
+        std::fs::write(home.join("roles/lead/SYSTEM.md"), "Lead system prompt.\n").unwrap();
+        let l = load(&home).unwrap();
+        assert_eq!(
+            l.data[&RoleName("general".into())].system,
+            "Common system prompt."
+        );
+        assert_eq!(
+            l.data[&RoleName("lead".into())].system,
+            "Lead system prompt."
+        );
     }
 }

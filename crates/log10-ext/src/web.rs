@@ -134,7 +134,14 @@ impl Extension for Web {
     }
 
     fn groups(&self) -> Vec<(String, String)> {
-        vec![("web".into(), "Read web pages and search the web".into())]
+        // Said from the tools registered: no search provider, no promise of search.
+        let search = self.tools.iter().any(|t| t.spec().name == "web_search");
+        let what = if search {
+            "Read web pages and search the web"
+        } else {
+            "Read web pages"
+        };
+        vec![("web".into(), what.into())]
     }
 }
 
@@ -243,7 +250,7 @@ impl Tool for WebTool {
                 Err(e) => fail(e),
                 Ok(r) => Output {
                     labels: external.clone(),
-                    ..report(&r)
+                    ..report(&r, &url)
                 },
             }
         })
@@ -254,29 +261,64 @@ impl Tool for WebTool {
     }
 }
 
-/// What the model reads of an answer.
-fn report(r: &Fetched) -> Output {
+/// The body as text in its charset: the `Content-Type` one, else (HTML) a `<meta charset>` near
+/// the top, else UTF-8; a BOM wins over both.
+fn decode(r: &Fetched, html: bool) -> String {
+    let label = |s: &str| {
+        let l = s.to_ascii_lowercase();
+        let at = l.find("charset=")? + 8;
+        let v = l.get(at..)?.trim_start_matches(['"', '\'']);
+        let end = v
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "-_.:".contains(c)))
+            .unwrap_or(v.len());
+        encoding_rs::Encoding::for_label(v.get(..end)?.as_bytes())
+    };
+    let head = || String::from_utf8_lossy(r.body.get(..1024).unwrap_or(&r.body)).into_owned();
+    let enc = label(&r.content_type)
+        .or_else(|| html.then(head).and_then(|h| label(&h)))
+        .unwrap_or(encoding_rs::UTF_8);
+    enc.decode(&r.body).0.into_owned()
+}
+
+/// What the model reads of an answer to a request for `url`.
+fn report(r: &Fetched, url: &str) -> Output {
+    let base = url::Url::parse(url).ok();
     if let Some(to) = &r.location
         && (300..400).contains(&r.status)
     {
+        // A relative Location is resolved, so the model is given a url it can fetch.
+        let to = base
+            .as_ref()
+            .and_then(|b| b.join(to).ok())
+            .map_or_else(|| to.clone(), String::from);
         return Output::ok(format!(
             "redirect ({}) to {to}: call web_fetch with that url if you want it (another host is another request)",
             r.status
         ));
     }
     let ty = r.content_type.to_ascii_lowercase();
-    let textual = ty.is_empty()
+    // No type at all: text unless it has NUL bytes (an untyped binary).
+    let textual = (ty.is_empty() && !r.body.iter().take(8192).any(|b| *b == 0))
         || ["text/", "json", "xml", "javascript"]
             .iter()
             .any(|t| ty.contains(t));
     let body = if !textual {
-        format!("[{} bytes of {} not shown]", r.body.len(), r.content_type)
+        format!(
+            "[{} bytes of {} not shown]",
+            r.body.len(),
+            if r.content_type.is_empty() {
+                "binary data"
+            } else {
+                &r.content_type
+            }
+        )
     } else {
-        let t = String::from_utf8_lossy(&r.body);
-        let t = if ty.contains("html") {
-            html_text(&t)
+        let html = ty.contains("html");
+        let t = decode(r, html);
+        let t = if html {
+            html_text(&t, base.as_ref())
         } else {
-            t.into_owned()
+            t
         };
         if r.truncated {
             format!("{t}\n[the page was cut at {} bytes]", r.body.len())
@@ -291,8 +333,9 @@ fn report(r: &Fetched) -> Output {
     }
 }
 
-/// The `href` of an `<a ...>` tag, unless it goes nowhere (`#…`, `javascript:`).
-fn href(tag: &str) -> Option<String> {
+/// The `href` of an `<a ...>` tag, unless it goes nowhere (`#…`, `javascript:`), resolved
+/// against the page's `base` so the model can fetch it.
+fn href(tag: &str, base: Option<&url::Url>) -> Option<String> {
     let at = tag.to_ascii_lowercase().find("href=")? + 5;
     let rest = tag.get(at..)?;
     let v = match rest.chars().next()? {
@@ -301,18 +344,67 @@ fn href(tag: &str) -> Option<String> {
     };
     let keep =
         !v.is_empty() && !v.starts_with('#') && !v.to_ascii_lowercase().starts_with("javascript:");
-    keep.then(|| v.to_owned())
+    if !keep {
+        return None;
+    }
+    let v = entities(v);
+    Some(base.and_then(|b| b.join(&v).ok()).map_or(v, String::from))
 }
 
-/// Text of an HTML page: no scripts, styles or tags, common entities decoded, blank runs folded.
-/// A link keeps its target after its text, ` (url)`, so the model can follow it (S7).
-fn html_text(h: &str) -> String {
+/// The named entities pages use most, and numeric ones (`&#8217;`, `&#x27;`).
+fn entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(rest.get(..at).unwrap_or_default());
+        rest = rest.get(at..).unwrap_or_default();
+        let end = rest.get(..12).unwrap_or(rest).find(';');
+        let name = end.and_then(|e| rest.get(1..e));
+        let c = name.and_then(|n| match n {
+            "nbsp" => Some(' '),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "amp" => Some('&'),
+            _ => {
+                let num = n.strip_prefix('#')?;
+                let v = match num.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                    None => num.parse().ok()?,
+                };
+                char::from_u32(v)
+            }
+        });
+        match (c, end) {
+            (Some(c), Some(e)) => {
+                out.push(c);
+                rest = rest.get(e + 1..).unwrap_or_default();
+            }
+            _ => {
+                out.push('&');
+                rest = rest.get(1..).unwrap_or_default();
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Text of an HTML page: no scripts, styles or tags, entities decoded, blank runs folded.
+/// A link keeps its target after its text, ` (url)`, so the model can follow it (S7). A `<`
+/// that starts no tag (`a < b`) is text.
+fn html_text(h: &str, base: Option<&url::Url>) -> String {
     let mut out = String::with_capacity(h.len() / 2);
     let lower = h.to_ascii_lowercase();
     let (mut i, bytes) = (0, h.as_bytes());
     let mut link: Option<String> = None;
     while i < bytes.len() {
-        if bytes.get(i) == Some(&b'<') {
+        let tag_start = bytes.get(i) == Some(&b'<')
+            && bytes
+                .get(i + 1)
+                .is_some_and(|c| c.is_ascii_alphabetic() || b"/!?".contains(c));
+        if tag_start {
             let rest = lower.get(i..).unwrap_or_default();
             let skip = ["script", "style"]
                 .iter()
@@ -326,8 +418,10 @@ fn html_text(h: &str) -> String {
             match end {
                 Some(e) => {
                     let tag = h.get(i..=i + e).unwrap_or_default();
-                    if rest.starts_with("<a ") {
-                        link = href(tag);
+                    if rest.starts_with("<a")
+                        && rest.as_bytes().get(2).is_some_and(u8::is_ascii_whitespace)
+                    {
+                        link = href(tag, base);
                     } else if rest.starts_with("</a")
                         && let Some(u) = link.take()
                     {
@@ -336,6 +430,7 @@ fn html_text(h: &str) -> String {
                     i += e + 1;
                     out.push(' ');
                 }
+                // An unclosed script or style hides the rest; a cut-off tag is dropped.
                 None => break,
             }
         } else {
@@ -344,13 +439,7 @@ fn html_text(h: &str) -> String {
             i += c.len_utf8();
         }
     }
-    let out = out
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
+    let out = entities(&out);
     let lines: Vec<&str> = out
         .lines()
         .map(str::trim)
@@ -458,7 +547,6 @@ mod tests {
             rules: vec![],
             budget: Budget {
                 tokens: u64::MAX,
-                cost_micros: u64::MAX,
                 deadline_ms: None,
                 agents: u32::MAX,
                 concurrency: u32::MAX,
@@ -530,6 +618,28 @@ mod tests {
         assert!(o.model.starts_with("[2 bytes of image/png"));
     }
 
+    /// The group's description names only the tools registered: no provider, no search claim.
+    #[test]
+    fn the_group_description_follows_the_registered_tools() {
+        let fake = || {
+            Rc::new(Fake {
+                seen: RefCell::default(),
+                reply: page(200, "", ""),
+            }) as Rc<dyn Fetch>
+        };
+        let said = |files: &[(&str, &str)]| {
+            extension(Rc::new(FakeHome::new(files)), fake()).groups()[0]
+                .1
+                .clone()
+        };
+        assert_eq!(said(&[]), "Read web pages");
+        let cfg = "[search]\nurl = \"https://api.search.example/q?q={query}\"\n";
+        assert_eq!(
+            said(&[("web.toml", cfg)]),
+            "Read web pages and search the web"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn search_has_no_default_provider_and_uses_the_configured_one() {
         // S7: without a provider there is no search tool to call.
@@ -569,11 +679,125 @@ mod tests {
     fn links_keep_their_url() {
         let t = html_text(
             "<p>See <a class=x href=\"https://a.example/doc?x=1&amp;y=2\">the docs</a> and <a href='#top'>top</a>.</p>",
+            None,
         );
         assert!(
             t.contains("the docs (https://a.example/doc?x=1&y=2)"),
             "{t}"
         );
         assert!(t.contains("top") && !t.contains("#top"), "{t}");
+    }
+
+    async fn fetch_with(reply: Fetched, url: &str) -> Output {
+        let (t, _) = tools(&[], reply);
+        run(&named(&t, "web_fetch"), json!({"url": url})).await
+    }
+
+    /// A relative `Location` is resolved against the url asked for, so the model can follow it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_relative_redirect_names_an_absolute_url() {
+        for (loc, want) in [
+            ("/login?next=%2F", "https://a.example/login?next=%2F"),
+            ("../up", "https://a.example/up"),
+            ("//cdn.example/x", "https://cdn.example/x"),
+            ("http://b.example/", "http://b.example/"),
+        ] {
+            let mut r = page(302, "", "");
+            r.location = Some(loc.into());
+            let o = fetch_with(r, "https://a.example/docs/page").await;
+            assert!(
+                o.model.starts_with(&format!("redirect (302) to {want}:")),
+                "{loc}: {}",
+                o.model
+            );
+        }
+        // A 3xx without a Location is a plain answer, not a redirect.
+        let o = fetch_with(page(304, "text/plain", ""), "https://a.example/").await;
+        assert!(o.model.starts_with("error: HTTP 304"), "{}", o.model);
+    }
+
+    /// A page in Shift_JIS (common in Japan) or Latin-1 is decoded, not turned into U+FFFD.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_is_decoded_in_its_declared_charset() {
+        let sjis = b"\x93\xfa\x96\x7b\x8c\xea".to_vec(); // 日本語
+        let mut r = page(200, "text/plain; charset=Shift_JIS", "");
+        r.body.clone_from(&sjis);
+        assert_eq!(fetch_with(r, "https://a.example/").await.model, "日本語");
+        let mut r = page(200, "text/html", "");
+        r.body = [
+            b"<html><head><meta charset=\"shift_jis\"></head><body><p>".to_vec(),
+            sjis,
+            b"</p></body></html>".to_vec(),
+        ]
+        .concat();
+        assert_eq!(fetch_with(r, "https://a.example/").await.model, "日本語");
+        let mut r = page(200, "text/plain;charset=\"ISO-8859-1\"", "");
+        r.body = b"caf\xe9".to_vec();
+        assert_eq!(fetch_with(r, "https://a.example/").await.model, "café");
+        // A BOM wins; an unknown label falls back to UTF-8.
+        let mut r = page(200, "text/plain; charset=bogus", "");
+        r.body = "\u{feff}ok ü".as_bytes().to_vec();
+        assert_eq!(fetch_with(r, "https://a.example/").await.model, "ok ü");
+    }
+
+    /// No content type and NUL bytes: binary, not mojibake.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_untyped_binary_is_not_shown_as_text() {
+        let mut r = page(200, "", "");
+        r.body = vec![0x7f, b'E', b'L', b'F', 0, 0, 1];
+        let o = fetch_with(r, "https://a.example/").await;
+        assert_eq!(o.model, "[7 bytes of binary data not shown]");
+        let o = fetch_with(page(200, "", "plain words"), "https://a.example/").await;
+        assert_eq!(o.model, "plain words");
+    }
+
+    /// A `<` that starts no tag is text, and the rest of the page is not lost after it.
+    #[test]
+    fn a_lone_less_than_is_text() {
+        let t = html_text("<p>if a < b then</p><p>more</p>", None);
+        assert!(t.contains("if a < b then") && t.ends_with("more"), "{t}");
+        let t = html_text("<p>x</p> 3 <= 4 and no tag after", None);
+        assert!(t.contains("3 <= 4 and no tag after"), "{t}");
+    }
+
+    /// Relative links come out absolute; `<a` followed by a newline is still a link; numeric
+    /// entities are decoded.
+    #[test]
+    fn links_are_absolute_and_entities_decoded() {
+        let base = url::Url::parse("https://docs.example/guide/intro.html").ok();
+        let t = html_text(
+            "<a\nhref=\"setup.html\">Setup</a> <a href=/api>API</a> it&#8217;s &#x41;&amp;&lt;b&gt; &bogus; & x",
+            base.as_ref(),
+        );
+        assert!(
+            t.contains("Setup (https://docs.example/guide/setup.html)"),
+            "{t}"
+        );
+        assert!(t.contains("API (https://docs.example/api)"), "{t}");
+        assert!(t.contains("it\u{2019}s A&<b> &bogus; & x"), "{t}");
+    }
+
+    /// Script bodies with `<` and `>` inside never leak, uppercase tags included.
+    #[test]
+    fn scripts_and_styles_vanish_in_any_case() {
+        let t = html_text(
+            "<SCRIPT>if (a<b && c>d) alert('x')</SCRIPT><Style>p>a{}</Style><P>kept</P>",
+            None,
+        );
+        assert_eq!(t, "kept");
+    }
+
+    /// A page cut at the read limit says so, and a cut in the middle of a character is harmless.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cut_page_says_so() {
+        let mut r = page(200, "text/plain", "");
+        r.body = "あい".as_bytes()[..4].to_vec();
+        r.truncated = true;
+        let o = fetch_with(r, "https://a.example/").await;
+        assert!(
+            o.model.starts_with('あ') && o.model.ends_with("[the page was cut at 4 bytes]"),
+            "{}",
+            o.model
+        );
     }
 }

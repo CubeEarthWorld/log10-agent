@@ -1,14 +1,11 @@
 //! What the page may touch on disk (ui.md §5 "設定", "ビューア"). Settings pages edit the very
 //! files the Host reads, so an edit here equals the same edit in an editor; every write of one goes
-//! through a confirmation (a nonce, 500 ms, once), like a card. The page may also read workspace
-//! files for the viewer, list the stored sessions and open http(s) links.
-use crate::gate::MIN_SHOWN;
+//! through a confirmation (a nonce, once), like a card. The page may also read workspace files for
+//! the viewer, list the stored sessions and open http(s) links.
 use crate::state::write_atomic;
 use log10_ui::msg::{FILE_LIMIT, FileRef, SessionMeta};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
-
 /// The screen's own data file: theme, keys, language, named layouts.
 pub(crate) const GUI_FILE: &str = "gui.json";
 
@@ -32,12 +29,12 @@ fn home_file(p: &str, write: bool) -> bool {
         Some(
             [
                 "config.json" | "settings.json" | "providers.toml" | "models.toml" | "AGENTS.md"
-                | "theme.css",
+                | "SYSTEM.md" | "theme.css",
             ],
         ) => true,
         Some(["gui.json"]) => true,
         Some(["roles", f]) => f.ends_with(".toml"),
-        Some(["roles", _, "AGENTS.md"]) => true,
+        Some(["roles", _, "AGENTS.md" | "SYSTEM.md"]) => true,
         Some(["lang", f]) => f.ends_with(".json"),
         // A key is written once and never read back.
         Some(["keys", _]) => write,
@@ -93,14 +90,20 @@ pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-/// Writes whole text; a `.json` file must parse first (the Host would refuse it anyway).
+/// Writes whole text; an empty non-JSON file removes the override so the built-in default takes effect.
 pub(crate) fn write(path: &Path, text: &str) -> Result<(), String> {
     if text.len() > FILE_LIMIT {
         return Err("ファイルが大きすぎます".into());
     }
-    if path.extension().is_some_and(|e| e == "json")
-        && serde_json::from_str::<serde_json::Value>(text).is_err()
-    {
+    let is_json = path.extension().is_some_and(|e| e == "json");
+    if !is_json && text.trim().is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    if is_json && serde_json::from_str::<serde_json::Value>(text).is_err() {
         return Err("JSON として読めません".into());
     }
     if let Some(dir) = path.parent() {
@@ -113,9 +116,7 @@ struct Pending {
     file: FileRef,
     path: PathBuf,
     text: String,
-    shown: Instant,
 }
-
 /// Proposed settings writes waiting for their confirmation.
 #[derive(Default)]
 pub(crate) struct Writes {
@@ -124,13 +125,7 @@ pub(crate) struct Writes {
 }
 
 impl Writes {
-    pub(crate) fn propose(
-        &mut self,
-        file: FileRef,
-        path: PathBuf,
-        text: String,
-        now: Instant,
-    ) -> String {
+    pub(crate) fn propose(&mut self, file: FileRef, path: PathBuf, text: String) -> String {
         // One pending write per file: a newer proposal replaces the older one.
         self.pending.retain(|_, p| p.file != file);
         self.n += 1;
@@ -141,21 +136,13 @@ impl Writes {
                 file,
                 path,
                 text,
-                shown: now,
             },
         );
         nonce
     }
 
-    /// Writes a confirmed proposal (once, and not before it was shown 500 ms).
-    pub(crate) fn commit(&mut self, nonce: &str, now: Instant) -> Result<FileRef, String> {
-        let p = self
-            .pending
-            .get(nonce)
-            .ok_or("この変更は、もう確定できません")?;
-        if now.saturating_duration_since(p.shown) < MIN_SHOWN {
-            return Err("変更が出てから 0.5 秒は確定できません".into());
-        }
+    /// Writes a confirmed proposal (once per nonce).
+    pub(crate) fn commit(&mut self, nonce: &str) -> Result<FileRef, String> {
         let p = self
             .pending
             .remove(nonce)
@@ -202,6 +189,7 @@ fn session_summary(path: &Path) -> (String, String) {
             ws = w.to_owned();
         }
         if title.is_empty()
+            && entry_v.get("said").is_some()
             && let Ok(log10_proto::Entry::Said {
                 speaker: log10_proto::Speaker::Operator { .. } | log10_proto::Speaker::Party { .. },
                 parts,
@@ -218,6 +206,9 @@ fn session_summary(path: &Path) -> (String, String) {
                 }
             }
         }
+        if !ws.is_empty() && !title.is_empty() {
+            break;
+        }
     }
     if title.is_empty() {
         title = head_title;
@@ -230,7 +221,7 @@ pub(crate) fn sessions(home: &Path) -> Vec<SessionMeta> {
     let Ok(dir) = std::fs::read_dir(home.join("store").join("sessions")) else {
         return Vec::new();
     };
-    let mut list: Vec<SessionMeta> = dir
+    let mut raw: Vec<(String, u64, PathBuf)> = dir
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -241,18 +232,22 @@ pub(crate) fn sessions(home: &Path) -> Vec<SessionMeta> {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
-            let (workspace, title) = session_summary(&e.path());
-            Some(SessionMeta {
+            Some((id, modified, e.path()))
+        })
+        .collect();
+    raw.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
+    raw.truncate(500);
+    raw.into_iter()
+        .map(|(id, modified, path)| {
+            let (workspace, title) = session_summary(&path);
+            SessionMeta {
                 id,
                 modified,
                 workspace,
                 title,
-            })
+            }
         })
-        .collect();
-    list.sort_by_key(|s| std::cmp::Reverse(s.modified));
-    list.truncate(500);
-    list
+        .collect()
 }
 
 /// Opens an http(s) URL in the default browser. Anything else is refused.
@@ -382,8 +377,10 @@ mod tests {
         let ok = |p: &str, w| resolve(&FileRef::Home(p.into()), home, w).is_ok();
         assert!(
             ok("settings.json", true)
+                && ok("SYSTEM.md", true)
                 && ok("roles/code.toml", false)
                 && ok("roles/lead/AGENTS.md", true)
+                && ok("roles/lead/SYSTEM.md", true)
         );
         assert!(
             ok("keys/main", true) && !ok("keys/main", false),
@@ -427,15 +424,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("log10-writes-{}", std::process::id()));
         let path = dir.join("settings.json");
         let mut w = Writes::default();
-        let t0 = Instant::now();
         let f = FileRef::Home("settings.json".into());
-        let n = w.propose(f.clone(), path.clone(), "{\"rules\":[]}".into(), t0);
-        assert!(w.commit(&n, t0).is_err(), "too early");
-        assert_eq!(w.commit(&n, t0 + MIN_SHOWN), Ok(f.clone()));
-        assert!(w.commit(&n, t0 + MIN_SHOWN).is_err(), "once");
+        let n = w.propose(f.clone(), path.clone(), "{\"rules\":[]}".into());
+        assert_eq!(w.commit(&n), Ok(f.clone()));
+        assert!(w.commit(&n).is_err(), "once");
         assert_eq!(read(&path).unwrap().as_deref(), Some("{\"rules\":[]}"));
-        let bad = w.propose(f, path.clone(), "{not json".into(), t0);
-        assert!(w.commit(&bad, t0 + MIN_SHOWN).is_err());
+        let bad = w.propose(f, path.clone(), "{not json".into());
+        assert!(w.commit(&bad).is_err());
+        // Restoring a non-JSON file to default (empty text) removes the override file.
+        let sys_path = dir.join("SYSTEM.md");
+        let sys_ref = FileRef::Home("SYSTEM.md".into());
+        let n_sys = w.propose(sys_ref.clone(), sys_path.clone(), "custom".into());
+        assert_eq!(w.commit(&n_sys), Ok(sys_ref.clone()));
+        assert_eq!(read(&sys_path).unwrap().as_deref(), Some("custom"));
+        let n_clear = w.propose(sys_ref.clone(), sys_path.clone(), "   \n".into());
+        assert_eq!(w.commit(&n_clear), Ok(sys_ref));
+        assert_eq!(read(&sys_path).unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
         assert!(open_url("javascript:alert(1)").is_err());
         assert!(open_url("https://a b").is_err());
@@ -504,5 +508,41 @@ mod tests {
             })
             .collect();
         assert_eq!(names, ["alpha", "beta"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench() {
+        use std::hint::black_box;
+        use std::io::Write;
+        use std::time::Instant;
+        let dir = std::env::temp_dir().join(format!("log10-gui-perf-{}", std::process::id()));
+        let sess = dir.join("store").join("sessions");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&sess).ok();
+        let line_ws = r#"{"e":{"admin":{"config":{"workspace":"C:/proj"}}},"h":"00"}"#;
+        let line_turn = r#"{"e":{"turn":{"text":"working","reasoning":[],"calls":[],"usage":{"input":0,"output":0,"cache_read":0,"cache_write":0},"model":"m"}},"h":"01"}"#;
+        let line_said = r#"{"e":{"said":{"speaker":{"operator":{"id":"o","role":"owner"}},"parts":[{"text":"Fix layout"}],"labels":[]}},"h":"02"}"#;
+        let mut body = String::new();
+        body.push_str(line_ws);
+        body.push('\n');
+        for _ in 0..30 {
+            body.push_str(line_turn);
+            body.push('\n');
+        }
+        body.push_str(line_said);
+        body.push('\n');
+        for i in 0..600 {
+            std::fs::write(sess.join(format!("s{i:04}.jsonl")), &body).ok();
+        }
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            let list = sessions(&dir);
+            black_box(list.len());
+        }
+        let sessions_us = t0.elapsed().as_micros();
+        std::fs::remove_dir_all(&dir).ok();
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "gui_sessions_600_files (3x)        {sessions_us:>8} us").ok();
     }
 }

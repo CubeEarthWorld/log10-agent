@@ -1,6 +1,6 @@
 # PROGRESS
 
-更新: 2026-11-18 20:15 JST（入れ子 `tool` のラベルの引き継ぎと Lean の同期） / 担当: opencode-go/deepseek-v4.1-flash
+更新: 2026-11-22 04:07 JST（`kernel_log_verify`・`cell_read_10mb_limit50` の後退修正と再計測・バイナリ更新） / 担当: Antigravity + opencode-go/glm-5.3
 このファイルは未完了の作業だけを持つ。検証まで完了した項目は載せない。
 
 ## 未着手（依存順）
@@ -24,10 +24,15 @@
 - [ ] **E6 残り** 未: peer タスクは計画に入らず spawn の中で同期に走る（after・write 不可）、cancel 未対応、本体は peers をまだ登録しない。
 
 - [ ] **E7 残り** 未: 本体での `serve`/`restore` の配線、索引は永続化しない（Host 起動ごとに初回で読む）。
-- [ ] **E8 残り** 未: 提案の承認待ちの間その回は止まる（ブリーフの proposals は待ち件数）、`resume` は全回のログを1回読む、Lean の `Model/Brief.lean` のコメントは旧パスのまま（証明ループ中なので未編集）、本体での `Lead::serve` の配線。
+- [ ] **E8 残り** 未: 提案の承認待ちの間その回は止まる（ブリーフの proposals は待ち件数）、`resume` は全回のログを1回読む、Why3 の `model/brief.mlw` のコメントは旧パスのまま（証明ループ中なので未編集）、本体での `Lead::serve` の配線。
 - [ ] **E5・E9–E11** mcp / media / web / memory・notify。`--tools`/`--mcp`フラグはE4/E5の実装時に復活（設計によりT1では削除）。
   - 未対応（ワイヤに無い）: モデルの一覧の問い合わせ（手元の models 表で代用）、人による道具の実行（Hidden の Operator 道具 `branch`/`compact` を呼ぶ命令が無い）、`Groups` は socket に流れないので「同時」は出ない、モード「自動」（proto の Mode は3つ）、`!` shell。経過時間は再描画の時だけ進む（周期の時計を持たない）。Windows Terminal 本体と Linux の端末での手の確認、日本語 IME での手の確認は未実施。
-- [ ] **G 残り**: (a) 本物の日本語 IME での手の試験。(b) 実際のモデルでの画面の通し試験（今は CLI が別の作業の途中で作れず、未実施。関門・置き場・行の組み立ては単体試験、画面は模擬の話題をブラウザに流して確認）。(c) Host 側に無いもの: 結果の本文（blob）の取得、1ファイルを戻す、作戦の一時停止・停止と予算、通知の話題、全履歴の検索、指揮からの指示の提案、拡張の追加・削除 — 画面は押せない札で置いてある。(d) 会話は全項目を DOM に持つ（画面外は `content-visibility`）。(e) 添付はファイル選択・ドロップ・貼り付けから `Put` で送る（F4 途中、wasm を作り直していないので殻に入っている画面は古い）。(f) 実行中の点の明滅は canvas では止まったまま（一覧の点は明滅する）。(g) `build-ui.ps1` は Windows 用だけ。(h) 殻は試験を除いて 1,353 行、試験込みで 1,723 行（G1 の 1,600 行は試験を除いた数で満たす）。(i) wasm 1.1MB、リリースの `log10-gui.exe` 2.7MB。
+- [ ] **G 残り**: (a) 本物の日本語 IME での手の試験。(b) 実際のモデルでの画面の通し試験。(c) Host 側に無いもの: 結果の本文（blob）の取得、1ファイルを戻す、作戦の一時停止・停止と予算、通知の話題、全履歴の検索、指揮からの指示の提案、拡張の追加・削除 — 画面は押せない札で置いてある。(d) 会話は全項目を DOM に持つ（画面外は `content-visibility`）。(e) 添付はファイル選択・ドロップ・貼り付けから `Put` で送る（WASM `1.34 MB`・`log10-gui.exe` `4.61 MB` に再ビルド済み、Escape でピッカー閉鎖・部分文の `Signal<String>` 分離・`blur`/`submit` 時保存は組み込みブラウザで確認）。(f) 実行中の点の明滅は canvas では止まったまま（一覧の点は明滅する）。(g) `build-ui.ps1` は Windows 用だけ。(h) `Escape` 押下直後のフレームで閉じたピッカーが一瞬残像描画される視覚的ラグと、設定/検索モーダル操作の実時間バラつきは未解析。
+- [ ] **最適化・安全監査の残り（2026-11-22）**:
+  - Why3（`spec/why3/model/`、`scripts/why3-prove.sh`）: 30 件中 23 件が証明済み（cvc5、z3 は予備、`axiom`・`admit` なし）。未証明は 7 件: `nested_labels_tighten_next`・`outside_allow_needs_rule`（`lemmas_decide` の判定単調性の補題がタイムアウト）、`budget_never_exceeded`・`starts_within_budget`（sched の step 不変条件の移植が未完）、`layer_single_pass_equiv`（単一パスと複数パスの fold の同値）、`sched_complete_no_new_orphans`（`cancel_orphans` の不変条件）、`project_resultsFor_equiv`（tail の帰納）。
+  - 外の口への `Grant` 値渡し（独立監査 §2b）: `log10-desktop`（`Helper::call` / `execute_local`）、`log10-ext/src/a2a.rs`（`Peers::ask`）、`log10-ext/src/mcp.rs`（stdio `McpTool` / `Approve`）、`commands` が未徹底。
+  - 並列 `batch::plan` 下での `Live::relayed` / `Live::in_nested` 分離（独立監査 §2d）: `bash` 実行中に別ツールが先に終わると `relayed` を取り合い得るためタスク単位化が必要。
+  - `RoleData::cell.{hidden, labelled}` の `Mandate::view` への配線、および Why3 モデルへの `*.` / `host_forms` / `Verdict::join_with` / `DisjointRoles` 反映。
 - [ ] **GUI/CLI の実機確認（2026-11-17 の修正分）** 単体・通し試験は通った: 道具ごとの打ち切り（`Tool::deadline`、既定600秒、bash 1860秒、agents・前面はなし）、取り消し後5秒の猶予で道具を手放す、固定部の上限は遅延の道具を数えない（技能やMCPを入れると general が起動できなかった）、TUI は取り消しから30秒で画面を解放、GUI は止めるの2回目で解放・実行中の表示は流れている文でも立つ・再接続で送信待ちを送る。未: Computer Use での GUI の手の確認（Enter で待ち・Ctrl+Enter で割り込み・待ちの割り込み/編集/取り消し・止める）と実モデルでの通し。GUI は OS セルだけを使うので、作業場所は先に `log10 trust <フォルダ>`（cargo などは `--toolchain`）が要る。
 - [ ] **X1–X4** ブラウザ・コンピュータ制御（X2 Servo試作は未着手）。
 - [ ] **B1残り**: (a) 「同時に動いた組の数」はイベントに出ない（Hostが宣言された触れ先から作る。`host.rs` の `calls`）。出すにはHost側で `Admin` か Result にグループ番号を足す必要がある（host担当）。現状は1応答あたりの呼び出し数だけ（`log10-bench coding` の "calls per response" 表、`--tasks t6` が独立読み取り4つの課題）。(b) 全機能スモーク: `crates/log10/tests/tools.rs` が模擬の openai-chat 端点で実バイナリの `log10 exec --cell host` を動かし、write・read（ファイルとフォルダ）・glob・grep・edit・bash・場の技能・プラグインの技能の Result を確かめる。残り: 同じ台本に agents・mcp・schedule・recall を足す、ログの鎖とdigestとRSS。1,000体の指揮・1,000回のブリーフもE2/E8待ち。

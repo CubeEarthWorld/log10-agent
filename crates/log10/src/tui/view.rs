@@ -282,11 +282,17 @@ fn status(app: &App, now: Instant) -> Line {
     l.add(" · ", ink(Ink::Dim));
     l.add("囲いなし", ink(Ink::Red));
     l.add(&format!(" · {} · {}", app.model, app.place), ink(Ink::Dim));
+    if let Some(g) = &app.goal {
+        l.add(&format!(" · 目標: {g}"), Sty::default());
+    }
     let mut right = Vec::new();
     if let Some(p) = app.context_pct() {
         right.push(format!("文脈 {p}%"));
     }
-    right.push(format!("${:.2}", app.cost_micros as f64 / 1e6));
+    right.push(match &app.stats {
+        Some(s) => super::app::money(s.total.cost_micros),
+        None => format!("${:.2}", app.cost_micros as f64 / 1e6),
+    });
     if let Some(s) = app.turn_started {
         let secs = now.saturating_duration_since(s).as_secs();
         let word = if app.cancelling {
@@ -321,8 +327,30 @@ pub fn live(app: &App, w: usize, h: usize, now: Instant) -> Live {
     let mut top: Vec<Vec<Cell>> = Vec::new();
     let tail = app.streaming();
     if !tail.trim().is_empty() {
-        let rows: Vec<_> = md::render(tail).iter().flat_map(|l| layout(l, w)).collect();
         let keep = (h / 3).max(3);
+        let want = keep * 4;
+        let slice_start = tail
+            .rmatch_indices('\n')
+            .nth(want)
+            .map_or(0, |(i, _)| i + 1);
+        let rendered = if slice_start == 0 {
+            md::render(tail)
+        } else {
+            let prefix = tail.get(..slice_start).unwrap_or_default();
+            let in_fence = prefix
+                .lines()
+                .filter(|l| l.trim_start().starts_with("```"))
+                .count()
+                % 2
+                == 1;
+            let sub = tail.get(slice_start..).unwrap_or_default();
+            if in_fence {
+                md::render(&format!("```\n{sub}"))
+            } else {
+                md::render(sub)
+            }
+        };
+        let rows: Vec<_> = rendered.iter().flat_map(|l| layout(l, w)).collect();
         top.extend(rows.into_iter().rev().take(keep).rev());
     }
     let mut lines = Vec::new();

@@ -4,6 +4,8 @@
 //! `encode` is the only request builder (compaction goes through it too); `Decoder` turns an SSE
 //! byte stream into `Event`s; `HttpModel` ties them to one HTTP/1.1 connection per request.
 
+#[cfg(test)]
+mod edge_tests;
 mod encode;
 mod http;
 mod retry;
@@ -206,7 +208,7 @@ impl fmt::Debug for Provider {
 
 /// Looks up the body of a blob a `Request` refers to. Synchronous: the caller loads the bodies
 /// from the `Store` first (`missing(req, &|_| None)` lists the references).
-pub type Resolve<'a> = &'a dyn Fn(&Blob) -> Option<Vec<u8>>;
+pub type Resolve<'a> = &'a (dyn Fn(&Blob) -> Option<&'a [u8]> + 'a);
 
 /// The real `Model`: encodes with `encode`, posts over HTTP/1.1 (TLS via rustls + RustCrypto) and
 /// decodes the SSE answer. It holds no blob bodies. One connection is kept and reused for the

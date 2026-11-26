@@ -1,0 +1,55 @@
+(* Equivalence proofs for new kernel optimizations (short-circuiting and zero-alloc paths).
+   Not frozen. *)
+
+module LemmasOpt
+
+  use int.Int
+  use list.List
+  use list.Append
+  use list.FoldLeft
+  use option.Option
+  use core.Core
+  use lemmas_core.LemmasCore
+  use lemmas_decide.LemmasDecide
+
+  (* Opt A: When decision reaches DenyD before step 6 (tightening rules), step 6 and finish
+     always produce DenyD regardless of tightening rules or roles. *)
+  let rec lemma step6_deny_stays_deny (tight: list rule) (d: decision)
+    requires { d = DenyD }
+    ensures { fold_left (fun a r -> decision_join a (permit_to_decision r.value)) d tight = DenyD }
+    variant { tight }
+  = match tight with
+    | Nil -> ()
+    | Cons r rest ->
+      assert { decision_join DenyD (permit_to_decision r.value) = DenyD };
+      step6_deny_stays_deny rest DenyD
+    end
+
+  lemma finish_deny_ignores_roles:
+    forall roles: option (list int), fl: bool.
+      (finish DenyD roles fl).dec = DenyD
+
+  (* Opt B: In step 3 (developer -> operator -> answers), if `answers` produces `Some (v, w)`,
+     the `operator` layer is completely overwritten and need not be evaluated. *)
+  function apply_layer (o: option (permit, list rule)) (cur: (permit, list rule)) : (permit, list rule) =
+    match o with
+    | None -> cur
+    | Some x -> x
+    end
+
+  lemma step3_answers_overwrites_operator:
+    forall cur op: (permit, list rule), ans: option (permit, list rule).
+      ans <> None ->
+      apply_layer ans (apply_layer (Some op) cur) = apply_layer ans cur
+
+  (* Opt C: Folding `roles_of` over `win` in `layer` is equivalent to maintaining `roles`
+     directly in the single-pass accumulator when `win` is not needed (e.g. `decide_decision`). *)
+  lemma mfold_singleton:
+    forall acc: option (list int), r: rule.
+      mfold acc (Cons r Nil) = meet acc (roles_of r)
+
+  lemma mfold_snoc:
+    forall acc: option (list int), w: list rule, r: rule.
+      mfold acc (w ++ Cons r Nil) = meet (mfold acc w) (roles_of r)
+
+end

@@ -85,31 +85,61 @@ pub fn project(entries: &[Entry], cfg: &Cfg) -> Request {
         .iter()
         .rposition(|e| matches!(e, Entry::Fold { .. }))
         .unwrap_or(0);
-    let mut tail = entries.get(start..).unwrap_or_default();
-    // The first entry (the Host's `<env>` Said) survives compaction as message 0.
+    let tail = entries.get(start..).unwrap_or_default();
+    // The first entry (the Host's `<env>` Said) survives compaction as message 0. Borrowed, not
+    // cloned: the pinned entry lives in `entries` itself, so an iterator chain is the same list.
     let pinned = match entries.first() {
         Some(e @ Entry::Said { .. }) if start > 0 => Some(e),
         _ => None,
     };
-    let owned: Vec<Entry>;
-    if let Some(p) = pinned {
-        owned = std::iter::once(p.clone())
-            .chain(tail.iter().cloned())
-            .collect();
-        tail = &owned;
+    let items = || pinned.into_iter().chain(tail.iter());
+    enum CallHits {
+        One {
+            idx: usize,
+            status: Outcome,
+            body: Blob,
+            used: bool,
+        },
+        Many {
+            cur: usize,
+            items: Vec<(usize, Outcome, Blob)>,
+        },
     }
-    let mut results: HashMap<&CallId, Vec<(usize, Outcome, Blob)>> = HashMap::new();
-    for (j, e) in tail.iter().enumerate() {
+    let mut results: HashMap<&CallId, CallHits> = HashMap::new();
+    for (j, e) in items().enumerate() {
         if let Entry::Result {
             call, status, body, ..
         } = e
         {
-            results.entry(call).or_default().push((j, *status, *body));
+            match results.get_mut(call) {
+                None => {
+                    results.insert(
+                        call,
+                        CallHits::One {
+                            idx: j,
+                            status: *status,
+                            body: *body,
+                            used: false,
+                        },
+                    );
+                }
+                Some(hit) => match hit {
+                    CallHits::One {
+                        idx,
+                        status: s0,
+                        body: b0,
+                        ..
+                    } => {
+                        let items = vec![(*idx, *s0, *b0), (j, *status, *body)];
+                        *hit = CallHits::Many { cur: 0, items };
+                    }
+                    CallHits::Many { items, .. } => items.push((j, *status, *body)),
+                },
+            }
         }
     }
-    let mut used = vec![false; tail.len()];
-    let mut messages = Vec::new();
-    for (i, e) in tail.iter().enumerate() {
+    let mut messages = Vec::with_capacity(tail.len() + usize::from(pinned.is_some()));
+    for (i, e) in items().enumerate() {
         match e {
             Entry::Said { speaker, parts, .. } => messages.push(said(speaker, parts)),
             Entry::Fold { summary } => messages.push(user(summary.clone())),
@@ -120,20 +150,40 @@ pub fn project(entries: &[Entry], cfg: &Cfg) -> Request {
                 ..
             } => {
                 // A call group is emitted whole or not at all; nothing after an incomplete group is emitted.
-                let mut tool = Vec::new();
+                let mut tool = Vec::with_capacity(calls.len());
                 for c in calls {
-                    let hit = results.get(&c.id).and_then(|v| {
-                        v.iter()
-                            .find(|(j, ..)| *j > i && !used.get(*j).copied().unwrap_or(true))
+                    let hit = results.get_mut(&c.id).and_then(|h| match h {
+                        CallHits::One {
+                            idx,
+                            status,
+                            body,
+                            used,
+                        } => {
+                            if !*used && *idx > i {
+                                *used = true;
+                                Some((*idx, *status, *body))
+                            } else {
+                                None
+                            }
+                        }
+                        CallHits::Many { cur, items } => {
+                            while let Some((j, ..)) = items.get(*cur)
+                                && *j <= i
+                            {
+                                *cur += 1;
+                            }
+                            let found = items.get(*cur).copied();
+                            if found.is_some() {
+                                *cur += 1;
+                            }
+                            found
+                        }
                     });
-                    let Some((j, status, body)) = hit else { break };
-                    if let Some(u) = used.get_mut(*j) {
-                        *u = true;
-                    }
+                    let Some((_, status, body)) = hit else { break };
                     tool.push(Part::Result {
                         call: c.id.clone(),
-                        status: *status,
-                        body: *body,
+                        status,
+                        body,
                     });
                 }
                 if tool.len() < calls.len() {
@@ -239,7 +289,7 @@ mod tests {
             }),
             prop::collection::vec(id.clone(), 0..3).prop_map(|ids| turn(&ids)),
             id.prop_map(|i| result(i, None)),
-            Just(Entry::Admin(Admin::Loaded { tools: vec![] })),
+            Just(Entry::Admin(Box::new(Admin::Loaded { tools: vec![] }))),
         ]
     }
 

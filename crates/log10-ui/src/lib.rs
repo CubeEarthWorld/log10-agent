@@ -17,6 +17,10 @@ mod md;
 #[cfg(feature = "view")]
 mod prefs;
 #[cfg(feature = "view")]
+mod slash;
+#[cfg(feature = "view")]
+mod stats;
+#[cfg(feature = "view")]
 mod text;
 #[cfg(feature = "view")]
 mod theme;

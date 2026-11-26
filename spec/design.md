@@ -501,10 +501,10 @@ You are the conductor. You do not do the work; you staff it. Turn the goal into 
 - 画面は Dioxus（Rust）が描く。旧版の `web/*.css` と `ui/`、`.mjs`（キー、ポインタ、動き、それぞれの試験）、`layout/` の分割木、`*_text.rs` の ja/en、`theme.rs` を引き継ぐ（2026-11-12 の改訂。「Rust は DOM を持たず素の `.mjs`」とした初版の決定を置き換える）。
 - Host との接続は `log10-proto` の1本だけにする。GUI が `log10 host --stdio` を自分の実行ファイルのあるフォルダから起動し（PATH は使わない）、Snapshot / Delta / Command を読み書きする。再接続は `subscribe(topic, from)`。
 - Markdown は Rust 側で固定の節点の木にしてから描く。webview は markup を解釈しない。
-- 承認の答えは殻が検査する：nonce、描画の ACK から数えた最短表示時間、1回限り。
+- 承認の答えは殻が検査する：nonce、1回限り。
 - 過負荷で終了しない。差分を捨てて取り直す。`exit`・`unreachable!`・`expect` は lint で禁じる。
 - 埋め込みブラウザと `browser` 機能は持たない（旧版から落とす）。
-- GUI が保存するのは `gui-state.json` だけにする。既定の home は `%LOCALAPPDATA%\log10-agent`（旧版の `%LOCALAPPDATA%\log10` には書かない）。
+- GUI が保存するのは `gui-state.json` だけにする。既定の home は `%LOCALAPPDATA%\log10`。旧版のデータは残さない（v2 が同じ名前を使う）。
 
 ### 3.11 汎用化と将来の用途
 
@@ -602,12 +602,12 @@ Front と Host の間の `log10-proto`（3.7）は、人の画面のためのプ
 | Rust の依存 | cargo-deny（導入済み）、cargo-machete | 脆弱性、ライセンス、禁止 crate、未使用の依存 |
 | `.mjs` | Biome | `eval` の禁止、未使用、整形 |
 | shell | shellcheck | 全スクリプト |
-| Lean | lakefile の `leanOptions` | 警告をエラーにする。`sorry` と公理の棚卸し |
+| Why3 | `scripts/why3-prove.sh` | 凍結したファイルのハッシュを確認し、未証明のゴールがあれば `--strict` で失敗する。`axiom`・`admit` を使わない |
 
 - 新しい crate は最初から全規則を deny にする。
 - 「過負荷で終了する」「`unreachable!` で落ちる」といったよくある欠陥は、`exit`・`unreachable`・`expect_used` が直接禁じる。
 
-## 5. Lean
+## 5. Why3
 
 基礎部分（kernel）ができてから行う。対象はカーネルの純関数で、不変条件は9つである。
 
@@ -624,13 +624,13 @@ Front と Host の間の `log10-proto`（3.7）は、人の画面のためのプ
 半自動化:
 
 - 命題（定理の文）は設計側が書いて凍結し、ハッシュの一覧で固定する。証明の担当は命題を弱められない。
-- スクリプトが `lake build` を走らせ、失敗した定理ごとに「ゴールとエラー」だけを DeepSeek V4.1 Flash（OpenCode Go）に渡す。まず `omega`・`simp`・`decide`・`aesop` を試し、通らないものだけを渡す。
-- 通るか上限回数に達するまで繰り返し、最後に `sorry` と公理の棚卸しを出す。`#print axioms` で `sorryAx` がないことを確かめる。
+- スクリプト（`scripts/why3-prove.sh`）が Docker の `log10-why3`（Why3・cvc5・z3）で全ゴールを走らせ、未証明のゴールごとに「ゴールとエラー」だけを DeepSeek V4.1 Flash（OpenCode Go）に渡す。`split_vc` で分割し、通らないものだけを渡す。
+- 通るか上限回数に達するまで繰り返し、最後に証明済み・未証明の棚卸しを出す。`--strict` は未証明が残る間 1 で終わる。`axiom`・`admit` を使わない。
 
 ## 6. 進め方
 
 作業の単位、担当、依存、受け入れ条件は [workplan.md](workplan.md) に置く。この表は段の概観だけを示す。
-計画と設計は Fable 5.2 がここまでで終え、以後の実装は Opus 5.5・Sonnet 5.5・Haiku 5.5 が行う。Lean の証明だけは DeepSeek V4.1 Flash が担当する。
+計画と設計は Fable 5.2 がここまでで終え、以後の実装は Opus 5.5・Sonnet 5.5・Haiku 5.5 が行う。Why3 の証明だけは DeepSeek V4.1 Flash が担当する。
 
 | 段 | 内容 | 担当 |
 | --- | --- | --- |
@@ -641,7 +641,7 @@ Front と Host の間の `log10-proto`（3.7）は、人の画面のためのプ
 | 4 | `log10` bin：`exec` と TUI。pi との比較を実測 | Sonnet |
 | 5 | 指揮：`spawn`、スケジューラ、きっかけ、注意の列 | Opus |
 | 6 | GUI：殻、view、フリート表示 | Opus |
-| 7 | Lean のモデルと半自動の証明 | 命題は Opus、証明は DeepSeek |
+| 7 | Why3 のモデルと半自動の証明 | 命題は Opus、証明は DeepSeek |
 
 ## 7. 採らない設計
 

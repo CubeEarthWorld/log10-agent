@@ -1,0 +1,47 @@
+(* Proof scaffolding for the mandate order: transitivity and the lineage. *)
+
+module LemmasMandate
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use core.Core
+  use option.Option
+  use lemmas_core.LemmasCore
+  use mandate.Mandate
+
+  (* all of `a`'s views' id lists are inside the lineage's, so `le` composes *)
+  goal deadline_le_trans: forall a b c: option int.
+    deadline_le a b -> deadline_le b c -> deadline_le a c
+
+  lemma labelled_le_trans: forall a b c: list (int, list int).
+    (forall pl. mem pl b -> exists qk. mem qk a /\ labelled_fst qk = labelled_fst pl
+        /\ subset (labelled_snd pl) (labelled_snd qk)) ->
+    (forall pl. mem pl c -> exists qk. mem qk b /\ labelled_fst qk = labelled_fst pl
+        /\ subset (labelled_snd pl) (labelled_snd qk)) ->
+    (forall pl. mem pl c -> exists qk. mem qk a /\ labelled_fst qk = labelled_fst pl
+        /\ subset (labelled_snd pl) (labelled_snd qk))
+
+  lemma view_le_trans: forall a b c: view. view_le a b -> view_le b c -> view_le a c
+
+  lemma budget_le_trans: forall a b c: budget.
+    budget_le a b -> budget_le b c -> budget_le a c
+
+  lemma mandate_le_trans: forall a b c: mandate.
+    mandate_le a b -> mandate_le b c -> mandate_le a c
+
+  goal mandate_le_refl: forall a: mandate. mandate_le a a
+
+  let rec lemma lineage_le (root: mandate) (rs: list mandate) (m: mandate)
+    requires { lineage root rs = Some m }
+    ensures { mandate_le m root }
+    variant { rs }
+  = match rs with
+    | Nil -> ()
+    | Cons r rest -> match attenuate root r with
+      | None -> ()
+      | Some c -> lineage_le c rest m
+      end
+    end
+
+end

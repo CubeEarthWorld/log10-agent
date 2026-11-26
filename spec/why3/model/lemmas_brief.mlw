@@ -1,0 +1,60 @@
+(* Proof scaffolding for the leader brief: an episode's labels hold every input piece's
+   labels, and its size is bounded. *)
+
+module LemmasBrief
+
+  use int.Int
+  use int.MinMax
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.Sum
+  use list.Map
+  use list.FoldLeft
+  use core.Core
+  use lemmas_core.LemmasCore
+  use brief.Brief
+
+  function piece_eq (a b: piece) : bool = a = b
+
+  let rec lemma acc_subset_fold (l: list piece) (acc: list int)
+    ensures { subset acc (fold_left cat_labels acc l) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons x rest ->
+      assert { subset acc (acc ++ x.p_labels) };
+      assert { fold_left cat_labels acc (Cons x rest)
+        = fold_left cat_labels (acc ++ x.p_labels) rest };
+      acc_subset_fold rest (acc ++ x.p_labels)
+    end
+
+  let rec lemma fold_labels_sub (pieces: list piece) (acc: list int) (q: piece)
+    requires { mem q pieces }
+    ensures { subset q.p_labels (fold_left cat_labels acc pieces) }
+    variant { pieces }
+  = match pieces with
+    | Nil -> ()
+    | Cons x rest ->
+      if piece_eq x q then begin
+        assert { q = x };
+        assert { subset x.p_labels (acc ++ x.p_labels) };
+        assert { fold_left cat_labels acc (Cons x rest)
+          = fold_left cat_labels (acc ++ x.p_labels) rest };
+        acc_subset_fold rest (acc ++ x.p_labels)
+      end
+      else fold_labels_sub rest (acc ++ x.p_labels) q
+    end
+
+  lemma episode_len_le: forall p: present. (episode_of p).e_len <= brief_bound
+
+  let lemma episode_labels_sub (p: present) (x: piece)
+    requires { mem x (Cons p.trigger (Cons p.exchange (p.runs ++ p.schedules))) }
+    ensures { subset x.p_labels (episode_of p).e_labels }
+  = let pieces = Cons p.trigger (Cons p.exchange (p.runs ++ p.schedules)) in
+    assert { pieces = Cons p.trigger (Cons p.exchange (p.runs ++ p.schedules)) };
+    fold_labels_sub pieces Nil x
+
+
+end

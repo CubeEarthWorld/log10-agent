@@ -1,4 +1,4 @@
-//! `front` (design §3.6): `/model`, `/mode`, `/resume`, `/branch` and `/compact`. They are tools
+//! `front` (design §3.6): `/model`, `/mode`, `/resume`, `/branch`, `/compact` and `/goal`. They are tools
 //! only a person can call: the Host runs a bare `/name` utterance as the Operator, through the
 //! gate, and hands the tool what it may ask of the Host. A model calling one is refused by the
 //! Host before it gets here, and `run` refuses too.
@@ -24,6 +24,7 @@ enum Kind {
     Resume,
     Branch,
     Compact,
+    Goal,
 }
 
 struct FrontTool {
@@ -106,6 +107,12 @@ impl Extension for Front {
                 "Fold the log into a summary now",
                 None,
                 Kind::Compact,
+            ),
+            tool(
+                "goal",
+                "Set the session's goal, shown to the model every turn: /goal <text> | clear",
+                Some(("goal", "string")),
+                Kind::Goal,
             ),
         ]
     }
@@ -193,6 +200,22 @@ impl FrontTool {
                     Err(e) => fail(e),
                 }
             }
+            Kind::Goal => match text(args, "goal") {
+                None => match c.goal(cx.session).await {
+                    Ok(Some(g)) => Output::ok(format!("goal: {g}")),
+                    Ok(None) => Output::ok("no goal is set (set one: /goal <text>)"),
+                    Err(e) => fail(e),
+                },
+                Some(g) => {
+                    let next = (!matches!(g, "clear" | "off" | "none" | "reset")).then_some(g);
+                    match c.set_goal(op, cx.session, next).await {
+                        Ok(()) => {
+                            Output::ok(next.map_or("goal cleared".into(), |g| format!("goal: {g}")))
+                        }
+                        Err(e) => fail(e),
+                    }
+                }
+            },
             Kind::Compact => match c.compact(cx.session).await {
                 Ok(true) => Output::ok("compacted"),
                 Ok(false) => Output::ok("nothing was compacted"),
@@ -293,6 +316,15 @@ mod tests {
             self.0.borrow_mut().push(format!("branch {} {at:?}", id.0));
             Box::pin(async { Ok(SessionId("s-b1".into())) })
         }
+        fn set_goal(
+            &self,
+            _: &Operator,
+            id: &SessionId,
+            g: Option<&str>,
+        ) -> LocalBoxFuture<'_, Result<(), Error>> {
+            self.0.borrow_mut().push(format!("goal {} {g:?}", id.0));
+            Box::pin(async { Ok(()) })
+        }
         fn compact(&self, _: &SessionId) -> LocalBoxFuture<'_, Result<bool, Error>> {
             self.0.borrow_mut().push("compact".into());
             Box::pin(async { Ok(true) })
@@ -380,5 +412,23 @@ mod tests {
             .await;
         assert!(o.model.starts_with("error: only a person"));
         assert_eq!(log.0.borrow().len(), 4, "no new request reached the host");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn goal_sets_clears_and_shows() {
+        let log = Log::default();
+        let set = call("goal", json!({"goal": " ship v2 "}), &log).await;
+        assert_eq!(set.model, "goal: ship v2");
+        assert_eq!(
+            call("goal", json!({"goal": "clear"}), &log).await.model,
+            "goal cleared"
+        );
+        assert!(
+            call("goal", json!({}), &log)
+                .await
+                .model
+                .starts_with("no goal")
+        );
+        assert_eq!(*log.0.borrow(), ["goal s Some(\"ship v2\")", "goal s None"]);
     }
 }

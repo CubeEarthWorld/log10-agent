@@ -1,6 +1,7 @@
 //! C4 acceptance: the in-cell relay (started by `exec::serve_stdio` from `LOG10_PROXY_PIPE`)
 //! carries `cargo fetch` and `git ls-remote` through the host's async egress pipe, from a
-//! real AppContainer. Run with LOG10_CELL_IT=1; needs network and the Rust toolchain.
+//! real AppContainer, and that the cell's memory cap is enforced and reported. Run with
+//! LOG10_CELL_IT=1; needs network and the Rust toolchain.
 #![cfg(windows)]
 #![allow(
     clippy::print_stdout,
@@ -21,6 +22,8 @@ use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::watch;
 
 const SESSION: &str = "relay-it";
+/// The cell's memory cap (whole Job, and each command through the executor).
+const MEMORY: u64 = 1 << 30;
 
 struct Cleanup {
     home: PathBuf,
@@ -147,8 +150,10 @@ async fn run() -> Result<(), String> {
         env: vec![
             ("PATH".into(), path),
             ("RUSTUP_HOME".into(), up.join(".rustup").into()),
+            (log10_cell::MEMORY_ENV.into(), MEMORY.to_string().into()),
         ],
         proxy: true,
+        memory_bytes: Some(MEMORY),
         argv: vec![env!("CARGO_BIN_EXE_cell-exec").into()],
         ..CellSpec::default()
     };
@@ -198,6 +203,23 @@ async fn run() -> Result<(), String> {
     println!("direct tcp: {:?}", direct.model);
     let blocked = direct.model.contains("BLOCKED");
 
+    // The cell's memory cap: an allocation past it fails and the result says so.
+    std::fs::write(
+        ws.join("alloc.ps1"),
+        "$x = New-Object byte[] (2GB - 64); if ($x) { 'ALLOC' + 'ATED' }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let alloc = client
+        .run(
+            "bash",
+            json!({"command": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File alloc.ps1"}),
+            never.clone(),
+        )
+        .await;
+    println!("over the memory cap: {:?}", alloc.model);
+    let capped =
+        alloc.model.contains("memory limit 1024 MiB") && !alloc.model.contains("ALLOCATED");
+
     // Close the request stream: the executor finishes and exits; the job then closes.
     drop(client);
     let mut code = None;
@@ -220,6 +242,9 @@ async fn run() -> Result<(), String> {
     }
     if !blocked {
         return Err(format!("direct TCP was not blocked: {}", direct.model));
+    }
+    if !capped {
+        return Err(format!("the memory cap was not reported: {}", alloc.model));
     }
     Ok(())
 }

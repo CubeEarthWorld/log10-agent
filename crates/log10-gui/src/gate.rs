@@ -1,23 +1,20 @@
 //! The approval gate (ui.md §3, §5). The page never names a card in an answer: it quotes the nonce
 //! the shell issued for one card instance. The shell turns it into `Answer` only if the instance is
-//! still waiting, has been shown at least 500 ms with the content it has now, and was not answered
-//! before (one use per nonce). A changed instance gets a new nonce and a new delay. The Host checks
-//! the Operator and the scope again; this gate stops a page script from answering by itself.
+//! still waiting with the content it has now, and was not answered before (one use per nonce). A
+//! changed instance gets a new nonce. The Host checks the Operator and the scope again; this gate
+//! stops a page script from answering by itself.
 use log10_proto::{
     CardView, Change, Choice, Command, Event, InstanceKey, InstanceView, RequestId, Scope, State,
     Topic,
 };
 use log10_ui::msg::ToPage;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
-
-pub(crate) const MIN_SHOWN: Duration = Duration::from_millis(500);
+use std::time::Instant;
 
 struct Pending {
     request: RequestId,
     instance: InstanceKey,
     scopes: Vec<Scope>,
-    shown: Instant,
     /// The card as the person saw it; another content is another question.
     content: String,
 }
@@ -33,7 +30,7 @@ impl Gate {
     pub(crate) fn observe(
         &mut self,
         ev: &Event,
-        now: Instant,
+        _now: Instant,
         nonce: &mut dyn FnMut() -> String,
     ) -> Vec<ToPage> {
         let mut out = Vec::new();
@@ -61,7 +58,7 @@ impl Gate {
                     self.forget(&k);
                 }
                 for c in cards {
-                    self.offer_card(c, now, nonce, &mut out);
+                    self.offer_card(c, nonce, &mut out);
                 }
             }
             Event::Delta {
@@ -70,18 +67,17 @@ impl Gate {
                 ..
             } => match change.as_ref() {
                 Change::Card(c) => {
+                    let ans = answerable(c);
                     let gone: Vec<_> = self
                         .by_key
                         .keys()
-                        .filter(|(r, i)| {
-                            *r == c.request && !answerable(c).iter().any(|(k, ..)| k == i)
-                        })
+                        .filter(|(r, i)| *r == c.request && !ans.iter().any(|(k, ..)| k == i))
                         .cloned()
                         .collect();
                     for k in gone {
                         self.forget(&k);
                     }
-                    self.offer_card(c, now, nonce, &mut out);
+                    self.offer_card(c, nonce, &mut out);
                 }
                 Change::Resolved(r) => {
                     let gone: Vec<_> = self
@@ -104,7 +100,6 @@ impl Gate {
     fn offer_card(
         &mut self,
         c: &CardView,
-        now: Instant,
         nonce: &mut dyn FnMut() -> String,
         out: &mut Vec<ToPage>,
     ) {
@@ -126,7 +121,6 @@ impl Gate {
                     request: c.request.clone(),
                     instance: instance.clone(),
                     scopes,
-                    shown: now,
                     content,
                 },
             );
@@ -163,22 +157,18 @@ impl Gate {
         self.by_key.clear();
     }
 
-    /// The `Answer` for a page's answer, or why it is refused. A refusal for "too early" keeps
-    /// the nonce; an accepted answer uses it up.
+    /// The `Answer` for a page's answer, or why it is refused. An accepted answer uses the nonce
+    /// up: a page script cannot answer twice, and the Host checks the rest again.
     pub(crate) fn answer(
         &mut self,
         nonce: &str,
         choice: Choice,
         scope: Scope,
-        now: Instant,
     ) -> Result<Command, String> {
         let p = self
             .by_nonce
             .get(nonce)
             .ok_or("この札には、もう答えられません")?;
-        if now.saturating_duration_since(p.shown) < MIN_SHOWN {
-            return Err("札が出てから 0.5 秒は答えられません".into());
-        }
         let allowed = match choice {
             Choice::Deny => scope == Scope::Once,
             Choice::Allow if p.scopes.is_empty() => scope == Scope::Once,
@@ -220,6 +210,7 @@ fn answerable(c: &CardView) -> Vec<(InstanceKey, Vec<Scope>, String)> {
 mod tests {
     use super::*;
     use log10_proto::{CardKind, Class, Labels, ScopeKey, Seq, SessionId, Target, Touch};
+    use std::time::Duration;
 
     fn card(details: &str) -> CardView {
         let target = Target("net:a".into());
@@ -277,29 +268,18 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_waits_500_ms_and_is_used_once() {
+    fn an_answer_is_used_once() {
         let (mut g, mut n, t0) = (Gate::default(), counter(), Instant::now());
         let nonce = nonce_of(&g.observe(&snap(vec![card("GET /")]), t0, &mut n));
         assert!(
-            g.answer(
-                &nonce,
-                Choice::Allow,
-                Scope::Once,
-                t0 + Duration::from_millis(100)
-            )
-            .is_err(),
-            "too early"
-        );
-        let late = t0 + MIN_SHOWN;
-        assert!(
-            g.answer(&nonce, Choice::Allow, Scope::Run, late).is_err(),
+            g.answer(&nonce, Choice::Allow, Scope::Run).is_err(),
             "scope not offered"
         );
         assert!(
-            g.answer(&nonce, Choice::Deny, Scope::Always, late).is_err(),
+            g.answer(&nonce, Choice::Deny, Scope::Always).is_err(),
             "deny is once"
         );
-        let cmd = g.answer(&nonce, Choice::Allow, Scope::Session, late);
+        let cmd = g.answer(&nonce, Choice::Allow, Scope::Session);
         assert!(matches!(
             cmd,
             Ok(Command::Answer {
@@ -308,31 +288,24 @@ mod tests {
             })
         ));
         assert!(
-            g.answer(&nonce, Choice::Allow, Scope::Once, late).is_err(),
+            g.answer(&nonce, Choice::Allow, Scope::Once).is_err(),
             "once only"
         );
-        assert!(
-            g.answer("forged", Choice::Allow, Scope::Once, late)
-                .is_err()
-        );
+        assert!(g.answer("forged", Choice::Allow, Scope::Once).is_err());
     }
 
     #[test]
     fn a_changed_card_gets_a_new_nonce_and_a_resolved_one_none() {
         let (mut g, mut n, t0) = (Gate::default(), counter(), Instant::now());
         let first = nonce_of(&g.observe(&snap(vec![card("GET /")]), t0, &mut n));
-        // The same content again (a resync) keeps the nonce and its clock.
+        // The same content again (a resync) keeps the nonce.
         assert!(g.observe(&snap(vec![card("GET /")]), t0, &mut n).is_empty());
         let t1 = t0 + Duration::from_secs(2);
         let second = nonce_of(&g.observe(&delta(Change::Card(card("GET /x"))), t1, &mut n));
         assert_ne!(first, second);
         assert!(
-            g.answer(&first, Choice::Allow, Scope::Once, t1).is_err(),
+            g.answer(&first, Choice::Allow, Scope::Once).is_err(),
             "old content"
-        );
-        assert!(
-            g.answer(&second, Choice::Allow, Scope::Once, t1).is_err(),
-            "new delay"
         );
         assert_eq!(g.all().len(), 1);
         g.observe(&delta(Change::Resolved(RequestId("r".into()))), t1, &mut n);
@@ -352,7 +325,7 @@ mod tests {
             }],
         };
         let n = nonce_of(&g.observe(&snap(vec![q]), t1, &mut n));
-        let cmd = g.answer(&n, Choice::Allow, Scope::Once, t1 + MIN_SHOWN);
+        let cmd = g.answer(&n, Choice::Allow, Scope::Once);
         assert!(matches!(cmd, Ok(Command::Answer { instance, .. }) if instance.0.is_empty()));
     }
 }

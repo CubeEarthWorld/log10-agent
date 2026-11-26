@@ -34,7 +34,7 @@ log10 alone opens the terminal UI (resident host if one runs, else its own); /he
 ENV: LOG10_PROVIDER (anthropic|openai-chat|openai-responses), LOG10_MODEL, LOG10_BASE_URL,\n  \
 LOG10_API_KEY_ENV (name of the variable holding the key), LOG10_EFFORT (reasoning effort,\n  \
 e.g. low|medium|high; unset = provider default)\n\n\
-HOME: --home DIR, else %LOCALAPPDATA%\\log10-agent (Windows) or $XDG_DATA_HOME/log10-agent. It holds\n  \
+HOME: --home DIR, else %LOCALAPPDATA%\\log10 (Windows) or $XDG_DATA_HOME/log10. It holds\n  \
 config.json (provider, base_url, model, api_key_env or key, effort; ENV above overrides it),\n  \
 settings.json (rules and the exec cap), keys/<id> (owner-only API key files), store/ (the\n  \
 session logs) and host.json (the resident host's discovery). Keys are never printed or logged.\n";

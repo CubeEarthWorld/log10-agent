@@ -283,6 +283,9 @@ mod tests {
         let bundled = tools(&[("bundles/b/tools/deploy.toml", &pinned)]);
         assert!(!bundled[0].spec().retryable);
         assert_eq!(bundled[0].touches(&Value::Null)[0].class, Class::Commit);
+        let plugged = tools(&[("plugins/p/tools/deploy.toml", &pinned)]);
+        assert!(!plugged[0].spec().retryable);
+        assert_eq!(plugged[0].touches(&Value::Null)[0].class, Class::Commit);
     }
 
     #[test]
@@ -357,5 +360,44 @@ mod tests {
             .await;
         assert!(o.model.contains("POSIX shell"), "{}", o.model);
         assert!(cell.commands.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+    use crate::testkit::FakeHome;
+
+    const T: &str = "name = \"t\"\ndescription = \"d\"\ncommand = \"echo {x}\"\n[args]\ntype = \"object\"\n[args.properties.x]\ntype = \"string\"\n";
+
+    /// A tool file saved by Notepad (BOM, CRLF) loads like any other.
+    #[test]
+    fn a_bom_and_crlf_file_loads() {
+        let text = format!("\u{feff}{}", T.replace('\n', "\r\n"));
+        let e = extension(&FakeHome::new(&[("tools/t.toml", &text)]));
+        assert!(e.is_ok(), "{:?}", e.err());
+        assert_eq!(e.ok().map(|e| e.tools().len()), Some(1));
+    }
+
+    #[test]
+    fn values_of_every_type_become_one_shell_word() {
+        let f = |v: Value| fill("echo {x}", &json!({ "x": v })).unwrap_or_default();
+        assert_eq!(f(json!("a b")), "echo 'a b'");
+        assert_eq!(f(json!(3)), "echo '3'");
+        assert_eq!(f(json!(["a", "b'c"])), "echo '[\"a\",\"b'\\''c\"]'");
+        assert_eq!(f(json!("line1\nline2")), "echo 'line1\nline2'");
+        assert_eq!(f(json!("")), "echo ''");
+        // A value holding a placeholder is not filled again.
+        assert_eq!(
+            fill("{x} {y}", &json!({"x": "{y}", "y": "1"})).unwrap_or_default(),
+            "'{y}' '1'"
+        );
+    }
+
+    #[test]
+    fn shell_braces_are_not_placeholders() {
+        assert!(placeholders("find . -exec rm {} \\;").is_empty());
+        assert!(placeholders("echo ${HOME} {a-b} {1,2}").is_empty());
+        assert_eq!(placeholders("jq '{a: .b}' {f}"), ["f"]);
     }
 }

@@ -19,7 +19,7 @@ fn skip_private(e: &ignore::DirEntry) -> bool {
 
 /// Files under `base` (or `base` itself), sorted, honouring .gitignore even without a .git dir.
 /// Hidden entries (`.github`, `.env.example`) are included; `.git` and `.log10` are not.
-fn files(base: &Path, glob: Option<&str>) -> Result<Vec<PathBuf>, String> {
+fn files(base: &Path, glob: Option<&str>) -> Result<impl Iterator<Item = PathBuf>, String> {
     let mut b = WalkBuilder::new(base);
     b.hidden(false)
         .require_git(false)
@@ -29,8 +29,20 @@ fn files(base: &Path, glob: Option<&str>) -> Result<Vec<PathBuf>, String> {
     // Filter afterwards: as a walker override, a whitelist glob would defeat .gitignore.
     let ov = match glob {
         Some(g) => {
-            let mut o = OverrideBuilder::new(base);
-            o.add(g).map_err(|e| format!("bad glob: {e}"))?;
+            // Relative to the folder searched; for one file, the folder holding it.
+            let at = if base.is_file() {
+                base.parent().unwrap_or(base)
+            } else {
+                base
+            };
+            // Windows paths use `\`, which a glob would read as an escape.
+            let g = if cfg!(windows) {
+                g.replace('\\', "/")
+            } else {
+                g.to_owned()
+            };
+            let mut o = OverrideBuilder::new(at);
+            o.add(&g).map_err(|e| format!("bad glob: {e}"))?;
             Some(o.build().map_err(|e| format!("bad glob: {e}"))?)
         }
         None => None,
@@ -39,22 +51,37 @@ fn files(base: &Path, glob: Option<&str>) -> Result<Vec<PathBuf>, String> {
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .map(ignore::DirEntry::into_path)
-        .filter(|p| {
+        .filter(move |p| {
             ov.as_ref()
                 .is_none_or(|o| o.matched(p, false).is_whitelist())
-        })
-        .collect())
+        }))
 }
 
 /// Append matches (and `ctx` lines around them) of one file; `left` is the remaining match budget.
 fn grep_file(
     re: &Regex,
-    label: &str,
+    make_label: impl FnOnce() -> String,
     text: &str,
     ctx: usize,
     left: &mut usize,
     out: &mut Vec<String>,
 ) {
+    if ctx == 0 {
+        let mut label: Option<String> = None;
+        let mut make = Some(make_label);
+        for (i, l) in text.lines().enumerate() {
+            if *left == 0 {
+                break;
+            }
+            if re.is_match(l) {
+                let lbl =
+                    label.get_or_insert_with(|| make.take().map_or_else(String::new, |f| f()));
+                out.push(format!("{lbl}:{}:{}", i + 1, clip(l, 300)));
+                *left -= 1;
+            }
+        }
+        return;
+    }
     let lines: Vec<&str> = text.lines().collect();
     let hits: Vec<usize> = lines
         .iter()
@@ -63,14 +90,24 @@ fn grep_file(
         .map(|(i, _)| i)
         .take(*left)
         .collect();
+    if hits.is_empty() {
+        return;
+    }
+    let label = make_label();
     *left -= hits.len();
     let mut next = 0; // first line index not yet printed
     for &h in &hits {
         let from = h.saturating_sub(ctx).max(next);
-        if ctx > 0 && next > 0 && from > next {
+        if next > 0 && from > next {
             out.push("--".into());
         }
-        for (j, l) in lines.iter().enumerate().take(h + ctx + 1).skip(from) {
+        for (k, l) in lines
+            .get(from..(h + ctx + 1).min(lines.len()))
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let j = from + k;
             let sep = if hits.binary_search(&j).is_ok() {
                 ':'
             } else {
@@ -138,25 +175,54 @@ impl Tools {
             let mut out = Vec::new();
             let mut left = MAX_MATCHES;
             let (mut big, mut binary) = (0, 0);
+            let mut bytes = Vec::new();
             for f in files(&base, glob.as_deref())? {
                 if left == 0 {
                     break;
                 }
-                if std::fs::metadata(&f).map_or(true, |m| m.len() > MAX_FILE_BYTES) {
-                    big += 1;
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(&f) else {
+                let Ok(mut file) = std::fs::File::open(&f) else {
                     big += 1;
                     continue;
                 };
-                if bytes.iter().take(8192).any(|&b| b == 0) {
+                if file.metadata().map_or(true, |m| m.len() > MAX_FILE_BYTES) {
+                    big += 1;
+                    continue;
+                }
+                use std::io::Read;
+                let mut head = [0u8; 8192];
+                let mut head_len = 0usize;
+                while head_len < head.len() {
+                    let Some(dst) = head.get_mut(head_len..) else {
+                        break;
+                    };
+                    match file.read(dst) {
+                        Ok(0) => break,
+                        Ok(k) => head_len += k,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            head_len = usize::MAX;
+                            break;
+                        }
+                    }
+                }
+                if head_len == usize::MAX {
+                    big += 1;
+                    continue;
+                }
+                let head_slice = head.get(..head_len).unwrap_or_default();
+                if head_slice.contains(&0) {
                     binary += 1;
+                    continue;
+                }
+                bytes.clear();
+                bytes.extend_from_slice(head_slice);
+                if head_len == head.len() && file.read_to_end(&mut bytes).is_err() {
+                    big += 1;
                     continue;
                 }
                 grep_file(
                     &re,
-                    &this.rel(&f),
+                    || this.rel(&f),
                     &String::from_utf8_lossy(&bytes),
                     ctx,
                     &mut left,
@@ -190,15 +256,20 @@ impl Tools {
         let base = self.resolve(opt_s(a, "path").unwrap_or("."))?;
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
-            let found = files(&base, Some(&pat))?;
-            if found.is_empty() {
+            let mut out = Vec::new();
+            let mut total = 0usize;
+            for f in files(&base, Some(&pat))? {
+                total += 1;
+                if out.len() < MAX_FILES {
+                    out.push(this.rel(&f));
+                }
+            }
+            if total == 0 {
                 return Ok(Output::text("(no matches)"));
             }
-            let mut out: Vec<String> = found.iter().take(MAX_FILES).map(|f| this.rel(f)).collect();
-            if found.len() > MAX_FILES {
+            if total > MAX_FILES {
                 out.push(format!(
-                    "[capped at {MAX_FILES} of {} files; narrow the pattern]",
-                    found.len()
+                    "[capped at {MAX_FILES} of {total} files; narrow the pattern]"
                 ));
             }
             Ok(Output::text(out.join("\n")))

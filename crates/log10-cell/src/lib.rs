@@ -3,6 +3,8 @@
 //! by their real path; that is a guard for the unsandboxed local cell, the OS sandbox is the boundary.
 
 mod bash;
+#[cfg(test)]
+mod edge_tests;
 mod edit;
 pub mod exec;
 mod files;
@@ -19,6 +21,7 @@ pub mod seccomp;
 #[cfg(windows)]
 pub mod windows;
 
+pub mod b64;
 mod gitguard;
 pub mod ipc;
 pub use bash::{ENV_ALLOW, ENV_TOOLCHAIN, Shell, TOOLS_DIR, shipped_tools, tool_command};
@@ -34,6 +37,9 @@ pub struct Output {
     pub model: String,
     pub display: Option<String>,
     pub exit: Option<i32>,
+    /// Files the result carries (an image or a PDF from `read`): (media type, bytes). The Host
+    /// shows them to a model that reads the type.
+    pub attachments: Vec<(String, Vec<u8>)>,
 }
 
 impl Output {
@@ -64,6 +70,48 @@ pub fn unavailable_commands(home: &Path, path: &std::ffi::OsStr) -> Vec<String> 
     }
 }
 
+/// The executor's variable carrying the cell's memory cap in bytes (absent: none); see
+/// [`Tools::with_memory`].
+pub const MEMORY_ENV: &str = "LOG10_CELL_MEMORY";
+
+/// Physical memory of this machine in bytes (Linux: `MemTotal`, the host's even inside a
+/// container), `None` when the OS does not say.
+pub fn total_memory() -> Option<u64> {
+    #[cfg(windows)]
+    return job::total_memory();
+    #[cfg(not(windows))]
+    std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
+        let kb = m.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+        kb.trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1024)
+    })
+}
+
+/// The memory limit of the container (or cgroup) this process runs in: cgroup v2 `memory.max`,
+/// else v1 `memory.limit_in_bytes`. `None` when there is no limit or no cgroup (Windows too).
+pub fn container_memory() -> Option<u64> {
+    #[cfg(windows)]
+    return None;
+    #[cfg(not(windows))]
+    [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ]
+    .iter()
+    .find_map(|p| parse_limit(&std::fs::read_to_string(p).ok()?))
+}
+
+/// A cgroup limit file's content: a byte count, or `None` for "max" and for the near-`i64::MAX`
+/// "unlimited" of cgroup v1.
+#[cfg_attr(windows, allow(dead_code, reason = "no cgroups"))]
+fn parse_limit(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok().filter(|b| *b < 1 << 60)
+}
+
 /// Default tool set (pi parity): read, edit, write, bash. `grep`/`glob` did not reduce round trips
 /// in the benchmark, so they are opt-in via [`definitions_with`]; `run` executes them only after
 /// [`Tools::advertise`] (only advertised tools execute, design 3.4).
@@ -85,7 +133,7 @@ pub fn definitions_with(extra: &[&str]) -> Value {
     let all = [
         t(
             "read",
-            "Read a file or list a directory. Max 2000 lines/50KB; continue with offset.",
+            "Read a file or list a directory. Max 2000 lines/50KB; continue with offset. Shows images/PDFs.",
             json!({"path": s, "offset": n, "limit": n}),
             &["path"],
         ),
@@ -177,6 +225,9 @@ fn msys_drive(p: &str) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct Tools {
     root: PathBuf,
+    /// `root` with links resolved, resolved once here instead of per path check (the shortcut
+    /// at `real_inside` already concedes a concurrent swap; the OS sandbox is the boundary).
+    real_root: PathBuf,
     spool_dir: PathBuf,
     shell: Shell,
     /// Opt-in tools (`grep`, `glob`) the model was shown; the others are refused.
@@ -195,12 +246,14 @@ impl Tools {
         let root: PathBuf = root.into();
         let root = norm(&root).unwrap_or(root);
         let spool_dir = root.join(spool_dir.into());
+        let real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         let t = Self {
             root,
+            real_root,
             spool_dir,
             shell,
             extra: Vec::new(),
-            procs: Arc::new(bash::Procs::new()),
+            procs: Arc::new(bash::Procs::new(None)),
             spool_cap: bash::SPOOL_CAP,
             env: Vec::new(),
         };
@@ -244,9 +297,21 @@ impl Tools {
                 vars.push(("PATH".into(), p.to_string_lossy().into_owned()));
             }
         }
+        let memory = std::env::var(MEMORY_ENV).ok().and_then(|v| v.parse().ok());
         Self::new(root, ".log10/out", Shell::for_executor())
             .with_env(vars)
+            .with_memory(memory)
             .advertise(&["grep", "glob"])
+    }
+
+    /// Caps each command `bash` starts (foreground or background, with its descendants) at
+    /// `bytes`, and reports a command that reached it. Windows: the commit charge of the call's
+    /// Job (and of the session's Job, all commands together). Unix: `RLIMIT_DATA` of each process.
+    /// Call before any command runs: it replaces the (still empty) process table.
+    #[must_use]
+    pub fn with_memory(mut self, bytes: Option<u64>) -> Self {
+        self.procs = Arc::new(bash::Procs::new(bytes));
+        self
     }
 
     /// Changes each time a background job's output ends (the job exited).
@@ -313,10 +378,29 @@ impl Tools {
             self.root.join(p)
         };
         let n = norm(&joined)
-            .filter(|n| n.starts_with(&self.root))
+            .and_then(|n| self.under_root(n))
             .ok_or_else(|| fail("path escapes the workspace"))?;
         self.real_inside(&n).map_err(|why| fail(&why))?;
         Ok(n)
+    }
+
+    /// `n` spelled from the root when it lies under it. Windows compares names without ASCII
+    /// case (a model often writes `c:\users\...`); the real-path check still follows.
+    fn under_root(&self, n: PathBuf) -> Option<PathBuf> {
+        if n.starts_with(&self.root) {
+            return Some(n);
+        }
+        if !cfg!(windows) {
+            return None;
+        }
+        let mut rest = n.components();
+        for r in self.root.components() {
+            let c = rest.next()?;
+            if !c.as_os_str().eq_ignore_ascii_case(r.as_os_str()) {
+                return None;
+            }
+        }
+        Some(self.root.join(rest.as_path()))
     }
 
     /// The real path (links and junctions resolved) of the deepest existing ancestor of `p`
@@ -324,7 +408,7 @@ impl Tools {
     /// shortcut: checked before the operation, so a concurrent process could still swap a
     /// directory for a link; only `bash` could do that, and it is unconfined in the local cell anyway.
     pub(crate) fn real_inside(&self, p: &Path) -> Result<(), String> {
-        let root = std::fs::canonicalize(&self.root).map_err(|e| format!("workspace root: {e}"))?;
+        let root = &self.real_root;
         let mut at = p;
         loop {
             match std::fs::symlink_metadata(at) {
@@ -336,7 +420,7 @@ impl Tools {
             }
         }
         match std::fs::canonicalize(at) {
-            Ok(real) if real.starts_with(&root) => Ok(()),
+            Ok(real) if real.starts_with(root) => Ok(()),
             Ok(_) => Err("path leads out of the workspace through a link or junction".into()),
             Err(e) => Err(format!("cannot resolve {}: {e}", at.display())),
         }
@@ -345,10 +429,12 @@ impl Tools {
     /// Root-relative path with `/` separators, for output.
     pub(crate) fn rel(&self, p: &Path) -> String {
         let r = p.strip_prefix(&self.root).unwrap_or(p);
-        r.components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/")
+        let s = r.to_string_lossy();
+        if cfg!(windows) {
+            s.replace('\\', "/")
+        } else {
+            s.into_owned()
+        }
     }
 }
 
@@ -417,6 +503,32 @@ pub(crate) mod testutil {
 mod tests {
     use super::testutil::*;
     use super::*;
+
+    #[test]
+    fn a_cgroup_limit_is_a_number_and_unlimited_is_none() {
+        assert_eq!(
+            parse_limit(
+                "8589934592
+"
+            ),
+            Some(8 << 30)
+        );
+        assert_eq!(
+            parse_limit(
+                "max
+"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_limit(
+                "9223372036854771712
+"
+            ),
+            None
+        );
+        assert_eq!(parse_limit(""), None);
+    }
 
     #[test]
     fn definitions_fit_budget() {

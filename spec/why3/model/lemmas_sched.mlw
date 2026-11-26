@@ -1,0 +1,280 @@
+(* Proof scaffolding for the scheduler model: `set_at`/`nth` interaction, the
+   `cancel_orphans` no-op lemma, and the running-slot counters. Not frozen. *)
+
+module LemmasSched
+
+  use int.Int
+  use int.MinMax
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.Map
+  use list.Nth
+  use list.FoldLeft
+  use option.Option
+  use core.Core
+  use sched.Sched
+
+  (* ---------- nth and set_at ---------- *)
+
+  let rec lemma nth_set_at_other (l: list 'a) (i k: int) (v: 'a)
+    requires { k <> i }
+    ensures { nth k (set_at l i v) = nth k l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if k = 0 then () else nth_set_at_other r (i - 1) (k - 1) v
+    end
+
+  let rec lemma set_at_length (l: list 'a) (i: int) (v: 'a)
+    ensures { length (set_at l i v) = length l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if i = 0 then () else set_at_length r (i - 1) v
+    end
+
+  let rec lemma nth_set_at_same (l: list 'a) (i: int) (v: 'a)
+    requires { 0 <= i }
+    ensures { nth i (set_at l i v) =
+      (if i < length l then Some v else None) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if i = 0 then () else nth_set_at_same r (i - 1) v
+    end
+
+  (* ---------- the running counters ---------- *)
+
+  let rec lemma reserved_go_append (a b: list slot)
+    ensures { reserved_go (a ++ b) = reserved_go a + reserved_go b }
+    variant { a }
+  = match a with
+    | Nil -> ()
+    | Cons _ r -> reserved_go_append r b
+    end
+
+  let rec lemma writers_go_append (a b: list slot)
+    ensures { writers_go (a ++ b) = writers_go a + writers_go b }
+    variant { a }
+  = match a with
+    | Nil -> ()
+    | Cons _ r -> writers_go_append r b
+    end
+
+  let rec lemma reserved_go_pending (l: list slot)
+    requires { forall t. mem t l -> t.s_status = Pending }
+    ensures { reserved_go l = 0 }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> reserved_go_pending r
+    end
+
+  let rec lemma writers_go_pending (l: list slot)
+    requires { forall t. mem t l -> t.s_status = Pending }
+    ensures { writers_go l = 0 }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> writers_go_pending r
+    end
+
+  let rec lemma reserved_go_set_run (l: list slot) (i: int) (t: slot)
+    requires { nth i l = Some t }
+    requires { t.s_status <> Running }
+    ensures { reserved_go (set_at l i { t with s_status = Running })
+      = reserved_go l + t.s_tokens }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if i = 0 then () else reserved_go_set_run r (i - 1) t
+    end
+
+  let rec lemma writers_go_set_run (l: list slot) (i: int) (t: slot)
+    requires { nth i l = Some t }
+    requires { t.s_status <> Running }
+    ensures { writers_go (set_at l i { t with s_status = Running })
+      = writers_go l + (if t.s_write then 1 else 0) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if i = 0 then () else writers_go_set_run r (i - 1) t
+    end
+
+  let rec lemma writers_go_set_nonrun (l: list slot) (i: int) (t u: slot)
+    requires { nth i l = Some t }
+    requires { u.s_status <> Running }
+    ensures { writers_go (set_at l i u) <= writers_go l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if i = 0 then () else writers_go_set_nonrun r (i - 1) t u
+    end
+
+  let rec lemma reserved_go_set_cancel (l: list slot) (i: int) (t: slot)
+    requires { nth i l = Some t }
+    requires { t.s_status = Pending }
+    ensures { reserved_go (set_at l i { t with s_status = CancelledS }) = reserved_go l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if i = 0 then () else reserved_go_set_cancel r (i - 1) t
+    end
+
+  let rec lemma writers_go_set_cancel (l: list slot) (i: int) (t: slot)
+    requires { nth i l = Some t }
+    requires { t.s_status = Pending }
+    ensures { writers_go (set_at l i { t with s_status = CancelledS }) = writers_go l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if i = 0 then () else writers_go_set_cancel r (i - 1) t
+    end
+
+  (* ---------- cancel_orphans ---------- *)
+
+  (* every pending slot's dependencies are neither failed nor cancelled *)
+  predicate no_orphan (ts: list slot) =
+    forall i t j. nth i ts = Some t -> t.s_status = Pending -> mem j t.s_after ->
+      match nth j ts with
+      | None -> true
+      | Some u -> u.s_status <> Failed /\ u.s_status <> CancelledS
+      end
+
+  let lemma cancel_step_counters (ts: list slot) (i: int)
+    ensures { reserved_go (cancel_step ts i) = reserved_go ts }
+    ensures { writers_go (cancel_step ts i) = writers_go ts }
+  = match nth i ts with
+    | None -> ()
+    | Some t ->
+      if is_dead ts t then begin
+        reserved_go_set_cancel ts i t;
+        writers_go_set_cancel ts i t
+      end
+    end
+
+  let rec lemma cancel_fold_counters (is: list int) (ts: list slot)
+    ensures { reserved_go (fold_left cancel_step ts is) = reserved_go ts }
+    ensures { writers_go (fold_left cancel_step ts is) = writers_go ts }
+    variant { is }
+  = match is with
+    | Nil -> ()
+    | Cons i rest ->
+      cancel_step_counters ts i;
+      cancel_fold_counters rest (cancel_step ts i)
+    end
+
+  lemma cancel_orphans_counters: forall ts: list slot.
+    reserved_go (cancel_orphans ts) = reserved_go ts
+    /\ writers_go (cancel_orphans ts) = writers_go ts
+
+  let rec lemma cancel_fold_id (ts0: list slot) (l: list int)
+    requires { no_orphan ts0 }
+    ensures { fold_left cancel_step ts0 l = ts0 }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons i rest ->
+      (
+        match nth i ts0 with
+        | None -> ()
+        | Some t ->
+          (* `dead` is false: either the slot is not pending, or its deps are alive *)
+          assert { not (is_dead ts0 t) }
+        end
+      );
+      cancel_fold_id ts0 rest
+    end
+
+  lemma cancel_orphans_id: forall ts. no_orphan ts -> cancel_orphans ts = ts
+
+  let rec lemma set_at_neg (l: list 'a) (i: int) (v: 'a)
+    requires { i < 0 }
+    ensures { set_at l i v = l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> set_at_neg r (i - 1) v
+    end
+
+  let lemma no_orphan_after_done (ts: list slot) (i: int) (t: slot)
+    requires { no_orphan ts }
+    ensures { no_orphan (set_at ts i { t with s_status = Done }) }
+  =
+    let v = { t with s_status = Done } in
+    let ts' = set_at ts i v in
+    if i < 0 then set_at_neg ts i v
+    else begin
+      nth_set_at_same ts i v;
+      assert { nth i ts' = (if i < length ts then Some v else None) };
+      assert { forall k. k <> i -> nth k ts' = nth k ts };
+      assert { forall a u j. nth a ts' = Some u -> u.s_status = Pending ->
+        mem j u.s_after ->
+        match nth j ts' with
+        | None -> true
+        | Some w -> w.s_status <> Failed /\ w.s_status <> CancelledS
+        end }
+    end
+
+  (* ---------- stop ---------- *)
+
+  let rec lemma reserved_go_stop (l: list slot)
+    ensures { reserved_go (map cancel_if_pending l) = reserved_go l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons t r -> reserved_go_stop r
+    end
+
+  let rec lemma writers_go_stop (l: list slot)
+    ensures { writers_go (map cancel_if_pending l) = writers_go l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons t r -> writers_go_stop r
+    end
+
+  (* ---------- add: the new slots are pending ---------- *)
+
+  let rec lemma place_all_pending (base: int) (acc: (list (int, int, int), list slot))
+    (ts: list task)
+    requires { forall s. mem s (match acc with (_, n) -> n end) -> s.s_status = Pending }
+    ensures { forall s. mem s (match place_all base acc ts with (_, n) -> n end) ->
+      s.s_status = Pending }
+    variant { ts }
+  = match ts with
+    | Nil -> ()
+    | Cons t rest -> place_all_pending base (place_step base acc t) rest
+    end
+
+  let rec lemma add_rounds_pending (base: int) (fuel: list int)
+    (index: list (int, int, int)) (new: list slot) (rest: list task) (res: list slot)
+    requires { forall s. mem s new -> s.s_status = Pending }
+    requires { add_rounds base fuel index new rest = AddOk res }
+    ensures { forall s. mem s res -> s.s_status = Pending }
+    variant { fuel }
+  = match fuel with
+    | Nil -> ()
+    | Cons _ f -> match rest with
+      | Nil -> ()
+      | Cons _ _ ->
+        let now = filter (deps_known index) rest in
+        let later = filter (fun t -> not (deps_known index t)) rest in
+        match now with
+        | Nil -> ()
+        | Cons _ _ ->
+          let acc0 = (index, new) in
+          place_all_pending base acc0 now;
+          match place_all base acc0 now with
+          | (index', new') ->
+            assert { add_rounds base f index' new' later = AddOk res };
+            add_rounds_pending base f index' new' later res
+          end
+        end
+      end
+    end
+
+
+end

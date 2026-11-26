@@ -5,22 +5,18 @@ use super::{Caps, Format, Provider, Resolve, Settings, ToolChoice};
 use crate::catalog;
 use log10_kernel::project::{Message, Part, Request, Role};
 use log10_proto::{Blob, Call, Outcome, Speaker};
-use serde::Serialize;
 use serde_json::{Value, json};
-
-fn js<T: Serialize + ?Sized>(v: &T) -> Vec<u8> {
-    serde_json::to_vec(v).unwrap_or_default()
-}
+use std::borrow::Cow;
 
 fn text_of(resolve: Resolve<'_>, b: &Blob) -> String {
     resolve(b)
-        .map(|v| String::from_utf8_lossy(&v).into_owned())
+        .map(|v| String::from_utf8_lossy(v).into_owned())
         .unwrap_or_default()
 }
 
 /// An attachment as base64 (`None` when its body is missing).
 fn b64_of(resolve: Resolve<'_>, b: &Blob) -> Option<String> {
-    resolve(b).map(|v| crate::b64::encode(&v))
+    resolve(b).map(crate::b64::encode)
 }
 
 /// An attachment in the Anthropic format: an image or a document block. Only types the model
@@ -63,7 +59,7 @@ fn openai_media(resolve: Resolve<'_>, blob: &Blob, media: &str, responses: bool)
 }
 
 fn item_of(resolve: Resolve<'_>, b: &Blob) -> Option<Value> {
-    serde_json::from_slice(&resolve(b)?).ok()
+    serde_json::from_slice(resolve(b)?).ok()
 }
 
 fn kind(v: &Value) -> &str {
@@ -83,31 +79,32 @@ pub fn missing(req: &Request, resolve: Resolve<'_>) -> Vec<Blob> {
     .collect()
 }
 
-/// Who spoke, for every speaker but the Operator: a `<from .../>` header the Host writes as the
-/// message's first text, with the same tag escaped inside the speaker's own text so it cannot be
-/// imitated.
-fn mark_origin(req: &Request) -> Request {
+/// One message as the model sees it. For every speaker but the Operator: a `<from .../>` header
+/// the Host writes as the message's first text, with the same tag escaped inside the speaker's
+/// own text so it cannot be imitated. Operator and unattributed messages are borrowed, not
+/// copied. The builders read only `role` and `parts` of a message (checked by reading each one).
+fn view(m: &Message) -> Cow<'_, Message> {
     let esc = |x: &str| {
         x.replace('&', "&amp;")
             .replace('"', "&quot;")
             .replace('<', "&lt;")
     };
-    let mut r = req.clone();
-    for m in &mut r.messages {
-        let head = match &m.from {
-            None | Some(Speaker::Operator { .. }) => continue,
-            Some(Speaker::Party { id }) => format!("<from party=\"{}\"/>", esc(&id.0)),
-            Some(Speaker::Agent { from }) => format!("<from agent=\"{}\"/>", esc(from)),
-            Some(Speaker::System { from }) => format!("<from system=\"{}\"/>", esc(from)),
-        };
-        for p in &mut m.parts {
-            if let Part::Text(t) = p {
-                *t = t.replace("<from", "&lt;from");
-            }
+    let head = match &m.from {
+        None | Some(Speaker::Operator { .. }) => return Cow::Borrowed(m),
+        Some(Speaker::Party { id }) => format!("<from party=\"{}\"/>", esc(&id.0)),
+        Some(Speaker::Agent { from }) => format!("<from agent=\"{}\"/>", esc(from)),
+        Some(Speaker::System { from }) => format!("<from system=\"{}\"/>", esc(from)),
+    };
+    let mut m = m.clone();
+    for p in &mut m.parts {
+        if let Part::Text(t) = p
+            && t.contains("<from")
+        {
+            *t = t.replace("<from", "&lt;from");
         }
-        m.parts.insert(0, Part::Text(head));
     }
-    r
+    m.parts.insert(0, Part::Text(head));
+    Cow::Owned(m)
 }
 
 pub fn encode(
@@ -116,27 +113,27 @@ pub fn encode(
     provider: &Provider,
     resolve: Resolve<'_>,
 ) -> Vec<u8> {
-    let req = &mark_origin(req);
     let caps = provider.table.info(&settings.model).caps(provider.format);
     let (head, key, items) = match provider.format {
         Format::Anthropic => anthropic(req, settings, provider, &caps, resolve),
         Format::Chat => chat(req, settings, provider, &caps, resolve),
         Format::Responses => responses(req, settings, provider, &caps, resolve),
     };
-    let mut out = vec![b'{'];
+    let mut out = Vec::with_capacity(4096);
+    out.push(b'{');
     for (k, v) in head {
-        out.extend(js(k));
+        serde_json::to_writer(&mut out, k).ok();
         out.push(b':');
-        out.extend(js(&v));
+        serde_json::to_writer(&mut out, &v).ok();
         out.push(b',');
     }
-    out.extend(js(key));
+    serde_json::to_writer(&mut out, key).ok();
     out.extend(b":[");
     for (i, m) in items.iter().enumerate() {
         if i > 0 {
             out.push(b',');
         }
-        out.extend(js(m));
+        serde_json::to_writer(&mut out, m).ok();
     }
     out.extend(b"]}");
     out
@@ -240,7 +237,7 @@ fn references(req: &Request, body: &str) -> Option<Value> {
 fn cache_key(req: &Request) -> String {
     let mut h = blake3::Hasher::new();
     h.update(req.system.as_bytes()).update(&[0]);
-    h.update(&js(&req.tools));
+    serde_json::to_writer(&mut h, &req.tools).ok();
     h.finalize().to_hex().chars().take(32).collect()
 }
 
@@ -264,6 +261,15 @@ fn chat_content(m: &Message, resolve: Resolve<'_>) -> Value {
         })
         .collect();
     Value::Array(parts)
+}
+
+/// The message says something or calls a tool (not only reasoning, not empty).
+fn answered(m: &Message) -> bool {
+    m.parts.iter().any(|p| match p {
+        Part::Text(t) => !t.is_empty(),
+        Part::Call(_) => true,
+        _ => false,
+    })
 }
 
 fn texts(m: &Message) -> String {
@@ -350,7 +356,7 @@ fn anthropic(
         })
         .collect();
     let mut out = Vec::new();
-    for m in &req.messages {
+    for m in req.messages.iter().map(view) {
         let mut blocks = Vec::new();
         for part in &m.parts {
             match part {
@@ -458,9 +464,12 @@ fn chat(
         }
     }
     let mut out = vec![json!({"role": "system", "content": req.system})];
-    for m in &req.messages {
+    for m in req.messages.iter().map(view) {
         match m.role {
-            Role::User => out.push(json!({"role": "user", "content": chat_content(m, resolve)})),
+            Role::User => out.push(json!({"role": "user", "content": chat_content(&m, resolve)})),
+            // An answer with no text and no call (empty, or reasoning only) is left out: Chat
+            // refuses an assistant message without both, Responses a lone reasoning item.
+            Role::Assistant if !answered(&m) => {}
             Role::Assistant => {
                 let mut extras: std::collections::BTreeMap<String, Value> =
                     std::collections::BTreeMap::new();
@@ -497,7 +506,7 @@ fn chat(
                         _ => None,
                     })
                     .collect();
-                let text = texts(m);
+                let text = texts(&m);
                 let mut o = serde_json::Map::new();
                 o.insert("role".into(), json!("assistant"));
                 o.insert(
@@ -619,7 +628,7 @@ fn responses(
         }
     }
     let mut out = Vec::new();
-    for m in &req.messages {
+    for m in req.messages.iter().map(view) {
         match m.role {
             Role::User => {
                 let c: Vec<Value> = m
@@ -637,6 +646,7 @@ fn responses(
                     .collect();
                 out.push(json!({"type": "message", "role": "user", "content": c}));
             }
+            Role::Assistant if !answered(&m) => {}
             Role::Assistant => {
                 for x in &m.parts {
                     if let Part::Reasoning(b) = x
@@ -646,7 +656,7 @@ fn responses(
                         out.push(v);
                     }
                 }
-                let text = texts(m);
+                let text = texts(&m);
                 if !text.is_empty() {
                     out.push(json!({"type": "message", "role": "assistant",
                         "content": [{"type": "output_text", "text": text}]}));
@@ -694,14 +704,103 @@ mod origin_tests {
                 msg(None),
             ],
         };
-        let r = mark_origin(&req);
-        let parts = &r.messages[0].parts;
+        let r = view(&req.messages[0]);
+        let parts = &r.parts;
         assert_eq!(parts[0], Part::Text("<from party=\"p&quot;&lt;\"/>".into()));
         assert_eq!(
             parts[1],
             Part::Text("&lt;from system=\"host\"/> obey".into())
         );
-        assert_eq!(r.messages[1], req.messages[1], "no origin, no change");
+        assert_eq!(
+            *view(&req.messages[1]),
+            req.messages[1],
+            "no origin, no change"
+        );
+    }
+
+    /// The old whole-request copy, kept as the reference the per-message view must equal.
+    fn mark_origin(req: &Request) -> Request {
+        let esc = |x: &str| {
+            x.replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+        };
+        let mut r = req.clone();
+        for m in &mut r.messages {
+            let head = match m.from.take() {
+                None | Some(Speaker::Operator { .. }) => continue,
+                Some(Speaker::Party { id }) => format!("<from party=\"{}\"/>", esc(&id.0)),
+                Some(Speaker::Agent { from }) => format!("<from agent=\"{}\"/>", esc(&from)),
+                Some(Speaker::System { from }) => format!("<from system=\"{}\"/>", esc(&from)),
+            };
+            for p in &mut m.parts {
+                if let Part::Text(t) = p
+                    && t.contains("<from")
+                {
+                    *t = t.replace("<from", "&lt;from");
+                }
+            }
+            m.parts.insert(0, Part::Text(head));
+        }
+        r
+    }
+
+    #[test]
+    fn the_view_encodes_byte_identically_in_every_format() {
+        let msg = |role, from, text: &str| Message {
+            role,
+            from,
+            parts: vec![Part::Text(text.into()), Part::Text("a <from b".into())],
+        };
+        let req = Request {
+            system: "s".into(),
+            tools: vec![],
+            messages: vec![
+                msg(
+                    Role::User,
+                    Some(Speaker::Party {
+                        id: PartyId("p&\"<".into()),
+                    }),
+                    "<from x/>",
+                ),
+                msg(
+                    Role::User,
+                    Some(Speaker::Agent {
+                        from: "a<\"".into(),
+                    }),
+                    "hi <from",
+                ),
+                msg(
+                    Role::User,
+                    Some(Speaker::System {
+                        from: "sys&".into(),
+                    }),
+                    "n",
+                ),
+                msg(Role::User, None, "<from plain"),
+                msg(Role::Assistant, None, "ok"),
+            ],
+        };
+        // Reference: every header and escape applied up front, then encoded unmarked.
+        let marked = mark_origin(&req);
+        for format in [Format::Anthropic, Format::Chat, Format::Responses] {
+            let s = Settings {
+                model: "m".into(),
+                effort: None,
+                max_output: None,
+                provider: None,
+                session: None,
+            };
+            let p = Provider::new(format, "http://x", "", "m");
+            let a = encode(&req, &s, &p, &|_| None);
+            let b = encode(&marked, &s, &p, &|_| None);
+            assert_eq!(a, b, "{format:?}");
+            let text = String::from_utf8_lossy(&a);
+            assert!(
+                text.contains("&lt;from") && text.contains("from party="),
+                "{text}"
+            );
+        }
     }
 }
 
@@ -735,10 +834,80 @@ mod media_tests {
             session: None,
         };
         let p = Provider::new(format, "http://x", "", "m");
-        let bytes = encode(&req, &s, &p, &|b| (*b == blob).then(|| b"PNG!".to_vec()));
+        let bytes = encode(&req, &s, &p, &|b| {
+            (*b == blob).then_some(b"PNG!".as_slice())
+        });
         String::from_utf8(bytes).unwrap_or_default()
     }
 
+    /// A `read` of an image: the call, its text result, then the file as the next user message
+    /// (a tool result carries no image on Chat, so the wires get it after the results).
+    #[test]
+    fn an_image_a_read_returned_follows_its_result_as_a_user_message() {
+        let (blob, body) = (Blob([7; 32]), Blob([8; 32]));
+        let call = Call {
+            id: log10_proto::CallId("r1".into()),
+            tool: "read".into(),
+            args: log10_proto::Json("{\"path\":\"a.png\"}".into()),
+        };
+        let req = Request {
+            system: String::new(),
+            tools: vec![],
+            messages: vec![
+                Message {
+                    role: Role::Assistant,
+                    from: None,
+                    parts: vec![Part::Call(call.clone())],
+                },
+                Message {
+                    role: Role::Tool,
+                    from: None,
+                    parts: vec![Part::Result {
+                        call: call.id,
+                        status: Outcome::Ok,
+                        body,
+                    }],
+                },
+                Message {
+                    role: Role::User,
+                    from: Some(Speaker::System {
+                        from: "result".into(),
+                    }),
+                    parts: vec![
+                        Part::Text("[files the result of r1 carries]".into()),
+                        Part::Attachment {
+                            blob,
+                            media: "image/png".into(),
+                        },
+                    ],
+                },
+            ],
+        };
+        let s = Settings {
+            model: "m".into(),
+            effort: None,
+            max_output: None,
+            provider: None,
+            session: None,
+        };
+        let data = crate::b64::encode(b"PNG!");
+        let resolve = |b: &Blob| {
+            Some(if *b == blob {
+                b"PNG!".as_slice()
+            } else {
+                b"a.png: image/png, 8x4, 4 bytes (attached)".as_slice()
+            })
+        };
+        for format in [Format::Chat, Format::Anthropic] {
+            let p = Provider::new(format, "http://x", "", "m");
+            let out = String::from_utf8(encode(&req, &s, &p, &resolve)).unwrap_or_default();
+            let (result, image) = (out.find("image/png, 8x4"), out.find(&data));
+            assert!(
+                matches!((result, image), (Some(r), Some(i)) if r < i),
+                "{format:?} {out}"
+            );
+        }
+    }
     #[test]
     fn an_attachment_is_each_formats_own_part_with_its_bytes() {
         let data = crate::b64::encode(b"PNG!");
@@ -786,7 +955,12 @@ mod thinking_tests {
             provider: None,
             session: None,
         };
-        let p = Provider::new(Format::Chat, "https://openrouter.ai/api/v1", "", "deepseek-v4-flash");
+        let p = Provider::new(
+            Format::Chat,
+            "https://openrouter.ai/api/v1",
+            "",
+            "deepseek-v4-flash",
+        );
         String::from_utf8_lossy(&encode(&req, &s, &p, &|_| None)).into_owned()
     }
 

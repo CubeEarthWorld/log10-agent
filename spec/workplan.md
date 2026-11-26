@@ -5,13 +5,13 @@
 
 ## 1. 担当の決め方
 
-所有者の指示（2026-11-11、最新）：難しい作業は Opus 5.5、実装は Sonnet 5.5、非常に簡単な作業と Lean の証明は OpenCode Go の DeepSeek V4.1 Flash が行う。Fable 5.2 は使わない。進行役はこのセッション（Opus 5.5）が務める。
+所有者の指示（2026-11-11、最新）：難しい作業は Opus 5.5、実装は Sonnet 5.5、非常に簡単な作業と Why3 の証明は OpenCode Go の DeepSeek V4.1 Flash が行う。Fable 5.2 は使わない。進行役はこのセッション（Opus 5.5）が務める。
 
 | 担当 | 仕事 | 呼び方 |
 | --- | --- | --- |
-| Opus 5.5 | 難しい作業：安全に関わる実装（セル、出口）、調査が主の試作、レビュー、Lean の命題 | Agent ツール（effort medium） |
+| Opus 5.5 | 難しい作業：安全に関わる実装（セル、出口）、調査が主の試作、レビュー、Why3 の命題 | Agent ツール（effort medium） |
 | Sonnet 5.5 | 実装と移植、修正 | Agent ツール（effort medium） |
-| DeepSeek V4.1 Flash（OpenCode Go） | Lean の証明、試験と lint の実行、ログの要約、棚卸し、機械的な編集 | `opencode run --model opencode-go/deepseek-v4.1-flash` |
+| DeepSeek V4.1 Flash（OpenCode Go） | Why3 の証明、試験と lint の実行、ログの要約、棚卸し、機械的な編集 | `opencode run --model opencode-go/deepseek-v4.1-flash` |
 
 Qwen は使わない（所有者、同日）。
 
@@ -63,7 +63,7 @@ Qwen は使わない（所有者、同日）。
 | W12 | 指揮（`spawn`、スケジューラ、注意の列、きっかけ、A2A の対応づけ） | Sonnet（Opus がレビュー） | W6 | 済（本番 約 2,950 行で目標超え。新しい crate 全体で試験 154 件合格。`a2a-lf` 0.4.2。予定とファイル監視のきっかけは未実装。レビューで High 4・Medium 6・Low 5） |
 | W12c | W12 の修正：レビューの指摘 15 件、`conductor/mod.rs` の分割と削減、不安定な試験の原因 | Sonnet | W12 のレビュー | 済（15 件すべて修正。最大のファイルは 755 行。削減の目標は未達で +53 行。不安定な試験の原因は試験用フォルダの名前の衝突で、100 回失敗 0） |
 | W16h | ツール系の穴探し（所有者の指示）：cell・catalog・MCP・HostTool・符号化・派遣の経路 | Opus | W16 前半、W12c | 済（High 3：一時ファイル名の予測でリンク経由の外部上書き〔再現〕、ジャンクション経由の脱出〔再現〕、Linux で `.git` ごと差し替え〔推定〕。Medium 5、Low 3、つまるところ 5）。セル側は Opus が修正中、一覧・MCP 側は W16 後半で修正 |
-| W12d | 予定（cron）とファイル監視のきっかけ、費用の計算。Lean の「承認」と `brief` のモデルを新しい kernel に合わせて凍結し直す | Sonnet（Lean の命題は Opus） | W12c | 未着手 |
+| W12d | 予定（cron）とファイル監視のきっかけ、費用の計算。Why3 の「承認」と `brief` のモデルを新しい kernel に合わせて凍結し直す | Sonnet（Why3 の命題は Opus） | W12c | 未着手 |
 | W12b | A2A の外部接続：`a2a-server-lf` で log10 を A2A エージェントとして公開、`a2a-client-lf` で外のエージェントへ委任 | Sonnet（Opus がレビュー） | W12 | 未着手 |
 | W16 | 大量の道具と MCP：見せ方の 3 段階、道具の配列を固定したままの読み込み（Anthropic は `defer_loading` と `tool_reference`、他は橋渡し）、一覧と BM25 の検索、`rmcp` による MCP、見せた道具だけを実行、CLI と TUI での道具の選択、組み込むアプリ向けの道具登録 API（`ToolProvider`）。設計 3.4「大量の道具と MCP」 | Opus（所有者の指定） | W12c | 前半済（本番 約 1,050 行。500 個の道具でも Anthropic 形式の数える分は 1,478B で一定、他の形式は 1,782B で一定。`rmcp` 3.9.0 は stdio だけ。既存の欠陥：Anthropic の道具が `input_schema` でなく `parameters` で送られていたのを修正）。後半も済（session・actor へのつなぎ込み、`Admin::Loaded`、`ends_turn()`、グループの掘り下げ、打ち間違いの自動読み込み、穴探しの 8 件。新しい crate 全体で試験 259 件合格。残り：MCP の長い結果の全文が作業領域の外にあり `read` で読めない、指揮の子に host の道具を渡していない、`tool_reference` は実 API で未検証） |
 | W18 | 大量の道具のベンチマーク（所有者の指示）：`crates/log10-bench`。30・300・1,000 個の合成の道具（名前の重複、同義語、日本語を含む）、約 35 の課題、全部常時・探して使う・グループの掘り下げが要る場合の比較。実験は W16 後半の後。問題は穴探し（W16h）の指摘と合わせて直す。既存の自作ベンチマークもこの crate にまとめる（所有者の指示）：W8 の pi との比較を `log10-bench coding` に、メモリ使用量の計測を `log10-bench rss` に移す | Sonnet（作成）、進行役（実験と判断） | W16 | 1 回目の実験済（Muse Ember、費用 約 $1.62）。解決率 direct/探して使う：30 個 98%/90%、300 個 95%/88〜90%、1,000 個 92%/85%。1 課題の入力は 300 個で 140k→17k、1,000 個で 453k→23k トークン。最多の失敗は「一覧に見えた名前を読み込まずに `tool_call` して拒否され続ける」。coding は pi に対し 3 条件とも合格。rss は契約内だが 9.8MB 台の単発あり。Opus の修正は済（名前の完全一致で暗黙に読み込み「先に探せ」の拒否を廃止、`direct_budget` 24KB で小さな一覧は全部常時、一覧の案内 105B、「合う道具がなければそう言う」を共通文に、MCP の長い結果を作業領域へ、不安定な試験 2 件の原因を除去〔負荷下 40 回失敗 0〕、起動時の DLL の遅延読み込みでピークのメモリ 6.7MB→4.7MB〔`--version`〕・7.3MB→5.3MB〔`exec --dump-request`〕）。3 回目（計測の修正後、費用 約 $0.42、累計 約 $2.0）：解決率は 30 個で既定（auto＝全部常時）98%、300 個で direct 95%・auto 90%・groups 98%・deferred 85〜92%、1,000 個で auto 92%・groups 92%・deferred 88%。「先に探せ」の拒否は消滅。グループの説明を残した小さな一覧（groups）が最も良く、既定をそちらに寄せるかは次の課題。残る失敗：使える道具がない課題で無関係な道具を呼ぶ（5 件）、引数の誤りの繰り返し。rss は `--version` 4.70MB、`exec --dump-request` 5.39MB（中央値） |
@@ -71,7 +71,7 @@ Qwen は使わない（所有者、同日）。
 | W17 | zenist_todo の移行：`log10-core`・保存した `log10-std` から、`log10-kernel`・`log10-host` と `ToolProvider` へ。アプリの道具は少数を direct、残りを deferred | Sonnet（別セッション、zenist_todo のリポジトリ） | W16、W16b | 未着手 |
 | W19 | 新しい Core・Std の公開（所有者の指示、2026-11-12）：`log10-proto`・`log10-kernel`・`log10-host`・`log10-cell`（と `log10`・`log10-bench`）をコミットして main に直接プッシュし、Git のタグ（`v0.1.0`）を付ける。crates.io には公開しない。条件：W18 の修正と再測の完了、4 crate の別文脈の最終レビューで High 0、fmt・clippy・試験 3 回で失敗 0、禁止の暗号ライブラリが依存にないこと、キーがリポジトリのどこにもないこと | 進行役 | W18 の修正と再測 | 最終レビュー済（判定：条件つき。High 1：出荷する `log10` が OS の境界も承認もなしにシェルを実行する。Medium 4、Low 6、パッケージ 2〔bench も一緒にコミットすること、版を 0.1.0 に〕）。修正済（`--no-sandbox` なしでは read だけ、ありなら TUI・host は書き込みとシェルのたびに確認、exec はフラグを同意として記録。セルの道具も判定と Grant の redeem を通る。M1〜M4・L1〜L4、版 0.1.0、README。試験 3 回とも 274 件合格、禁止の暗号ライブラリなし）。**公開済（2026-11-12）**：コミットを main にプッシュし、タグ `v0.1.0` を付けた。新しい crate の試験 307 件合格、実際のキーはリポジトリに 0 件 |
 | W13 | GUI（殻、view、フリート表示） | Sonnet（Opus がレビュー） | W12 | 未着手 |
-| W14 | Lean のモデルと半自動の証明 | Opus（命題）、DeepSeek（証明と棚卸し） | W1b | 命題 50 件のうち 46 件を証明済み（自動 21 件、DeepSeek の 3 巡で 25 件。標準以外の公理 0）。未証明はスケジューラの 4 件（`inv_step`、`budget_never_exceeded`、`replay_reproduces_live`、`resume_idempotent`）。W12c で kernel（Admin の型、sched の `Charged`、brief）が変わったので、命題を作り直して凍結し直してから（W12d）、残りを補題に分けて再び回す |
+| W14 | Why3 のモデルと半自動の証明 | Opus（命題）、DeepSeek（証明と棚卸し） | W1b | 30 件中 23 件を証明済み（cvc5、z3 は予備、`axiom`・`admit` 0）。未証明は 7 件: `nested_labels_tighten_next`・`outside_allow_needs_rule`（判定単調性の補題がタイムアウト）、`budget_never_exceeded`・`starts_within_budget`（sched の step 不変条件が未完）、`layer_single_pass_equiv`、`sched_complete_no_new_orphans`、`project_resultsFor_equiv`。残りを補題に分けて回す |
 
 並べて進められる組:
 
@@ -225,15 +225,15 @@ W4 からの引き継ぎ（W6 で直す）:
 | T1 | TUI の見た目の復元（2 行のクローム、灰・赤・橙だけ、ツール1行、パレット）。ratatui なし、RSS 10,000,000 B 以下 | Opus | 未着手 |
 | P1 | `scripts/install.ps1`（`%LOCALAPPDATA%\Programs\log10-agent\`、スタートメニュー、旧版と並存、更新は再実行） | Sonnet | 未着手 |
 
-### W14 Lean（Opus が命題、DeepSeek が証明、Haiku が棚卸し）
+### W14 Why3（Opus が命題、DeepSeek が証明、Haiku が棚卸し）
 
 - 設計：5 の9つの不変条件。
-- 成果物：`spec/lean` の新しいプロジェクト。命題のファイルと、そのハッシュの一覧。証明のファイル。証明を回すスクリプト。
+- 成果物：`spec/why3/model` のモデルと命題のファイル。そのハッシュの一覧（`model/statements.sha256`）。補題のファイル。証明を回すスクリプト（`scripts/why3-prove.sh`）。
 - 手順：
-  - Opus が kernel の純関数を Lean のモデルに写し、9つの命題を書いて凍結する。
-  - スクリプトが `lake build` を走らせ、失敗した定理ごとに「ゴールとエラー」だけを DeepSeek に渡す。まず `omega`・`simp`・`decide`・`aesop` を試す。
-  - Haiku が `sorry` と公理の棚卸しを出す。
-- 受け入れ：`lake build` が警告なしで通る。`#print axioms` に `sorryAx` がない。命題のハッシュが凍結時と同じである。
+  - Opus が kernel の純関数を Why3 のモデルに写し、命題を書いて凍結する。
+  - スクリプトが Docker の `log10-why3`（Why3・cvc5・z3）で全ゴールを走らせ（`split_vc`）、失敗したゴールごとに「ゴールとエラー」だけを DeepSeek に渡す。
+  - Haiku が証明済み・未証明の棚卸しを出す。
+- 受け入れ：`scripts/why3-prove.sh --strict` が未証明 0 で通る。`axiom`・`admit` がない。命題のハッシュが凍結時と同じである。
 
 ## 5. 進行役の手順
 

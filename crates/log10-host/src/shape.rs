@@ -30,8 +30,22 @@ pub async fn shape(mut out: Output, name: &str, cell: &dyn Cell) -> Output {
         Err(e) => format!("full output not kept: {e}"),
     };
     let s = &out.model;
-    let head = s.get(..floor_char(s, HEAD)).unwrap_or_default();
-    let tail = s.get(floor_char(s, len - TAIL)..).unwrap_or_default();
+    // Cut at line ends (a line is read whole or not at all), never mid-character; text with no
+    // newline near the cut is cut at the character instead.
+    let mut head_end = floor_char(s, HEAD);
+    if let Some(nl) = s.get(..head_end).and_then(|h| h.rfind('\n'))
+        && nl + 1 >= HEAD / 2
+    {
+        head_end = nl + 1;
+    }
+    let mut tail_start = floor_char(s, len - TAIL);
+    if let Some(nl) = s.get(tail_start..).and_then(|t| t.find('\n'))
+        && nl < TAIL / 2
+    {
+        tail_start += nl + 1;
+    }
+    let head = s.get(..head_end).unwrap_or_default();
+    let tail = s.get(tail_start..).unwrap_or_default();
     let cut = len - head.len() - tail.len();
     let mut note = format!("\n[... {cut}{CUT}{kept} ...]\n");
     // The note itself is bounded by the cell's error text; keep the total under the limit.
@@ -54,6 +68,24 @@ mod tests {
             .unwrap();
         let o = rt.block_on(shape(Output::ok(s), "c1", &cell));
         (o, cell)
+    }
+
+    /// A long body (a `/skill`'s, a log) is cut between lines: the head ends with a whole line
+    /// and the tail starts with one; multi-byte text is never split.
+    #[test]
+    fn a_long_body_is_cut_at_line_ends() {
+        let line = "ログの一行 with some ascii text, numbered\n";
+        let body = line.repeat(LIMIT / line.len() * 2);
+        let (o, _) = run(body);
+        let (head, rest) = o.model.split_once("\n[... ").unwrap();
+        let (_, tail) = rest.split_once(" ...]\n").unwrap();
+        assert!(head.ends_with(line), "head ends mid-line");
+        assert!(
+            tail.starts_with(line),
+            "tail starts mid-line: {:?}",
+            tail.get(..40)
+        );
+        assert!(o.model.len() <= LIMIT);
     }
 
     #[test]

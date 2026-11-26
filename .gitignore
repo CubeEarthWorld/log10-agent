@@ -2,7 +2,6 @@
 **/target/
 **/__pycache__/
 *.py[cod]
-**/.lake/
 *.swp
 .DS_Store
 /bench/results/raw/

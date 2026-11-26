@@ -5,7 +5,7 @@
 
 use super::{Header, Store};
 use crate::error::Error;
-use log10_kernel::log::{Link, Log, LogError, blob};
+use log10_kernel::log::{Link, LogError, blob, link_of, next_link};
 use log10_proto::{Blob, Entry, Seq, SessionId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -20,10 +20,19 @@ use tokio::sync::Mutex;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Serialize, Deserialize)]
+/// A stored line as read: the entry stays a JSON value until its link is checked, so the chain
+/// covers what was written, not what today's `Entry` would write (fields added since with a
+/// serde default would otherwise break every older log).
+#[derive(Deserialize)]
 struct Line {
-    e: Entry,
+    e: serde_json::Value,
     h: String,
+}
+
+#[derive(Serialize)]
+struct LineRef<'a> {
+    e: &'a Entry,
+    h: &'a str,
 }
 
 /// Makes a directory entry (a new file, a rename) durable: POSIX fsyncs the file, not its name.
@@ -45,6 +54,10 @@ struct Writer {
     n: u64,
     head: Link,
     header: Header,
+    /// The header file lags `header` (it is written at `sync`, on a change a list shows, on
+    /// `header()`/`list()` and on drop, not per append).
+    dirty: bool,
+    dir_synced: bool,
 }
 
 /// `None` until the first append opens the writer, and again after a failed write (the next
@@ -69,7 +82,7 @@ fn log_err(e: LogError) -> Error {
     corrupt(format!("{e:?}"))
 }
 
-fn parse(raw: &[u8]) -> Option<(Entry, Link)> {
+fn parse(raw: &[u8]) -> Option<(serde_json::Value, Link)> {
     let l = serde_json::from_slice::<Line>(raw).ok()?;
     Some((l.e, *blake3::Hash::from_hex(&l.h).ok()?.as_bytes()))
 }
@@ -111,14 +124,17 @@ fn scan(lines: &[&[u8]], from: usize) -> Result<Scan, Error> {
     for (k, raw) in tail.iter().enumerate() {
         let i = start + k;
         let last = i + 1 == lines.len();
-        let ok = parse(raw).and_then(|(e, h)| {
-            let mut log = Log::restore(vec![], vec![prev]);
-            let next = log
-                .append(e.clone())
-                .ok()
-                .and_then(|_| log.links().last().copied());
-            (next == Some(h)).then_some((e, h))
-        });
+        let ok = match parse(raw) {
+            Some((v, h)) if link_of(&prev, &v).ok() == Some(h) => {
+                match serde_json::from_value::<Entry>(v) {
+                    Ok(e) => Some((e, h)),
+                    // Written whole (its link holds) by a version that knows more: never a torn
+                    // tail to cut.
+                    Err(err) => return Err(corrupt(format!("line {i}: {err}"))),
+                }
+            }
+            _ => None,
+        };
         match ok {
             Some((e, h)) => {
                 prev = h;
@@ -245,6 +261,10 @@ impl FsStore {
                 for e in &full.entries {
                     h.apply(e);
                 }
+                // Written now, not at the next flush: a file whose `seq` equals the log length
+                // must hold this log's header, or a crash after a torn-tail cut and one more
+                // append would leave a stale file that looks current (header_lazy.mlw).
+                drop(self.write_header(&h).await);
                 h
             }
         };
@@ -259,6 +279,8 @@ impl FsStore {
             n,
             head,
             header,
+            dirty: false,
+            dir_synced: n > 0,
         })
     }
 
@@ -274,6 +296,47 @@ impl FsStore {
         }
         Ok(())
     }
+
+    /// Writes the header file if it lags; a failed write stays pending.
+    async fn flush_header(&self, w: &mut Writer) {
+        if w.dirty && self.write_header(&w.header).await.is_ok() {
+            w.dirty = false;
+        }
+    }
+
+    /// The slot of a session this store has written, without making one.
+    fn existing(&self, id: &SessionId) -> Option<Slot> {
+        let w = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        w.get(&id.0).cloned()
+    }
+}
+
+impl Drop for FsStore {
+    /// A writer's pending header is written on close: other processes lag at most to here.
+    fn drop(&mut self) {
+        let writers = self
+            .writers
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for slot in writers.values() {
+            let Ok(guard) = slot.try_lock() else { continue };
+            let Some(w) = guard.as_ref().filter(|w| w.dirty) else {
+                continue;
+            };
+            let Ok(name) = session_name(&w.header.session) else {
+                continue;
+            };
+            let path = self.root.join("sessions").join(format!("{name}.head"));
+            let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_extension(format!("head.{}-{n}.tmp", std::process::id()));
+            let done = serde_json::to_vec(&w.header).ok().is_some_and(|b| {
+                std::fs::write(&tmp, b).is_ok() && std::fs::rename(&tmp, &path).is_ok()
+            });
+            if !done {
+                drop(std::fs::remove_file(&tmp));
+            }
+        }
+    }
 }
 
 impl Store for FsStore {
@@ -284,24 +347,15 @@ impl Store for FsStore {
             *guard = Some(self.open_writer(session).await?);
         }
         let w = guard.as_mut().ok_or_else(|| corrupt("writer"))?;
-        // Reuse the kernel's chain function: a log holding only the previous link.
-        let mut log = Log::restore(vec![], vec![w.head]);
-        log.append(entry.clone()).map_err(log_err)?;
-        let next = *log.links().last().ok_or_else(|| corrupt("empty chain"))?;
-        let mut line = serde_json::to_vec(&Line {
-            e: entry.clone(),
-            h: hex(&next),
+        let next = next_link(&w.head, entry).map_err(log_err)?;
+        let mut line = serde_json::to_vec(&LineRef {
+            e: entry,
+            h: &hex(&next),
         })?;
         line.push(b'\n');
-        let first = w.n == 0;
         let written = async {
             w.file.write_all(&line).await?;
             w.file.flush().await?;
-            w.file.sync_data().await?;
-            if first {
-                // The journal's directory entry must survive a crash too.
-                sync_dir(&self.root.join("sessions")).await?;
-            }
             Ok::<(), std::io::Error>(())
         }
         .await;
@@ -313,17 +367,55 @@ impl Store for FsStore {
         let seq = Seq(w.n);
         w.n += 1;
         w.head = next;
+        let shown = (w.header.title.is_empty(), w.header.state);
         w.header.apply(entry);
-        // The entry is durable; a header that fails to land is rebuilt by the next writer.
-        drop(self.write_header(&w.header).await);
+        w.dirty = true;
+        // What a list shows (the first title, the status) and the file's first write go out at
+        // once; the rest at `sync`.
+        if w.n == 1 || shown != (w.header.title.is_empty(), w.header.state) {
+            self.flush_header(w).await;
+        }
         Ok(seq)
+    }
+
+    /// One fsync for a whole turn's entries (the group commit). A session with no writer has
+    /// nothing pending.
+    async fn sync(&self, session: &SessionId) -> Result<(), Error> {
+        let slot = self.slot(session);
+        let mut guard = slot.lock().await;
+        let Some(w) = guard.as_mut() else {
+            return Ok(());
+        };
+        let written = async {
+            w.file.sync_data().await?;
+            if !w.dir_synced {
+                // The journal's directory entry must survive a crash too.
+                sync_dir(&self.root.join("sessions")).await?;
+                w.dir_synced = true;
+            }
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+        if let Err(e) = written {
+            // The data may be partially on disk: the writer is repaired on the next append.
+            *guard = None;
+            return Err(e.into());
+        }
+        self.flush_header(w).await;
+        Ok(())
     }
 
     async fn read(&self, session: &SessionId, from: Seq) -> Result<Vec<Entry>, Error> {
         let path = self.path(session, "jsonl")?;
-        let slot = self.slot(session);
+        let existing = {
+            let w = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+            w.get(&session.0).cloned()
+        };
         // An append of ours never interleaves with this read.
-        let _guard = slot.lock().await;
+        let _guard = match existing.as_ref() {
+            Some(slot) => Some(slot.lock().await),
+            None => None,
+        };
         let bytes = read_or_empty(&path).await?;
         let from = usize::try_from(from.0).unwrap_or(usize::MAX);
         // Another process's writer may be mid-line: a torn tail is left out, never truncated here.
@@ -331,6 +423,11 @@ impl Store for FsStore {
     }
 
     async fn header(&self, session: &SessionId) -> Result<Option<Header>, Error> {
+        if let Some(slot) = self.existing(session)
+            && let Some(w) = slot.lock().await.as_mut()
+        {
+            self.flush_header(w).await;
+        }
         let bytes = read_or_empty(&self.path(session, "head")?).await?;
         if bytes.is_empty() {
             return Ok(None);
@@ -341,14 +438,27 @@ impl Store for FsStore {
     }
 
     async fn list(&self) -> Result<Vec<Header>, Error> {
-        let mut dir = fs::read_dir(self.root.join("sessions")).await?;
         let mut out = Vec::new();
+        let mut dir = fs::read_dir(self.root.join("sessions")).await?;
         while let Some(ent) = dir.next_entry().await? {
             let name = ent.file_name().to_string_lossy().into_owned();
-            if let Some(id) = name.strip_suffix(".head")
-                && let Ok(Some(h)) = self.header(&SessionId(id.to_owned())).await
-            {
-                out.push(h);
+            let Some(id) = name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            let id = SessionId(id.to_owned());
+            match self.header(&id).await {
+                Ok(Some(h)) => out.push(h),
+                // The header is written after the log and its errors are not the append's: a
+                // missing or damaged one is rebuilt from the log, so the session stays listed.
+                _ => {
+                    if let Ok(entries) = self.read(&id, Seq(0)).await {
+                        let mut h = Header::new(id);
+                        for e in &entries {
+                            h.apply(e);
+                        }
+                        out.push(h);
+                    }
+                }
             }
         }
         out.sort_by(|a, b| a.session.cmp(&b.session));
@@ -358,8 +468,12 @@ impl Store for FsStore {
     async fn put_blob(&self, bytes: &[u8]) -> Result<Blob, Error> {
         let b = blob(bytes);
         let (path, h) = self.blob_path(&b);
-        if fs::try_exists(&path).await? {
-            return Ok(b);
+        // Same name, same size: stored. A damaged copy (cut short) is written again.
+        match fs::metadata(&path).await {
+            Ok(m) if m.len() == bytes.len() as u64 => return Ok(b),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         let dir = path.parent().ok_or_else(|| corrupt("blob path"))?;
         fs::create_dir_all(dir).await?;
@@ -407,6 +521,42 @@ impl Store for FsStore {
         } else {
             Err(corrupt(format!("blob {h} does not match its hash")))
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests"
+)]
+mod tmp_measure {
+    use super::*;
+    use crate::testutil::{said, tmp};
+    use log10_proto::SessionId;
+
+    fn sid() -> SessionId {
+        SessionId("s1".into())
+    }
+
+    /// Speed report: per-append latency without the per-entry fsync (one `sync` per turn now).
+    #[tokio::test(flavor = "current_thread")]
+    async fn append_latency_report() {
+        let d = tmp("measure");
+        let store = FsStore::open(&d).unwrap();
+        let n = 300;
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            store.append(&sid(), &said(&format!("m{i}"))).await.unwrap();
+        }
+        let per = t0.elapsed().as_micros() as f64 / n as f64;
+        println!("append per-entry: {per:.0}us");
+        store.sync(&sid()).await.unwrap();
+        // The synced journal reads back complete after a drop of the writer.
+        drop(store);
+        let store = FsStore::open(&d).unwrap();
+        assert_eq!(store.read(&sid(), Seq(0)).await.unwrap().len(), n);
     }
 }
 
@@ -562,16 +712,16 @@ mod tests {
         };
         store.append(&s, &turn).await.unwrap();
         store.append(&s, &turn).await.unwrap();
-        let fork = Entry::Admin(Admin::Fork {
+        let fork = Entry::Admin(Box::new(Admin::Fork {
             parent: SessionId("p".into()),
             at: Seq(4),
-        });
+        }));
         store.append(&s, &fork).await.unwrap();
-        let end = Entry::Admin(Admin::End {
+        let end = Entry::Admin(Box::new(Admin::End {
             status: Status::Completed,
             verified: true,
             summary: "s".into(),
-        });
+        }));
         store.append(&s, &end).await.unwrap();
         // Destroy the log: listing still works, because it never opens it.
         std::fs::write(d.join("sessions").join("s1.jsonl"), b"garbage").unwrap();
@@ -633,5 +783,352 @@ mod tests {
             let id = SessionId(bad.into());
             assert!(store.append(&id, &said("x")).await.is_err(), "{bad}");
         }
+    }
+
+    /// A line written by an older version, before a field with a serde default existed (here
+    /// `Usage.reasoning` and `cost_micros`), still follows its chain: the link covers what was
+    /// stored. Before, such a log read as corrupt and its last line was cut as torn.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_log_from_before_a_defaulted_field_still_reads_and_appends() {
+        let d = tmp("old-line");
+        let path = filled(&d).await;
+        let bytes = std::fs::read(&path).unwrap();
+        let all = lines(&bytes);
+        let prev = parse(all[2]).unwrap().1;
+        let old = serde_json::json!({"turn": {"text": "t", "reasoning": [], "calls": [],
+            "usage": {"input": 1, "output": 2, "cache_read": 0, "cache_write": 0},
+            "model": "m"}});
+        let h = link_of(&prev, &old).unwrap();
+        let mut text = String::from_utf8(bytes).unwrap();
+        text.push_str(&serde_json::json!({"e": old, "h": hex(&h)}).to_string());
+        text.push('\n');
+        std::fs::write(&path, &text).unwrap();
+        let store = FsStore::open(&d).unwrap();
+        let got = store.read(&sid(), Seq(0)).await.unwrap();
+        assert_eq!(got.len(), 4);
+        assert!(matches!(&got[3], Entry::Turn { usage, .. } if usage.output == 2));
+        assert_eq!(store.append(&sid(), &said("e")).await.unwrap(), Seq(4));
+        assert_eq!(store.read(&sid(), Seq(0)).await.unwrap().len(), 5);
+    }
+
+    /// A whole line (its link holds) that this version cannot decode is an error, never a torn
+    /// tail the writer cuts away.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_whole_line_from_a_newer_version_is_never_cut() {
+        let d = tmp("new-line");
+        let path = filled(&d).await;
+        let bytes = std::fs::read(&path).unwrap();
+        let prev = parse(lines(&bytes)[2]).unwrap().1;
+        let newer = serde_json::json!({"brand_new_kind": {"x": 1}});
+        let h = link_of(&prev, &newer).unwrap();
+        let mut text = String::from_utf8(bytes).unwrap();
+        text.push_str(&serde_json::json!({"e": newer, "h": hex(&h)}).to_string());
+        text.push('\n');
+        std::fs::write(&path, &text).unwrap();
+        let store = FsStore::open(&d).unwrap();
+        assert!(matches!(
+            store.append(&sid(), &said("x")).await,
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "nothing cut");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn control_characters_and_unicode_stay_on_one_line_and_round_trip() {
+        let d = tmp("unicode");
+        let store = FsStore::open(&d).unwrap();
+        let nasty = "a\nb\r\n\u{0}\u{1b}[31m\u{7f}\u{2028}\u{2029}\u{feff}é🙂\"\\";
+        let e = said(nasty);
+        store.append(&sid(), &e).await.unwrap();
+        store.append(&sid(), &said("after")).await.unwrap();
+        let raw = std::fs::read(d.join("sessions").join("s1.jsonl")).unwrap();
+        assert_eq!(raw.iter().filter(|b| **b == b'\n').count(), 2);
+        drop(store);
+        let store = FsStore::open(&d).unwrap();
+        assert_eq!(
+            store.read(&sid(), Seq(0)).await.unwrap(),
+            vec![e, said("after")]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_appends_to_one_session_get_distinct_seqs_and_one_chain() {
+        let d = tmp("same-session");
+        let store = FsStore::open(&d).unwrap();
+        let id = sid();
+        let entries: Vec<Entry> = (0..50).map(|i| said(&format!("m{i}"))).collect();
+        let seqs =
+            futures_util::future::join_all(entries.iter().map(|e| store.append(&id, e))).await;
+        let mut seqs: Vec<u64> = seqs.into_iter().map(|s| s.unwrap().0).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (0..50).collect::<Vec<_>>());
+        drop(store);
+        let store = FsStore::open(&d).unwrap();
+        assert_eq!(store.read(&sid(), Seq(0)).await.unwrap().len(), 50);
+        assert_eq!(store.header(&sid()).await.unwrap().unwrap().seq, 50);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_large_entry_round_trips() {
+        let d = tmp("large");
+        let store = FsStore::open(&d).unwrap();
+        let e = said(&"é".repeat(4 << 20));
+        store.append(&sid(), &e).await.unwrap();
+        drop(store);
+        let store = FsStore::open(&d).unwrap();
+        assert_eq!(store.read(&sid(), Seq(0)).await.unwrap(), vec![e]);
+        assert_eq!(store.append(&sid(), &said("x")).await.unwrap(), Seq(1));
+    }
+
+    /// The header is written after the log and its failure is not the append's: a session whose
+    /// header is missing or damaged is still listed, from its log.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_session_without_a_readable_header_is_still_listed() {
+        for damage in [None, Some(&b"{\"seq\":"[..]), Some(&b""[..])] {
+            let d = tmp("no-head");
+            filled(&d).await;
+            let head = d.join("sessions").join("s1.head");
+            match damage {
+                None => std::fs::remove_file(&head).unwrap(),
+                Some(b) => std::fs::write(&head, b).unwrap(),
+            }
+            let store = FsStore::open(&d).unwrap();
+            let list = store.list().await.unwrap();
+            assert_eq!(list.len(), 1, "{damage:?}");
+            assert_eq!(list[0].seq, 3);
+        }
+    }
+
+    /// A stored blob that was cut short (damaged on disk) is written again by the next put of
+    /// the same bytes instead of staying broken forever.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_damaged_blob_is_healed_by_the_next_put() {
+        let d = tmp("blob-heal");
+        let store = FsStore::open(&d).unwrap();
+        let b = store.put_blob(b"hello world").await.unwrap();
+        let (path, _) = store.blob_path(&b);
+        std::fs::write(&path, b"hello").unwrap();
+        assert!(matches!(store.get_blob(&b).await, Err(Error::Corrupt(_))));
+        assert_eq!(store.put_blob(b"hello world").await.unwrap(), b);
+        assert_eq!(store.get_blob(&b).await.unwrap(), b"hello world");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_empty_blob_is_a_blob() {
+        let d = tmp("blob-empty");
+        let store = FsStore::open(&d).unwrap();
+        let b = store.put_blob(b"").await.unwrap();
+        assert_eq!(store.get_blob(&b).await.unwrap(), b"");
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "tests"
+)]
+mod lazy_header_tests {
+    use super::*;
+    use crate::testutil::{said, tmp};
+    use log10_proto::{Admin, Part, PartyId, Speaker, Status, Usage};
+    use proptest::prelude::*;
+
+    fn sid() -> SessionId {
+        SessionId("s1".into())
+    }
+
+    fn turn(input: u64) -> Entry {
+        Entry::Turn {
+            text: "ok".into(),
+            reasoning: vec![],
+            calls: vec![],
+            usage: Usage {
+                input,
+                ..Usage::default()
+            },
+            model: "m".into(),
+        }
+    }
+
+    fn party(t: &str) -> Entry {
+        Entry::Said {
+            speaker: Speaker::Party {
+                id: PartyId("p".into()),
+            },
+            parts: vec![Part::Text(t.into())],
+            labels: Default::default(),
+        }
+    }
+
+    /// What the eager store wrote after the last append: the fold of the whole log.
+    fn eager(entries: &[Entry]) -> Header {
+        let mut h = Header::new(sid());
+        for e in entries {
+            h.apply(e);
+        }
+        h
+    }
+
+    fn head_file(d: &Path) -> Vec<u8> {
+        std::fs::read(d.join("sessions").join("s1.head")).unwrap_or_default()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn after_sync_the_head_file_is_the_eager_files_bytes() {
+        let d = tmp("lazy-bytes");
+        let store = FsStore::open(&d).unwrap();
+        let end = Entry::Admin(Box::new(Admin::End {
+            status: Status::Completed,
+            verified: true,
+            summary: "s".into(),
+        }));
+        let log = vec![
+            said("a"),
+            party("fix it"),
+            turn(3),
+            turn(4),
+            said("b"),
+            end,
+            turn(5),
+        ];
+        for e in &log {
+            store.append(&sid(), e).await.unwrap();
+        }
+        store.sync(&sid()).await.unwrap();
+        assert_eq!(head_file(&d), serde_json::to_vec(&eager(&log)).unwrap());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn drop_flushes_the_pending_header() {
+        let d = tmp("lazy-drop");
+        let store = FsStore::open(&d).unwrap();
+        let log = vec![said("a"), turn(1), turn(2)];
+        for e in &log {
+            store.append(&sid(), e).await.unwrap();
+        }
+        drop(store);
+        assert_eq!(head_file(&d), serde_json::to_vec(&eager(&log)).unwrap());
+    }
+
+    /// header_lazy.mlw `counterexample_v1`: a torn-tail cut, a rebuild that is not written, an
+    /// append and a second crash left a file whose `seq` matched the log and whose content did
+    /// not. The rebuild is written now, so the lagging file is seen as lagging and rebuilt.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_rebuilt_header_is_written_before_the_next_append() {
+        let d = tmp("lazy-cex");
+        let jsonl = d.join("sessions").join("s1.jsonl");
+        let store = FsStore::open(&d).unwrap();
+        for e in [said("a"), said("b"), said("c"), turn(1)] {
+            store.append(&sid(), &e).await.unwrap();
+        }
+        // The file holds seq 4 = header(a b c X); then the last line is torn off the log.
+        store.header(&sid()).await.unwrap();
+        drop(store);
+        let bytes = std::fs::read(&jsonl).unwrap();
+        std::fs::write(&jsonl, &bytes[..bytes.len() - 5]).unwrap();
+        // Writer 2 rebuilds header(a b c), appends Y, and crashes before any flush.
+        let store = FsStore::open(&d).unwrap();
+        store.append(&sid(), &turn(2)).await.unwrap();
+        let at_crash = head_file(&d);
+        drop(store);
+        std::fs::write(d.join("sessions").join("s1.head"), at_crash).unwrap();
+        // Writer 3: the file must not pass for the header of a b c Y.
+        let store = FsStore::open(&d).unwrap();
+        store.append(&sid(), &said("z")).await.unwrap();
+        store.sync(&sid()).await.unwrap();
+        let log = store.read(&sid(), Seq(0)).await.unwrap();
+        assert_eq!(log.len(), 5);
+        assert_eq!(store.header(&sid()).await.unwrap(), Some(eager(&log)));
+        assert_eq!(head_file(&d), serde_json::to_vec(&eager(&log)).unwrap());
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Append(u8, u64),
+        Sync,
+        /// Drop the writer, restore the head file as of the last sync or crash (or none), cut `tear`
+        /// bytes off the journal's end.
+        Crash {
+            tear: usize,
+            stale: bool,
+        },
+    }
+
+    fn arb_op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            6 => (0u8..3, 0u64..5).prop_map(|(k, n)| Op::Append(k, n)),
+            2 => Just(Op::Sync),
+            2 => (0usize..60, any::<bool>()).prop_map(|(tear, stale)| Op::Crash { tear, stale }),
+        ]
+    }
+
+    /// After every operation that leaves a live writer, `header` and `list` equal the eager
+    /// store's: the fold of what `read` returns.
+    #[test]
+    fn random_append_crash_reopen_sequences_match_the_eager_header() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(48));
+        runner
+            .run(&prop::collection::vec(arb_op(), 1..25), |ops| {
+                rt.block_on(async {
+                    let d = tmp("lazy-prop");
+                    let mut store = FsStore::open(&d).unwrap();
+                    let mut live = false;
+                    let mut snap: Option<Vec<u8>> = None;
+                    for op in ops {
+                        match op {
+                            Op::Append(k, n) => {
+                                let e = match k {
+                                    0 => said("m"),
+                                    1 => party("hello"),
+                                    _ => turn(n),
+                                };
+                                store.append(&sid(), &e).await.unwrap();
+                                live = true;
+                            }
+                            Op::Sync => {
+                                store.sync(&sid()).await.unwrap();
+                                if live {
+                                    snap = Some(head_file(&d)).filter(|b| !b.is_empty());
+                                }
+                            }
+                            Op::Crash { tear, stale } => {
+                                drop(std::mem::replace(&mut store, FsStore::open(&d).unwrap()));
+                                live = false;
+                                let head = d.join("sessions").join("s1.head");
+                                if stale {
+                                    match &snap {
+                                        Some(b) => std::fs::write(&head, b).unwrap(),
+                                        None => drop(std::fs::remove_file(&head)),
+                                    }
+                                }
+                                let p = d.join("sessions").join("s1.jsonl");
+                                if let Ok(b) = std::fs::read(&p) {
+                                    let keep = b.len().saturating_sub(tear);
+                                    std::fs::write(&p, &b[..keep]).unwrap();
+                                }
+                                // A version from before this crash is no state the file can be
+                                // in once a later writer has replaced it.
+                                snap = None;
+                            }
+                        }
+                        if live {
+                            let log = store.read(&sid(), Seq(0)).await.unwrap();
+                            let want = eager(&log);
+                            prop_assert_eq!(
+                                store.header(&sid()).await.unwrap(),
+                                Some(want.clone())
+                            );
+                            prop_assert_eq!(store.list().await.unwrap(), vec![want]);
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap();
     }
 }

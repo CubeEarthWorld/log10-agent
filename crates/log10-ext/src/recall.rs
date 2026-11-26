@@ -65,11 +65,42 @@ fn cut(s: &str, n: usize) -> &str {
     s.get(..end).unwrap_or_default()
 }
 
+/// Scripts written without spaces between words (Han, kana, Hangul).
+fn unspaced(c: char) -> bool {
+    matches!(c as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
+        | 0xF900..=0xFAFF | 0xFF66..=0xFF9F | 0x20000..=0x2FA1F)
+}
+
+/// The search terms of `text`: lowercase words of two or more bytes, and for runs of
+/// [`unspaced`] script, which have no word breaks, each pair of neighbouring characters (a lone
+/// character stands for itself), so `ビルド` finds `ビルドが失敗した`.
 fn words(text: &str) -> BTreeSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 2)
-        .map(str::to_lowercase)
-        .collect()
+    let mut out = BTreeSet::new();
+    for run in text.split(|c: char| !c.is_alphanumeric()) {
+        let mut rest = run;
+        while let Some(c) = rest.chars().next() {
+            let cjk = unspaced(c);
+            let end = rest
+                .char_indices()
+                .find(|(_, x)| unspaced(*x) != cjk)
+                .map_or(rest.len(), |(i, _)| i);
+            let (seg, tail) = rest.split_at(end);
+            rest = tail;
+            if !cjk {
+                if seg.len() >= 2 {
+                    out.insert(seg.to_lowercase());
+                }
+                continue;
+            }
+            let cs: Vec<char> = seg.chars().collect();
+            if let [one] = cs.as_slice() {
+                out.insert(one.to_string());
+            }
+            out.extend(cs.windows(2).map(|w| w.iter().collect::<String>()));
+        }
+    }
+    out
 }
 
 fn speaker(s: &Speaker) -> &str {
@@ -117,14 +148,17 @@ impl Index {
                 }
             }
             Entry::Fold { summary } => found.push(("summary".into(), summary.clone())),
-            Entry::Admin(Admin::Spawn { name, prompt, .. }) => {
-                found.push((format!("task {name}"), prompt.clone()));
-            }
-            Entry::Admin(Admin::End {
-                status, summary, ..
-            }) => {
-                found.push((format!("end {status:?}"), summary.clone()));
-            }
+            Entry::Admin(a) => match a.as_ref() {
+                Admin::Spawn { name, prompt, .. } => {
+                    found.push((format!("task {name}"), prompt.clone()));
+                }
+                Admin::End {
+                    status, summary, ..
+                } => {
+                    found.push((format!("end {status:?}"), summary.clone()));
+                }
+                _ => {}
+            },
             _ => {}
         }
         for (kind, text) in found {
@@ -339,18 +373,27 @@ impl<S: Store + 'static, M: Model + 'static> Recall<S, M> {
                     format!("#{i} result {status:?}: {}\n", cut(&b, BODY_MAX))
                 }
                 Entry::Fold { summary } => format!("#{i} summary: {summary}\n"),
-                Entry::Admin(Admin::Spawn { name, prompt, .. }) => {
-                    format!("#{i} task {name}: {prompt}\n")
-                }
-                Entry::Admin(Admin::End {
-                    status, summary, ..
-                }) => {
-                    format!("#{i} end {status:?}: {summary}\n")
-                }
-                Entry::Admin(_) => continue,
+                Entry::Admin(a) => match a.as_ref() {
+                    Admin::Spawn { name, prompt, .. } => format!("#{i} task {name}: {prompt}\n"),
+                    Admin::End {
+                        status, summary, ..
+                    } => format!("#{i} end {status:?}: {summary}\n"),
+                    _ => continue,
+                },
             };
             if out.len() + line.len() > RANGE_MAX {
-                break;
+                if !out.is_empty() {
+                    break;
+                }
+                // One entry over the bound: its head, or `from` would never move past it.
+                out += cut(&line, RANGE_MAX - 64);
+                out += &format!(
+                    "… [entry #{i} cut at {} of {} bytes]\n",
+                    RANGE_MAX - 64,
+                    line.len()
+                );
+                shown = i + 1;
+                continue;
             }
             out += &line;
             shown = i + 1;
@@ -537,6 +580,85 @@ mod tests {
             let q = rig.root("q", "general", Approver::None).await;
             let out = recall.call(&json!({"range": {"session": "p"}}), &q).await;
             assert!(out.is_err());
+        });
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    #[test]
+    fn japanese_without_spaces_is_found_by_a_part() {
+        let doc = words("ビルドが失敗した。原因はcargoのlock");
+        for q in ["ビルド", "失敗", "原因", "cargo", "lock"] {
+            assert!(words(q).is_subset(&doc), "{q}");
+        }
+        assert!(!words("成功").is_subset(&doc));
+        // A lone character is a term of its own; ASCII keeps its two-byte floor.
+        assert!(words("雨").contains("雨"));
+        assert!(words("a b").is_empty());
+        assert_eq!(words("Rust rust RUST").len(), 1);
+    }
+}
+
+#[cfg(all(test, feature = "agents"))]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod range_tests {
+    use super::*;
+    use crate::agents::tests::{MemStore, Rule, local, rig, text};
+    use log10_host::Input;
+    use log10_proto::{Approver, PartyId};
+
+    /// An entry larger than the whole range bound is shown cut, and `from` moves past it.
+    #[test]
+    fn an_entry_over_the_bound_is_cut_not_repeated_forever() {
+        local(async {
+            let rule: Rule = Box::new(|_, _| text("ok"));
+            let recall: Recall<MemStore, _> = Recall::default();
+            let rig = rig(Rc::default(), rule, vec![Rc::new(recall.clone())], None);
+            recall.bind(&rig.host);
+            let p = rig.root("p", "general", Approver::None).await;
+            let big = Input::Party(
+                PartyId("v".into()),
+                vec![Part::Text(format!(
+                    "start {} end",
+                    "z".repeat(3 * RANGE_MAX)
+                ))],
+            );
+            rig.host.run(&p, Some(big)).await.unwrap();
+            let entries = rig.host.entries(&p).unwrap();
+            let at = entries
+                .iter()
+                .position(|e| matches!(e, Entry::Said { parts, .. } if text_of(parts).starts_with("start")))
+                .unwrap();
+            let o = recall
+                .call(&json!({"range": {"from": at, "last": 3}}), &p)
+                .await
+                .unwrap();
+            assert!(o.model.len() <= RANGE_MAX + 200, "{}", o.model.len());
+            assert!(
+                o.model.contains("start zzz"),
+                "{}",
+                o.model.get(..200).unwrap_or("")
+            );
+            assert!(o.model.contains(&format!("[entry #{at} cut at")));
+            let moved = format!("range.from = {}", at + 1);
+            assert!(
+                o.model.contains(&moved) || o.model.contains(&format!("#{} ", at + 1)),
+                "{}",
+                o.model
+                    .get(o.model.len().saturating_sub(300)..)
+                    .unwrap_or("")
+            );
+            // A CJK search finds a part of a sentence.
+            let ja = Input::Party(
+                PartyId("v".into()),
+                vec![Part::Text("デプロイが失敗した".into())],
+            );
+            rig.host.run(&p, Some(ja)).await.unwrap();
+            let o = recall.call(&json!({"query": "失敗"}), &p).await.unwrap();
+            assert!(o.model.contains("デプロイが失敗した"), "{}", o.model);
         });
     }
 }

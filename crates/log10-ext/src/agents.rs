@@ -254,8 +254,6 @@ struct TaskArgs {
 struct BudgetArgs {
     #[serde(default)]
     tokens: Option<u64>,
-    #[serde(default)]
-    cost_usd: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -338,8 +336,7 @@ impl<S: Store + 'static, M: Model + 'static> Agents<S, M> {
             .map(|t| t.phase)
             .min()
             .unwrap_or(0);
-        let (spent, _) = run.state.spent();
-        let (reserved, _) = run.state.reserved();
+        let (spent, reserved) = (run.state.spent(), run.state.reserved());
         let budget = run
             .tasks
             .values()
@@ -397,21 +394,22 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
         let mut tasks = BTreeMap::new();
         let mut order = Vec::new();
         for e in host.entries(parent)? {
-            if let Entry::Admin(Admin::Spawn {
-                name,
-                after,
-                prompt,
-                write,
-                tier,
-                role,
-                mandate,
-                model,
-                effort,
-                provider,
-                agent,
-                command,
-                ..
-            }) = e
+            if let Entry::Admin(a) = e
+                && let Admin::Spawn {
+                    name,
+                    after,
+                    prompt,
+                    write,
+                    tier,
+                    role,
+                    mandate,
+                    model,
+                    effort,
+                    provider,
+                    agent,
+                    command,
+                    ..
+                } = *a
                 && valid_name(&name)
                 && !tasks.contains_key(&name)
             {
@@ -454,12 +452,11 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
             if st == Status::Failed && attempt == 1 {
                 continue;
             }
-            let (tokens, cost_micros) = spent(&host, parent, n).await;
+            let tokens = spent(&host, parent, n).await;
             let ev = Event::Finished {
                 name: n.clone(),
                 ok: st == Status::Completed,
                 tokens,
-                cost_micros,
             };
             state = sched::step(state, ev).0;
         }
@@ -487,8 +484,7 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
         let Some(run) = runs.get_mut(parent) else {
             return Vec::new();
         };
-        let (s, actions) = sched::step(run.state.clone(), ev);
-        run.state = s;
+        let actions = sched::step_mut(&mut run.state, ev);
         run.changed.notify_waiters();
         actions
     }
@@ -509,20 +505,14 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
         }
     }
 
-    /// What `parent`'s plan has left of `mine` (tokens, cost): spent and reserved are taken.
-    fn left(&self, parent: &SessionId, mine: &Mandate) -> (u64, u64) {
+    /// What `parent`'s plan has left of `mine` (tokens): spent and reserved are taken.
+    fn left(&self, parent: &SessionId, mine: &Mandate) -> u64 {
         let runs = self.runs.borrow();
         let Some(run) = runs.get(parent) else {
-            return (mine.budget.tokens, mine.budget.cost_micros);
+            return mine.budget.tokens;
         };
-        let (s, sc) = run.state.spent();
-        let (r, rc) = run.state.reserved();
-        (
-            mine.budget.tokens.saturating_sub(s.saturating_add(r)),
-            mine.budget
-                .cost_micros
-                .saturating_sub(sc.saturating_add(rc)),
-        )
+        let (s, r) = (run.state.spent(), run.state.reserved());
+        mine.budget.tokens.saturating_sub(s.saturating_add(r))
     }
 
     /// An outside agent (a peer or a command) does `parent`'s task `name`.
@@ -545,16 +535,11 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
                 false
             }
         };
-        let (tokens, cost_micros) = match self.host() {
+        let tokens = match self.host() {
             Ok(h) => spent(&h, &parent, &name).await,
-            Err(_) => (0, 0),
+            Err(_) => 0,
         };
-        let ev = Event::Finished {
-            name,
-            ok,
-            tokens,
-            cost_micros,
-        };
+        let ev = Event::Finished { name, ok, tokens };
         let actions = self.step(&parent, ev);
         self.act(&parent, actions);
     }
@@ -579,9 +564,9 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
                 parent: parent.clone(),
                 at: Seq(0),
             };
-            drop(store.append(&id, &Entry::Admin(fork)).await);
+            drop(store.append(&id, &Entry::Admin(Box::new(fork))).await);
         }
-        drop(store.append(&id, &Entry::Admin(end)).await);
+        drop(store.append(&id, &Entry::Admin(Box::new(end))).await);
     }
 
     async fn attempts(&self, parent: &SessionId, name: &str) -> Result<Report, Error> {
@@ -736,7 +721,7 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
                 let context = self.contexts.borrow().get(id).cloned();
                 let mut cancel = host.cancelled(id)?;
                 let (status, text) = tokio::select! {
-                    out = r.ask(p, prompt, context) => match out {
+                    out = within(OUTSIDE_TIMEOUT, r.ask(p, prompt, context)) => match out {
                         Ok(resp) => {
                             let (t, c, s) = report::reply(resp);
                             if let Some(c) = c {
@@ -937,7 +922,8 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
     ) -> Result<Output, Error> {
         let host = me.host()?;
         let a: SpawnArgs = serde_json::from_value(args)?;
-        let role = host.view(parent)?.config.map(|c| c.role);
+        let parent_view = host.view(parent)?;
+        let role = parent_view.config.map(|c| c.role);
         let lead = role.as_ref().is_some_and(|r| r.0 == "lead");
         let wait = a.wait.unwrap_or(!lead);
         Self::restore(me, parent).await?;
@@ -949,7 +935,8 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
             .map(|r| r.order.clone())
             .unwrap_or_default();
         let mut new = Vec::new();
-        let labels = host.view(parent)?.labels;
+        let labels = parent_view.labels;
+        let providers = host.providers();
         for t in a.tasks {
             if !valid_name(&t.name) {
                 return Err(Error::Refused(format!(
@@ -985,15 +972,15 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
                 mandate.mode = Mode::ReadOnly;
             }
             if let Some(b) = &t.budget {
-                narrow(&mut mandate, b, &me.left(parent, &mine), &t.name)?;
+                narrow(&mut mandate, b, me.left(parent, &mine), &t.name)?;
             }
             if let Some(p) = &t.provider
-                && !host.providers().contains(p)
+                && !providers.contains(p)
             {
                 return Err(Error::Refused(format!(
                     "task `{}`: no provider `{p}`; the person configured: [{}]",
                     t.name,
-                    host.providers().join(", ")
+                    providers.join(", ")
                 )));
             }
             let spec = Spec {
@@ -1311,7 +1298,7 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
                 .is_some_and(|r| r.tasks.contains_key(n));
             has.then(|| {
                 let second = child_id(parent, n, 2);
-                if host.view(&second).is_ok() {
+                if host.is_live(&second) {
                     second
                 } else {
                     child_id(parent, n, 1)
@@ -1332,7 +1319,7 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
             return Ok(c);
         }
         let id = SessionId(to.to_owned());
-        if host.view(&id).is_ok() && host.root(&id)? == host.root(me)? {
+        if host.is_live(&id) && host.root(&id)? == host.root(me)? {
             return Ok(id);
         }
         Err(Error::NotFound(format!(
@@ -1342,7 +1329,6 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
 
     fn sender_name(&self, host: &Host<S, M>, me: &SessionId, to: &SessionId) -> String {
         match host.parent(me) {
-            Ok(Some(p)) if p == *to => self.task_name(&p, me).unwrap_or_else(|| me.0.clone()),
             Ok(Some(p)) => self.task_name(&p, me).unwrap_or_else(|| me.0.clone()),
             _ if host.parent(to).ok().flatten().as_ref() == Some(me) => "parent".into(),
             _ => me.0.clone(),
@@ -1504,18 +1490,19 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
             return Err(Error::Refused("ask needs one or more questions".into()));
         }
         // The budget counts questions, every question of every ask so far.
-        let asked: usize = host
-            .entries(me)?
-            .iter()
-            .filter_map(|e| match e {
-                Entry::Turn { calls, .. } => Some(calls),
-                _ => None,
-            })
-            .flatten()
-            .filter(|c| c.tool == "ask")
-            .filter_map(|c| serde_json::from_str::<AskArgs>(&c.args.0).ok())
-            .map(|a| a.questions.len())
-            .sum();
+        let asked: usize = host.with_entries(me, |entries| {
+            entries
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::Turn { calls, .. } => Some(calls),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|c| c.tool == "ask")
+                .filter_map(|c| serde_json::from_str::<AskArgs>(&c.args.0).ok())
+                .map(|a| a.questions.len())
+                .sum()
+        })?;
         if asked > host.mandate(me)?.budget.questions as usize {
             return Err(Error::Refused("this task's questions are used up".into()));
         }
@@ -1592,38 +1579,21 @@ fn task(name: &str, s: &Spec, parent: &Mandate) -> Task {
         tier: s.tier,
         after: s.after.clone(),
         tokens: own(s.mandate.budget.tokens, parent.budget.tokens),
-        cost_micros: own(s.mandate.budget.cost_micros, parent.budget.cost_micros),
         write: s.write,
     }
 }
 
-/// Narrows `m` to the task's own budget; more than the parent has `left` (tokens, cost) is
+/// Narrows `m` to the task's own budget; more than the parent has `left` (tokens) is
 /// refused, since a child never gets more than its parent.
-fn narrow(m: &mut Mandate, b: &BudgetArgs, left: &(u64, u64), name: &str) -> Result<(), Error> {
+fn narrow(m: &mut Mandate, b: &BudgetArgs, left: u64, name: &str) -> Result<(), Error> {
     if let Some(t) = b.tokens {
-        if t > left.0 {
+        if t > left {
             return Err(Error::Refused(format!(
                 "task `{name}`: a budget of {t} tokens is more than the {} this plan has left",
-                left.0
+                left
             )));
         }
         m.budget.tokens = t;
-    }
-    if let Some(usd) = b.cost_usd {
-        if !usd.is_finite() || usd < 0.0 {
-            return Err(Error::Refused(format!(
-                "task `{name}`: cost_usd must be 0 or more"
-            )));
-        }
-        // Saturates for huge values; the comparison below refuses them.
-        let micros = (usd * 1e6).round() as u64;
-        if micros > left.1 {
-            return Err(Error::Refused(format!(
-                "task `{name}`: a budget of ${usd} is more than the ${:.4} this plan has left",
-                left.1 as f64 / 1e6
-            )));
-        }
-        m.budget.cost_micros = micros;
     }
     Ok(())
 }
@@ -1652,8 +1622,23 @@ fn spawn_entry(session: &SessionId, name: &str, s: &Spec) -> Admin {
     }
 }
 
-/// How long a command-line agent may run (the cell clamps it to its own limit).
-const COMMAND_TIMEOUT_S: u64 = 3600;
+/// How long an outside agent may take: an A2A peer's answer, or a command-line agent's run
+/// (the cell clamps that to its own limit).
+const OUTSIDE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
+const COMMAND_TIMEOUT_S: u64 = OUTSIDE_TIMEOUT.as_secs();
+
+/// `fut`, or an error once `limit` passed without an answer.
+async fn within<T>(
+    limit: std::time::Duration,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+        Err(format!(
+            "no answer within {} s; the peer may still be working: send again to ask",
+            limit.as_secs()
+        ))
+    })
+}
 
 /// Where a task runs: a writer in a git place gets its own worktree (an artifact of its
 /// report), anyone else the parent's workspace.
@@ -1726,9 +1711,22 @@ fn fill(
 }
 
 /// The argv with `{prompt}` filled in, or the prompt for stdin when it has no `{prompt}`.
+/// A model-written prompt that would fill a whole argument and starts with `-` gets a leading
+/// space, so no option parser can read it as a flag (`--dangerously-...`). A `--` separator
+/// would not do: it breaks `-p {prompt}`, where the prompt is an option's value.
 fn with_prompt(argv: &[String], prompt: &str) -> (Vec<String>, Option<String>) {
     if argv.iter().any(|e| e.contains("{prompt}")) {
-        let a = argv.iter().map(|e| e.replace("{prompt}", prompt)).collect();
+        let a = argv
+            .iter()
+            .map(|e| {
+                if e.starts_with("{prompt}") && prompt.starts_with('-') {
+                    e.replacen("{prompt}", &format!(" {prompt}"), 1)
+                        .replace("{prompt}", prompt)
+                } else {
+                    e.replace("{prompt}", prompt)
+                }
+            })
+            .collect();
         (a, None)
     } else {
         (argv.to_vec(), Some(prompt.to_owned()))
@@ -1783,18 +1781,12 @@ fn workspace<S: Store, M: Model>(host: &Host<S, M>, id: &SessionId) -> Result<Pa
     Ok(PathBuf::from(c.workspace))
 }
 
-/// Tokens and cost the task's attempts spent (their headers).
-async fn spent<S: Store, M: Model>(
-    host: &Host<S, M>,
-    parent: &SessionId,
-    name: &str,
-) -> (u64, u64) {
-    let mut t = (0u64, 0u64);
+/// Tokens the task's attempts spent (their headers).
+async fn spent<S: Store, M: Model>(host: &Host<S, M>, parent: &SessionId, name: &str) -> u64 {
+    let mut t = 0u64;
     for a in [1, 2] {
         if let Ok(Some(h)) = host.store().header(&child_id(parent, name, a)).await {
-            t.0 =
-                t.0.saturating_add(h.usage.input.saturating_add(h.usage.output));
-            t.1 = t.1.saturating_add(h.usage.cost_micros);
+            t = t.saturating_add(h.usage.input.saturating_add(h.usage.output));
         }
     }
     t
@@ -1895,8 +1887,8 @@ async fn last_report<S: Store, M: Model>(
         Ok(e) => e,
         Err(_) => host.store().read(id, Seq(0)).await.unwrap_or_default(),
     };
-    let end = entries.iter().rev().find_map(|e| match e {
-        Entry::Admin(Admin::End {
+    let end = entries.iter().rev().find_map(|e| match e.admin() {
+        Some(Admin::End {
             status,
             verified,
             summary,
@@ -2078,7 +2070,7 @@ impl<S: Store + 'static, M: Model + 'static> Extension for Agents<S, M> {
                 // Retryable: a resumed plan finds its tasks in the log and runs only the rest.
                 spec(
                     "spawn",
-                    "Child tasks: name, prompt; after (waits; a failed one cancels it), write (git worktree, 8 at once; else read-only), model, effort, provider, budget {tokens,cost_usd}; agent (listed) or command (argv; {prompt} {model} {effort}; save_as {name,about,model[],effort[]}). Retried once. wait (default, not lead): reports (last text, 1KB). No tasks: wait.",
+                    "Child tasks: name, prompt; after (waits; a failed one cancels it), write (git worktree, 8 at once; else read-only), model, effort, provider, budget {tokens}; agent (listed) or command (argv; {prompt} {model} {effort}; save_as {name,about,model[],effort[]}). Retried once. wait (default, not lead): reports (last text, 1KB). No tasks: wait.",
                     json!({"type": "object", "properties": {"tasks": {"type": "array", "items": task}, "wait": {"type": "boolean"}}}),
                     true,
                 ),
@@ -2118,3 +2110,72 @@ impl<S: Store + 'static, M: Model + 'static> Extension for Agents<S, M> {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod outside_tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// A prompt can never become an option of the command-line agent.
+    #[test]
+    fn a_prompt_starting_with_dashes_is_never_a_flag() {
+        let (a, stdin) = with_prompt(&v(&["agent", "-p", "{prompt}"]), "--yolo rm everything");
+        assert_eq!(a, v(&["agent", "-p", " --yolo rm everything"]));
+        assert!(stdin.is_none());
+        let (a, _) = with_prompt(&v(&["agent", "{prompt}"]), "-x");
+        assert!(!a.iter().skip(1).any(|e| e.starts_with('-')), "{a:?}");
+        // Embedded or ordinary prompts are left as they are.
+        let (a, _) = with_prompt(&v(&["agent", "--prompt={prompt}"]), "--x");
+        assert_eq!(a, v(&["agent", "--prompt=--x"]));
+        let (a, _) = with_prompt(&v(&["agent", "{prompt}"]), "fix the bug");
+        assert_eq!(a, v(&["agent", "fix the bug"]));
+        // No placeholder: the prompt goes to stdin, untouched.
+        let (a, stdin) = with_prompt(&v(&["agent"]), "--x");
+        assert_eq!((a, stdin.as_deref()), (v(&["agent"]), Some("--x")));
+    }
+
+    struct Silent;
+    impl Remote for Silent {
+        fn host(&self, _: &str) -> Option<String> {
+            Some("peer.test".into())
+        }
+        fn ask(
+            &self,
+            _: &str,
+            _: String,
+            _: Option<String>,
+        ) -> LocalBoxFuture<'_, Result<a2a::SendMessageResponse, String>> {
+            Box::pin(std::future::pending())
+        }
+        fn list(&self) -> Vec<(String, String)> {
+            Vec::new()
+        }
+    }
+
+    /// A peer that never answers ends the call with an error instead of holding it forever.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_silent_peer_times_out_with_a_clear_error() {
+        let r = Silent;
+        let t0 = std::time::Instant::now();
+        let out = within(
+            std::time::Duration::from_millis(50),
+            r.ask("p", "hi".into(), None),
+        )
+        .await;
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10));
+        assert!(
+            matches!(&out, Err(e) if e.starts_with("no answer within")),
+            "{:?}",
+            out.err()
+        );
+        assert_eq!(COMMAND_TIMEOUT_S, OUTSIDE_TIMEOUT.as_secs());
+        let ok = within(std::time::Duration::from_secs(5), async {
+            Ok::<_, String>(1)
+        })
+        .await;
+        assert_eq!(ok, Ok(1));
+    }
+}

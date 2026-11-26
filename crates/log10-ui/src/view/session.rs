@@ -11,8 +11,8 @@ use dioxus::html::HasFileData;
 use dioxus::prelude::*;
 use log10_proto::{
     Admin, Approver, CardKind, CardView, Choice, Command, EXTERNAL, Entry, InstanceKey,
-    InstanceView, Item, Json, Mode, Outcome, Part, Scope, SessionId, Speaker, State, Topic,
-    TurnEnd,
+    InstanceView, Item, Json, Mode, Outcome, Part, Scope, SessionId, Speaker, State, ToolInfo,
+    Topic, TurnEnd,
 };
 
 #[component]
@@ -20,58 +20,71 @@ pub(super) fn SessionWindow(id: String) -> Element {
     let ctx = use_context::<Ctx>();
     let sid = SessionId(id.clone());
     let slot = ctx.slot(&Topic::Session(sid.clone()));
-    let (items, partial, failed) = slot.map_or((Vec::new(), String::new(), None), |s| {
-        let s = s.read();
-        let items = match &s.state {
-            Some(State::Session(items)) => items.clone(),
-            _ => Vec::new(),
-        };
-        let failed = match &s.ended {
-            Some(TurnEnd::Failed { message }) => Some(message.clone()),
-            _ => None,
-        };
-        (items, s.partial.clone(), failed)
-    });
-    // A turn this page sent, or one streaming from elsewhere (another window, before a reconnect).
-    let running = !partial.is_empty()
-        || ctx
-            .turns
-            .read()
-            .get(&sid)
-            .is_some_and(|s| s.active.is_some());
-    let config = items.iter().rev().find_map(|i| match &i.entry {
-        Entry::Admin(Admin::Config {
-            mode,
-            approver,
-            model,
-            workspace,
-            effort,
-            provider,
-            ..
-        }) => Some((
-            *mode,
-            *approver,
-            model.clone(),
-            workspace.clone(),
-            effort.clone(),
-            provider.clone(),
-        )),
-        _ => None,
-    });
+    // Read inside the slot guard and return owned data: the whole log is never cloned out.
+    let (shown, failed, config, goal, active) = slot.map_or(
+        (Vec::new(), None, None, None, false),
+        |s| {
+            let s = s.read();
+            let items = match &s.state {
+                Some(State::Session(items)) => items,
+                _ => return (Vec::new(), None, None, None, false),
+            };
+            let failed = match &s.ended {
+                Some(TurnEnd::Failed { message }) => Some(message.clone()),
+                _ => None,
+            };
+            let active = ctx
+                .turns
+                .read()
+                .get(&sid)
+                .is_some_and(|st| st.active.is_some());
+            let shown = rows(items, !active);
+            let config = items.iter().rev().find_map(|i| match i.entry.admin() {
+                Some(Admin::Config {
+                    mode,
+                    approver,
+                    model,
+                    workspace,
+                    effort,
+                    provider,
+                    ..
+                }) => Some((
+                    *mode,
+                    *approver,
+                    model.clone(),
+                    workspace.clone(),
+                    effort.clone(),
+                    provider.clone(),
+                )),
+                _ => None,
+            });
+            let goal = items
+                .iter()
+                .rev()
+                .find_map(|i| match i.entry.admin() {
+                    Some(Admin::Goal { text }) => Some(text.clone()),
+                    _ => None,
+                })
+                .flatten();
+            (shown, failed, config, goal, active)
+        },
+    );
     let cards: Vec<CardView> =
         ctx.slot(&Topic::Attention)
             .map_or(Vec::new(), |s| match &s.read().state {
                 Some(State::Attention(c)) => c.iter().filter(|c| c.root == sid).cloned().collect(),
                 _ => Vec::new(),
             });
-    let tools: Vec<String> = ctx
+    let tools: Vec<ToolInfo> = ctx
         .slot(&Topic::Tools(sid.clone()))
         .map_or(Vec::new(), |s| match &s.read().state {
-            Some(State::Tools(t)) => t.iter().map(|t| t.name.clone()).collect(),
+            Some(State::Tools(t)) => t.clone(),
             _ => Vec::new(),
         });
-    let shown = rows(&items, !running);
+    let open = use_signal(|| false);
+    use_context_provider(|| super::stats_panel::StatsOpen(open));
     rsx! {
+        div { class: "session-with-sidebar", "data-stats": open().then_some("open"),
         div { class: "conversation has-content",
             // Items keep their DOM nodes; `content-visibility` (app.css) skips layout and paint of
             // those out of view. shortcut: every row is in the DOM; window it by measured heights
@@ -84,17 +97,56 @@ pub(super) fn SessionWindow(id: String) -> Element {
                         Row::Changes { seq, files } => rsx! { Changes { key: "c{seq.0}", session: id.clone(), seq: seq.0, files } },
                     }
                 }
-                if !partial.is_empty() {
-                    div { class: "g-item", "data-kind": "partial", Markdown { text: partial } }
-                }
-                if let Some(m) = failed {
+                StreamingPartial { id: id.clone() }
+                if !cards.iter().any(|c| matches!(c.kind, CardKind::Failure { .. }))
+                    && let Some(m) = failed
+                {
                     div { class: "g-item tool-error", {tf("失敗: {}", &[&m])} }
                 }
             }
             for c in cards {
                 CardBox { key: "{c.request.0}", card: c }
             }
-            Composer { id, tools, running, config }
+            if let Some(g) = goal {
+                GoalBar { id: id.clone(), goal: g }
+            }
+            Composer { id: id.clone(), tools, running: active, config }
+        }
+        if open() {
+            super::stats_panel::StatsPanel { session: id }
+        }
+        }
+    }
+}
+
+#[component]
+fn StreamingPartial(id: String) -> Element {
+    let ctx = use_context::<Ctx>();
+    let text = ctx
+        .partial(&SessionId(id))
+        .map(|p| p.read().clone())
+        .unwrap_or_default();
+    if text.is_empty() {
+        return rsx! {};
+    }
+    rsx! { div { class: "g-item", "data-kind": "partial", Markdown { text } } }
+}
+
+/// The session's active `/goal`, above the composer; the button clears it.
+#[component]
+fn GoalBar(id: String, goal: String) -> Element {
+    let ctx = use_context::<Ctx>();
+    rsx! {
+        div { class: "goal-bar", role: "status", aria_label: t("目標"),
+            span { class: "goal-label", {t("目標")} }
+            span { class: "goal-text", title: "{goal}", "{goal}" }
+            button {
+                class: "icon-btn goal-clear",
+                title: t("目標を解除"),
+                aria_label: t("目標を解除"),
+                onclick: move |_| ctx.front(&SessionId(id.clone()), "/goal clear".to_owned()),
+                crate::ui::Icon { name: crate::ui::IconName::Close }
+            }
         }
     }
 }
@@ -155,22 +207,25 @@ fn ItemView(item: Item) -> Element {
         Entry::Fold { summary } => rsx! {
             div { class: "g-item", "data-kind": "admin", {tf("要約: {}", &[&cut(&summary, 200)])} }
         },
-        Entry::Admin(Admin::Config { .. }) => rsx! {},
-        Entry::Admin(a) => {
-            let line = match a {
-                Admin::Answer {
-                    choice,
-                    scope,
-                    scope_key,
-                    ..
-                } => tf(
+        Entry::Admin(a) => match *a {
+            Admin::Config { .. } | Admin::Goal { .. } => rsx! {},
+            Admin::Answer {
+                choice,
+                scope,
+                scope_key,
+                ..
+            } => {
+                let line = tf(
                     "答え: {} {} · {}",
                     &[&scope_key.tool, &choice_label(choice), &scope_label(scope)],
-                ),
-                other => cut(&format!("{other:?}"), 120),
-            };
-            rsx! { div { class: "g-item", "data-kind": "admin", "{line}" } }
-        }
+                );
+                rsx! { div { class: "g-item", "data-kind": "admin", "{line}" } }
+            }
+            other => {
+                let line = cut(&format!("{other:?}"), 120);
+                rsx! { div { class: "g-item", "data-kind": "admin", "{line}" } }
+            }
+        },
     }
 }
 
@@ -202,7 +257,7 @@ fn ToolLine(session: String, calls: Vec<CallView>) -> Element {
                 onclick: move |_| open.toggle(),
                 crate::ui::Icon { name: crate::ui::IconName::Terminal }
                 span { class: "tool-summary-text", "{tools_line(&calls)}" }
-                span { class: "meta", {tf("{}回", &[&calls.len()])} }
+                span { class: "meta tnum", {tf("{}回", &[&calls.len()])} }
                 crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
             }
             if open() {
@@ -236,7 +291,7 @@ fn Changes(session: String, seq: u64, files: Vec<FileChange>) -> Element {
     rsx! {
         div { class: "g-item", "data-kind": "changes",
             button {
-                class: "row-button",
+                class: "row-button tnum",
                 "data-tone": autorun.then_some("bad"),
                 onclick: move |_| ctx.open_viewer(Viewer::Diff { session: session.clone(), seq }),
                 {tf("変更 {} ファイル（+{} −{}）", &[&files.len(), &added, &removed])}
@@ -293,7 +348,7 @@ pub(super) fn approver_label(a: Approver) -> String {
 /// One card (ui.md §3): what (orange), the actual call in mono, what leaves, the context label,
 /// how many wait, and the answers — the narrowest first and default; wider ones show how many
 /// they reach; "always" asks once more. A card of several instances answers all at once or one
-/// by one (ui.md §6). Every answer quotes the shell's nonce; the shell holds it 500 ms.
+/// by one (ui.md §6). Every answer quotes the shell's single-use nonce.
 #[component]
 pub(super) fn CardBox(card: CardView) -> Element {
     match card.kind.clone() {
@@ -435,6 +490,7 @@ fn Question(card: CardView, session: SessionId, questions: Vec<log10_proto::Ques
                         }
                     }
                     input {
+                        class: "field-input",
                         r#type: "text",
                         aria_label: t("自由に書く"),
                         placeholder: t("自由に書く"),
@@ -517,7 +573,7 @@ fn Approval(card: CardView) -> Element {
             p { class: "approval-sentence g-ask",
                 "{card.scope.tool} → {card.scope.target.0}"
                 if total > 1 {
-                    span { class: "badge", {tf("{} 体", &[&total])} }
+                    crate::ui::Badge { {tf("{} 体", &[&total])} }
                 }
             }
             if several {
@@ -626,19 +682,10 @@ fn Instance(inst: InstanceView, nonce: Option<String>) -> Element {
     }
 }
 
-/// What sending the composer's text does (ui.md §2): a tool's name alone runs that tool as the
-/// person, `!command` runs it in the shell, anything else is said to the agent.
-fn say(session: &SessionId, text: &str, tools: &[String]) -> Command {
-    if let Some(name) = text
-        .strip_prefix('/')
-        .filter(|n| tools.iter().any(|t| t == n))
-    {
-        return Command::Run {
-            session: session.clone(),
-            tool: name.to_owned(),
-            args: Json("{}".into()),
-        };
-    }
+/// What sending the composer's text does (ui.md §2): `!command` runs it in the shell, anything
+/// else is said to the agent. A `/name` line goes as said too: the Host runs it as the person, and
+/// a skill's turn goes on to the model (`try_slash`).
+fn say(session: &SessionId, text: &str) -> Command {
     if let Some(cmd) = text
         .strip_prefix('!')
         .map(str::trim)
@@ -672,10 +719,19 @@ type ComposerConfig = (
 #[component]
 fn Composer(
     id: String,
-    tools: Vec<String>,
+    tools: Vec<ToolInfo>,
     running: bool,
     config: Option<ComposerConfig>,
 ) -> Element {
+    let infos = tools;
+    let summary_of = |n: &str| {
+        infos
+            .iter()
+            .find(|t| t.name == n)
+            .map(|t| t.summary.clone())
+            .unwrap_or_default()
+    };
+    let tools: Vec<String> = infos.iter().map(|t| t.name.clone()).collect();
     let ctx = use_context::<Ctx>();
     let mut pick = use_signal(|| 0_usize);
     let mut closed = use_signal(|| false);
@@ -687,18 +743,23 @@ fn Composer(
     use_hook(move || ctx.read(crate::msg::FileRef::Home("providers.toml".into())));
     let mut drafts = ctx.drafts;
     let t_ = drafts.read().get(&id).cloned().unwrap_or_default();
-    let matches: Vec<String> = match last_token(&t_).strip_prefix('/') {
-        Some(p) if !closed() => tools
-            .iter()
-            .filter(|n| n.starts_with(p))
-            .take(8)
-            .cloned()
-            .collect(),
+    // The `/` list: the tool search's own ranking, at most 8 rows, each with its kind (ui.md §2).
+    let picked: Vec<crate::slash::Row> = match last_token(&t_).strip_prefix('/') {
+        Some(p) if !closed() => crate::slash::rows(&infos, p),
         _ => Vec::new(),
     };
+    let matches: Vec<String> = picked.iter().map(|r| r.name.clone()).collect();
     let open = !matches.is_empty();
     let sel = pick().min(matches.len().saturating_sub(1));
     let known = |n: &str| tools.iter().any(|t| t == n);
+    // Once a command is chosen, what it takes stays in view while the rest is typed.
+    let hint = t_
+        .trim_start()
+        .strip_prefix('/')
+        .and_then(|r| r.split_whitespace().next())
+        .filter(|n| !open && known(n))
+        .map(|n| (n.to_owned(), summary_of(n)))
+        .filter(|(_, s)| !s.is_empty());
     let runs: Vec<(bool, String)> = spans(&t_, &known)
         .into_iter()
         .map(|(c, s)| (c, s.to_owned()))
@@ -707,7 +768,6 @@ fn Composer(
     let key = id.clone();
     let set = use_callback(move |text: String| {
         drafts.write().insert(key.clone(), text);
-        ctx.save();
     });
     let keys = matches.clone();
     let (stop_id, cur) = (sid.clone(), t_.clone());
@@ -733,11 +793,9 @@ fn Composer(
     let can_send = !t_.trim().is_empty() || !attached.read().is_empty();
     let send_now = {
         let sid = sid.clone();
-        let tools = tools.clone();
         let value = t_.clone();
         move |interrupt: bool| {
             if *ctx.link.peek() != Link::Up {
-                ctx.say(t("再接続中です。下書きは残っています。"));
                 return;
             }
             let files = std::mem::take(&mut *attached.write());
@@ -746,7 +804,7 @@ fn Composer(
                 return;
             }
             let command = if files.is_empty() {
-                say(&sid, &text, &tools)
+                say(&sid, &text)
             } else {
                 let mut parts = Vec::new();
                 if !text.is_empty() {
@@ -774,6 +832,7 @@ fn Composer(
                 interrupt,
             );
             set.call(String::new());
+            ctx.save();
         }
     };
     let mut send_enter = send_now.clone();
@@ -809,22 +868,34 @@ fn Composer(
                 }
             },
             if open {
-                div { class: "composer-picker", role: "listbox",
-                    for (i , c) in matches.into_iter().enumerate() {
+                div { class: "composer-picker slash-list", role: "listbox",
+                    for (i , r) in picked.into_iter().enumerate() {
                         div {
-                            key: "{c}",
+                            key: "{r.name}",
+                            title: "{r.summary}",
                             class: "tool-item",
                             role: "option",
                             aria_selected: i == sel,
                             "aria-current": i == sel,
                             onmousedown: move |e| e.prevent_default(),
                             onclick: {
-                                let (c, cur) = (c.clone(), cur.clone());
+                                let (c, cur) = (r.name.clone(), cur.clone());
                                 move |_| set.call(complete(&cur, &c))
                             },
-                            code { "/{c}" }
+                            code { "/{r.name}" }
+                            span { class: "slash-kind", {t(r.kind)} }
+                            if r.asks {
+                                span { class: "slash-asks", {t("確認あり")} }
+                            }
+                            span { class: "tool-hint", "{r.summary}" }
                         }
                     }
+                }
+            }
+            if let Some((name, summary)) = hint {
+                div { class: "composer-hint", role: "note",
+                    code { "/{name}" }
+                    span { "{summary}" }
                 }
             }
             div { class: "g-field",
@@ -843,6 +914,7 @@ fn Composer(
                         pick.set(0);
                         closed.set(false);
                     },
+                    onblur: move |_| ctx.save(),
                     onkeydown: move |e| {
                         if e.is_composing() {
                             return;
@@ -964,6 +1036,8 @@ fn Composer(
                     } else {
                         ws.clone()
                     };
+                    let show_ws_chip = *ctx.sidebar_collapsed.read()
+                        || (!eff_ws.is_empty() && !super::desk::same_ws(&eff_ws, &ctx.workspace.read()));
                     let eff_ws_label = if eff_ws.is_empty() {
                         t("プロジェクトを選択")
                     } else {
@@ -975,7 +1049,7 @@ fn Composer(
                             20,
                         )
                     };
-                    rsx! {
+                    show_ws_chip.then(|| rsx! {
                         button {
                             class: "chip chip-select",
                             title: "{eff_ws}",
@@ -989,9 +1063,10 @@ fn Composer(
                             span { "{eff_ws_label}" }
                             crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
                         }
-                    }
+                    })
                 }
                 span { class: "spacer" }
+                super::stats_panel::StatsChip { session: id.clone() }
                 button {
                     class: "chip-choice chip-select",
                     "data-tone": (mode == Mode::Full).then_some("bad"),
@@ -1028,93 +1103,54 @@ fn Composer(
                 }
             }
             if perms() {
-                div {
-                    class: "menu-backdrop",
-                    onclick: move |_| {
+                PermPickerPopover {
+                    mode: mode,
+                    approver: approver,
+                    full_armed: full_armed,
+                    on_close: move |()| {
                         perms.set(false);
                         full_armed.set(false);
                     },
-                }
-                div { class: "composer-picker", role: "dialog",
-                    div { class: "actions",
-                        button {
-                            class: "chip-choice",
-                            "aria-pressed": mode == Mode::ReadOnly,
-                            onclick: {
-                                let id = sid.clone();
-                                move |_| {
-                                    ctx.front(&id, "/mode read_only".into());
-                                    perms.set(false);
-                                }
-                            },
-                            {t("読取")}
-                        }
-                        button {
-                            class: "chip-choice",
-                            "aria-pressed": mode == Mode::Normal && approver != Approver::Reviewer,
-                            onclick: {
-                                let id = sid.clone();
-                                move |_| {
-                                    ctx.front(&id, "/approver human".into());
-                                    ctx.front(&id, "/mode normal".into());
-                                    perms.set(false);
-                                }
-                            },
-                            {t("確認")}
-                        }
-                        button {
-                            class: "chip-choice",
-                            "aria-pressed": mode == Mode::Normal && approver == Approver::Reviewer,
-                            onclick: {
-                                let id = sid.clone();
-                                move |_| {
+                    on_pick: {
+                        let id = sid.clone();
+                        move |(next_mode, next_approver): (Mode, Approver)| {
+                            match (next_mode, next_approver) {
+                                (Mode::ReadOnly, _) => ctx.front(&id, "/mode read_only".into()),
+                                (Mode::Full, _) => ctx.front(&id, "/mode full".into()),
+                                (Mode::Normal, Approver::Reviewer) => {
                                     ctx.front(&id, "/approver reviewer".into());
                                     ctx.front(&id, "/mode normal".into());
-                                    perms.set(false);
                                 }
-                            },
-                            {t("自動")}
-                        }
-                        button {
-                            class: "btn",
-                            "data-tone": "bad",
-                            onclick: {
-                                let id = sid.clone();
-                                move |_| {
-                                    if full_armed() {
-                                        ctx.front(&id, "/mode full".into());
-                                        perms.set(false);
-                                        full_armed.set(false);
-                                    } else {
-                                        full_armed.set(true);
-                                    }
+                                (Mode::Normal, _) => {
+                                    ctx.front(&id, "/approver human".into());
+                                    ctx.front(&id, "/mode normal".into());
                                 }
-                            },
-                            if full_armed() { {t("もう一度押すとフルアクセスになる")} } else { {t("フルアクセス")} }
+                            }
+                            perms.set(false);
+                            full_armed.set(false);
                         }
-                    }
+                    },
                 }
             }
             if models() {
-                div {
-                    class: "menu-backdrop",
-                    onclick: move |_| {
+                crate::ui::Popover {
+                    onclose: move |()| {
                         models.set(false);
                         full_armed.set(false);
                     },
-                }
-                div { class: "composer-picker", role: "dialog",
                     {
                         let pick_id = sid.clone();
                         let enter_id = model_id.clone();
                         let effort_id = sid.clone();
-                        let full_id = sid.clone();
                         let enter_prov = provider.clone();
                         rsx! {
                             ModelPickerBody {
                                 model_text,
                                 effort: effort.clone(),
-                                full_armed,
+                                on_close: move |()| {
+                                    models.set(false);
+                                    full_armed.set(false);
+                                },
                                 on_pick: move |(mid, prov): (String, Option<String>)| {
                                     let p_cmd = prov.as_deref().unwrap_or("default");
                                     ctx.front(&pick_id, format!("/provider {p_cmd}"));
@@ -1134,10 +1170,6 @@ fn Composer(
                                 on_effort: move |lvl: &'static str| {
                                     ctx.front(&effort_id, format!("/effort {lvl}"));
                                 },
-                                on_full: move |_| {
-                                    ctx.front(&full_id, "/mode full".into());
-                                    models.set(false);
-                                },
                             }
                         }
                     }
@@ -1156,18 +1188,93 @@ fn Composer(
 }
 
 #[component]
+fn PermPickerPopover(
+    mode: Mode,
+    approver: Approver,
+    full_armed: Signal<bool>,
+    on_close: EventHandler<()>,
+    on_pick: EventHandler<(Mode, Approver)>,
+) -> Element {
+    rsx! {
+        crate::ui::Popover {
+            onclose: move |()| on_close.call(()),
+            div { class: "actions",
+                button {
+                    class: "chip-choice",
+                    "aria-pressed": mode == Mode::ReadOnly,
+                    onclick: move |_| on_pick.call((Mode::ReadOnly, Approver::Human)),
+                    {t("読取")}
+                }
+                button {
+                    class: "chip-choice",
+                    "aria-pressed": mode == Mode::Normal && approver != Approver::Reviewer,
+                    onclick: move |_| on_pick.call((Mode::Normal, Approver::Human)),
+                    {t("確認")}
+                }
+                button {
+                    class: "chip-choice",
+                    "aria-pressed": mode == Mode::Normal && approver == Approver::Reviewer,
+                    onclick: move |_| on_pick.call((Mode::Normal, Approver::Reviewer)),
+                    {t("自動")}
+                }
+                button {
+                    class: "btn",
+                    "data-tone": "bad",
+                    onclick: move |_| {
+                        if full_armed() {
+                            on_pick.call((Mode::Full, Approver::Human));
+                        } else {
+                            full_armed.set(true);
+                        }
+                    },
+                    if full_armed() { {t("もう一度押すとフルアクセスになる")} } else { {t("フルアクセス")} }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 fn ModelPickerBody(
     model_text: Signal<String>,
     effort: Option<String>,
-    mut full_armed: Signal<bool>,
+    on_close: EventHandler<()>,
     on_pick: EventHandler<(String, Option<String>)>,
     on_enter_raw: EventHandler<String>,
     on_effort: EventHandler<&'static str>,
-    on_full: EventHandler<()>,
 ) -> Element {
     let ctx = use_context::<Ctx>();
+    use_hook(move || {
+        let prov_ref = crate::msg::FileRef::Home("providers.toml".into());
+        let prov_text = ctx
+            .files
+            .peek()
+            .get(&prov_ref)
+            .and_then(|f| f.text.clone());
+        match prov_text {
+            None => ctx.read(prov_ref),
+            Some(text) => {
+                let parsed = super::settings::parse_providers(&text);
+                let missing: Vec<String> = {
+                    let cat = ctx.catalog.peek();
+                    let loading = ctx.catalog_loading.peek();
+                    parsed
+                        .into_iter()
+                        .filter(|p| {
+                            p.enabled && !cat.contains_key(&p.name) && !loading.contains(&p.name)
+                        })
+                        .map(|p| p.name)
+                        .collect()
+                };
+                for p in missing {
+                    ctx.refresh_models(Some(p));
+                }
+            }
+        }
+    });
     let needle = model_text().trim().to_lowercase();
-    let prefs = ctx.prefs.read().clone();
+    let empty_needle = needle.is_empty();
+    let prefs = ctx.prefs.read();
     let prov_text = ctx
         .files
         .read()
@@ -1175,21 +1282,19 @@ fn ModelPickerBody(
         .and_then(|f| f.text.clone())
         .unwrap_or_default();
     let parsed_providers = super::settings::parse_providers(&prov_text);
-    let provider_active = |prov: Option<&str>| match prov {
-        None => true,
-        Some(p) => parsed_providers
-            .iter()
-            .find(|x| x.name == p)
-            .is_none_or(|x| x.enabled),
-    };
-    let all_models = super::settings::effective_models(&ctx, None);
+    let all_models =
+        super::settings::effective_models_of(&ctx, &parsed_providers, None);
     let recent: Vec<_> = prefs
         .recent_models
         .iter()
         .take(10)
-        .filter(|m| provider_active(m.provider.as_deref()))
         .filter(|m| {
-            needle.is_empty()
+            all_models
+                .iter()
+                .any(|a| !a.manual && a.enabled && a.id == m.id && a.provider == m.provider)
+        })
+        .filter(|m| {
+            empty_needle
                 || m.id.to_lowercase().contains(&needle)
                 || m.provider
                     .as_deref()
@@ -1199,11 +1304,12 @@ fn ModelPickerBody(
         })
         .cloned()
         .collect();
+    drop(prefs);
     let available: Vec<_> = all_models
         .iter()
-        .filter(|m| m.enabled)
+        .filter(|m| !m.manual && m.enabled)
         .filter(|m| {
-            needle.is_empty()
+            empty_needle
                 || m.id.to_lowercase().contains(&needle)
                 || m.label
                     .as_deref()
@@ -1229,7 +1335,9 @@ fn ModelPickerBody(
                 value: "{model_text}",
                 oninput: move |e| model_text.set(e.value()),
                 onkeydown: move |e: KeyboardEvent| {
-                    if e.key() == Key::Enter && !e.is_composing() && !model_text().trim().is_empty() {
+                    if e.key() == Key::Escape {
+                        on_close.call(());
+                    } else if e.key() == Key::Enter && !e.is_composing() && !model_text().trim().is_empty() {
                         on_enter_raw.call(model_text().trim().to_owned());
                     }
                 },
@@ -1240,9 +1348,34 @@ fn ModelPickerBody(
                 onclick: move |_| ctx.refresh_models(None),
                 {t("再取得")}
             }
+            button {
+                class: "btn",
+                "data-kind": "quiet",
+                onclick: move |_| {
+                    on_close.call(());
+                    let mut ov = ctx.overlay;
+                    ov.set(crate::view::Overlay::Settings);
+                },
+                {t("プロバイダ設定")}
+            }
+        }
+        // Effort sits at the top of the same card so a long model list never hides it.
+        div { class: "actions", role: "group", aria_label: t("推論レベル"),
+            span { class: "meta", {t("推論レベル")} }
+            for lvl in ["default", "low", "medium", "high", "off"] {
+                button {
+                    key: "{lvl}",
+                    class: "chip-choice",
+                    "aria-pressed": if lvl == "default" { effort.is_none() } else { effort.as_deref() == Some(lvl) },
+                    onclick: move |_| on_effort.call(lvl),
+                    {if lvl == "default" { t("既定") } else { lvl.to_owned() }}
+                }
+            }
         }
         if is_loading {
             p { class: "meta", {t("モデル一覧を取得中…")} }
+        } else if available.is_empty() {
+            p { class: "meta", {t("有効なプロバイダの取得済みモデルがありません")} }
         }
         if !recent.is_empty() {
             p { class: "meta", {t("最近使ったモデル（最大 10 件）")} }
@@ -1262,7 +1395,7 @@ fn ModelPickerBody(
                                 class: "tool-item",
                                 role: "option",
                                 onclick: move |_| on_pick.call((mid.clone(), prov.clone())),
-                                span { class: "meta", {m.provider.clone().unwrap_or_else(|| t("既定"))} }
+                                span { class: "meta", {m.provider.as_deref().map_or_else(|| t("既定"), super::settings::provider_label)} }
                                 code { "{m.id}" }
                                 if !meta_info.is_empty() {
                                     span { class: "meta", "{meta_info}" }
@@ -1287,7 +1420,7 @@ fn ModelPickerBody(
                                 class: "tool-item",
                                 role: "option",
                                 onclick: move |_| on_pick.call((mid.clone(), prov.clone())),
-                                span { class: "meta", {m.provider.clone().unwrap_or_else(|| t("既定"))} }
+                                span { class: "meta", {m.provider.as_deref().map_or_else(|| t("既定"), super::settings::provider_label)} }
                                 code { "{m.id}" }
                                 if !badges.is_empty() {
                                     span { class: "meta", "{badges}" }
@@ -1297,30 +1430,6 @@ fn ModelPickerBody(
                     }
                 }
             }
-        }
-        div { class: "actions",
-            for lvl in ["default", "low", "medium", "high", "off"] {
-                button {
-                    key: "{lvl}",
-                    class: "chip-choice",
-                    "aria-pressed": if lvl == "default" { effort.is_none() } else { effort.as_deref() == Some(lvl) },
-                    onclick: move |_| on_effort.call(lvl),
-                    {if lvl == "default" { t("Effort: 既定") } else { lvl.to_owned() }}
-                }
-            }
-        }
-        button {
-            class: "btn",
-            "data-tone": "bad",
-            onclick: move |_| {
-                if full_armed() {
-                    on_full.call(());
-                    full_armed.set(false);
-                } else {
-                    full_armed.set(true);
-                }
-            },
-            if full_armed() { {t("もう一度押すと全権になる")} } else { {t("全権にする")} }
         }
     }
 }
@@ -1356,23 +1465,20 @@ pub(super) fn NewSessionComposer() -> Element {
         .recent_models
         .iter()
         .find(|r| {
-            r.provider.as_deref().is_none_or(|p| {
-                available
-                    .iter()
-                    .any(|m| m.enabled && m.provider.as_deref() == Some(p))
-            })
+            available
+                .iter()
+                .any(|m| !m.manual && m.enabled && m.id == r.id && m.provider == r.provider)
         })
         .map(|r| (r.id.clone(), r.provider.clone()))
         .or_else(|| {
             available
                 .iter()
-                .find(|m| m.enabled)
+                .find(|m| !m.manual && m.enabled)
                 .map(|m| (m.id.clone(), m.provider.clone()))
         });
     let default_for_send = default_pick.clone();
     let send_now = move || {
         if *ctx.link.peek() != Link::Up {
-            ctx.say(t("再接続中です。下書きは残っています。"));
             return;
         }
         let body = text().trim().to_owned();
@@ -1541,18 +1647,20 @@ pub(super) fn NewSessionComposer() -> Element {
                         span { "{m_label} · {e_label}" }
                         crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
                     }
-                    button {
-                        class: "chip chip-select",
-                        title: "{ws}",
-                        aria_expanded: choosing_ws(),
-                        onclick: move |_| {
-                            models.set(false);
-                            perms.set(false);
-                            choosing_ws.toggle();
-                        },
-                        crate::ui::Icon { name: crate::ui::IconName::Folder }
-                        span { "{ws_label}" }
-                        crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
+                    if *ctx.sidebar_collapsed.read() {
+                        button {
+                            class: "chip chip-select",
+                            title: "{ws}",
+                            aria_expanded: choosing_ws(),
+                            onclick: move |_| {
+                                models.set(false);
+                                perms.set(false);
+                                choosing_ws.toggle();
+                            },
+                            crate::ui::Icon { name: crate::ui::IconName::Folder }
+                            span { "{ws_label}" }
+                            crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
+                        }
                     }
                     span { class: "spacer" }
                     button {
@@ -1577,76 +1685,35 @@ pub(super) fn NewSessionComposer() -> Element {
                     }
                 }
                 if perms() {
-                    div {
-                        class: "menu-backdrop",
-                        onclick: move |_| {
+                    PermPickerPopover {
+                        mode: chosen_mode(),
+                        approver: chosen_approver(),
+                        full_armed: full_armed,
+                        on_close: move |()| {
+                            perms.set(false);
+                            full_armed.set(false);
+                        },
+                        on_pick: move |(next_mode, next_approver): (Mode, Approver)| {
+                            chosen_mode.set(next_mode);
+                            chosen_approver.set(next_approver);
                             perms.set(false);
                             full_armed.set(false);
                         },
                     }
-                    div { class: "composer-picker", role: "dialog",
-                        div { class: "actions",
-                            button {
-                                class: "chip-choice",
-                                "aria-pressed": chosen_mode() == Mode::ReadOnly,
-                                onclick: move |_| {
-                                    chosen_mode.set(Mode::ReadOnly);
-                                    chosen_approver.set(Approver::Human);
-                                    perms.set(false);
-                                },
-                                {t("読取")}
-                            }
-                            button {
-                                class: "chip-choice",
-                                "aria-pressed": chosen_mode() == Mode::Normal && chosen_approver() != Approver::Reviewer,
-                                onclick: move |_| {
-                                    chosen_mode.set(Mode::Normal);
-                                    chosen_approver.set(Approver::Human);
-                                    perms.set(false);
-                                },
-                                {t("確認")}
-                            }
-                            button {
-                                class: "chip-choice",
-                                "aria-pressed": chosen_mode() == Mode::Normal && chosen_approver() == Approver::Reviewer,
-                                onclick: move |_| {
-                                    chosen_mode.set(Mode::Normal);
-                                    chosen_approver.set(Approver::Reviewer);
-                                    perms.set(false);
-                                },
-                                {t("自動")}
-                            }
-                            button {
-                                class: "btn",
-                                "data-tone": "bad",
-                                onclick: move |_| {
-                                    if full_armed() {
-                                        chosen_mode.set(Mode::Full);
-                                        chosen_approver.set(Approver::Human);
-                                        perms.set(false);
-                                        full_armed.set(false);
-                                    } else {
-                                        full_armed.set(true);
-                                    }
-                                },
-                                if full_armed() { {t("もう一度押すとフルアクセスになる")} } else { {t("フルアクセス")} }
-                            }
-                        }
-                    }
                 }
             if models() {
-                div {
-                    class: "menu-backdrop",
-                    onclick: move |_| {
+                crate::ui::Popover {
+                    onclose: move |()| {
                         models.set(false);
                         full_armed.set(false);
                     },
-                }
-                div { class: "composer-picker", role: "dialog",
                     ModelPickerBody {
                         model_text,
                         effort: chosen_effort(),
-                        full_armed,
+                        on_close: move |()| {
+                            models.set(false);
+                            full_armed.set(false);
+                        },
                         on_pick: move |(mid, prov): (String, Option<String>)| {
                             chosen_provider.set(prov.clone());
                             chosen_model.set(mid.clone());
@@ -1664,11 +1731,6 @@ pub(super) fn NewSessionComposer() -> Element {
                         },
                         on_effort: move |lvl: &'static str| {
                             chosen_effort.set((lvl != "default").then(|| lvl.to_owned()));
-                        },
-                        on_full: move |_| {
-                            chosen_mode.set(Mode::Full);
-                            chosen_approver.set(Approver::Human);
-                            models.set(false);
                         },
                     }
                 }
@@ -1691,18 +1753,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_tool_name_alone_runs_it_and_bang_runs_the_shell() {
+    fn a_slash_line_goes_to_the_host_and_bang_runs_the_shell() {
         let s = SessionId("s".into());
-        let tools = vec!["review".to_owned()];
-        assert!(
-            matches!(say(&s, "/review", &tools), Command::Run { tool, .. } if tool == "review")
-        );
-        assert!(matches!(
-            say(&s, "/review this file", &tools),
-            Command::Submit { .. }
-        ));
-        assert!(matches!(say(&s, "/nope", &tools), Command::Submit { .. }));
-        match say(&s, "!cargo test", &tools) {
+        // The Host decides what `/name` is (a skill goes on to the model), so the line is said.
+        for text in ["/review", "/review this file", "/nope"] {
+            assert!(matches!(say(&s, text), Command::Submit { .. }), "{text}");
+        }
+        match say(&s, "!cargo test") {
             Command::Run { tool, args, .. } => {
                 assert_eq!(tool, "bash");
                 assert_eq!(args.0, r#"{"command":"cargo test"}"#);

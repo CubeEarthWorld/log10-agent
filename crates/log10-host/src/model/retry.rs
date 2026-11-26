@@ -41,7 +41,11 @@ pub fn classify(status: u16, retry_after: Option<&str>, now: SystemTime, body: &
     let after = retry_after.and_then(|v| parse_retry_after(v, now));
     match status {
         429 | 503 | 529 => ModelError::RateLimited { retry_after: after },
-        500 | 502 | 504 => ModelError::Retryable(format!("http {status}: {snippet}")),
+        // 408 and every 5xx but "not implemented" / "version not supported" are transient
+        // (gateways answer 520-524 for a failed origin).
+        408 | 500 | 502 | 504 | 506..=599 => {
+            ModelError::Retryable(format!("http {status}: {snippet}"))
+        }
         400 | 413 | 422 if is_context_length(body) => ModelError::ContextLength(snippet),
         _ => ModelError::Fatal(format!("http {status}: {snippet}")),
     }

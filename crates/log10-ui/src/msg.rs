@@ -84,7 +84,7 @@ pub enum ToPage {
         text: Option<String>,
         error: Option<String>,
     },
-    /// A proposed write waits for its confirmation (`Commit` with this nonce, after 500 ms).
+    /// A proposed write waits for its confirmation (`Commit` with this nonce).
     Proposed {
         file: FileRef,
         nonce: String,

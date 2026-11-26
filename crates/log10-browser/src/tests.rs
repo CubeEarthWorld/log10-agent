@@ -27,7 +27,6 @@ pub(crate) fn mandate(mode: Mode) -> Mandate {
         rules: vec![],
         budget: Budget {
             tokens: u64::MAX,
-            cost_micros: u64::MAX,
             deadline_ms: None,
             agents: u32::MAX,
             concurrency: u32::MAX,

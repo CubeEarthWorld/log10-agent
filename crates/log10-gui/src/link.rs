@@ -109,7 +109,14 @@ async fn connect(home: &Path) -> Result<BufReader<Box<dyn Io>>, Missing> {
             d.version
         )));
     }
-    let io = open(&d.name).map_err(|_| Missing::Absent)?;
+    // A busy pipe is a live Host taking another client: retry, never start a second Host.
+    let io = open(&d.name).map_err(|e| {
+        if e.raw_os_error() == Some(231) && cfg!(windows) {
+            Missing::Refused("Host が混んでいます".into())
+        } else {
+            Missing::Absent
+        }
+    })?;
     let mut io = BufReader::new(io);
     let hello = line(&Envelope {
         id: 0,

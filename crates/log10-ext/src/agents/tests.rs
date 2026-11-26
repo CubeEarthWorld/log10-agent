@@ -56,6 +56,10 @@ impl Store for MemStore {
         Ok(Seq(v.len() as u64 - 1))
     }
 
+    async fn sync(&self, _: &SessionId) -> Result<(), Error> {
+        Ok(())
+    }
+
     async fn read(&self, s: &SessionId, from: Seq) -> Result<Vec<Entry>, Error> {
         self.reads.set(self.reads.get() + 1);
         let logs = self.logs.borrow();
@@ -171,10 +175,20 @@ fn part_text(p: &KPart, resolve: Resolve<'_>) -> String {
     match p {
         KPart::Text(t) => t.clone(),
         KPart::Result { body, .. } => resolve(body)
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+async fn load_blobs(req: &Request, store: &impl Store) -> HashMap<Blob, Vec<u8>> {
+    let mut map = HashMap::new();
+    for b in log10_host::model::missing(req, &|_| None) {
+        if let Ok(bytes) = store.get_blob(&b).await {
+            map.insert(b, bytes);
+        }
+    }
+    map
 }
 
 /// The text of the request's last message (its words or its tool results).
@@ -465,7 +479,7 @@ fn a_child_asks_its_parent_the_parent_asks_the_person_and_the_answer_comes_back(
         assert!(log_has(
             &rig.host,
             &c,
-            |e| matches!(e, Entry::Admin(Admin::End { status: Status::Completed, summary, .. }) if summary == "chose blue")
+            |e| matches!(e.admin(), Some(Admin::End { status: Status::Completed, summary, .. }) if summary == "chose blue")
         ));
         let last_turn = rig
             .host
@@ -525,13 +539,13 @@ fn a_childs_confirmation_goes_to_the_root_approver() {
         assert_eq!(*asked.borrow(), vec![p.clone()]);
         // The answer is the root's: logged in the root's log, not the child's.
         assert!(log_has(&rig.host, &p, |e| matches!(
-            e,
-            Entry::Admin(Admin::Answer { .. })
+            e.admin(),
+            Some(Admin::Answer { .. })
         )));
         let c = child_id(&p, "c", 1);
         assert!(!log_has(&rig.host, &c, |e| matches!(
-            e,
-            Entry::Admin(Admin::Answer { .. })
+            e.admin(),
+            Some(Admin::Answer { .. })
         )));
         // The outside read labelled the child, and its report carries the label to the parent.
         let labels = rig.host.view(&c).unwrap().labels;
@@ -611,7 +625,7 @@ fn send_to_a_finished_child_continues_in_its_context() {
             .entries(&c)
             .unwrap()
             .iter()
-            .filter(|e| matches!(e, Entry::Admin(Admin::End { .. })))
+            .filter(|e| matches!(e.admin(), Some(Admin::End { .. })))
             .count();
         assert_eq!(ends, 2);
     });
@@ -673,7 +687,7 @@ fn a_resumed_plan_does_not_redo_finished_tasks() {
                 host.entries(&b)
                     .unwrap()
                     .iter()
-                    .any(|e| matches!(e, Entry::Admin(Admin::End { .. })))
+                    .any(|e| matches!(e.admin(), Some(Admin::End { .. })))
             })
         })
         .await;
@@ -688,7 +702,7 @@ fn a_resumed_plan_does_not_redo_finished_tasks() {
         assert_eq!(worker_runs.len(), 1, "only b runs again: {worker_runs:?}");
         let a_ends = r.store.logs.borrow()[&a]
             .iter()
-            .filter(|e| matches!(e, Entry::Admin(Admin::End { .. })))
+            .filter(|e| matches!(e.admin(), Some(Admin::End { .. })))
             .count();
         assert_eq!(a_ends, 1);
     });
@@ -720,8 +734,8 @@ fn spawn_refuses_a_cycle_an_unknown_agent_and_bad_names() {
         }
         // Nothing was planned.
         assert!(!log_has(&rig.host, &p, |e| matches!(
-            e,
-            Entry::Admin(Admin::Spawn { .. })
+            e.admin(),
+            Some(Admin::Spawn { .. })
         )));
     });
 }
@@ -770,7 +784,7 @@ fn duplicate_names_are_refused_and_a_task_that_cannot_start_says_why() {
         let failed = || {
             rig.store.logs.borrow().get(&b).is_some_and(|l| {
                 l.iter().any(|e| {
-                    matches!(e, Entry::Admin(Admin::End { status: Status::Failed, summary, .. })
+                    matches!(e.admin(), Some(Admin::End { status: Status::Failed, summary, .. })
                         if summary.contains("did not run") && summary.contains("nosuch"))
                 })
             })
@@ -803,6 +817,7 @@ impl Cell for Failing {
                 },
                 display: None,
                 exit: Some(i32::from(bad)),
+                attachments: Vec::new(),
             }
         })
     }
@@ -874,10 +889,10 @@ fn the_tier_picks_the_model_and_the_stop_check_decides_verified() {
                 .unwrap()
                 .into_iter()
                 .rev()
-                .find_map(|e| match e {
-                    Entry::Admin(Admin::End {
+                .find_map(|e| match e.admin() {
+                    Some(Admin::End {
                         verified, summary, ..
-                    }) => Some((verified, summary)),
+                    }) => Some((*verified, summary.clone())),
                     _ => None,
                 })
         };
@@ -1224,23 +1239,14 @@ fn each_task_runs_with_its_model_effort_and_budget_and_an_overspend_stops_it() {
 #[test]
 fn a_budget_can_only_narrow_what_the_plan_has_left() {
     let mut m = root_mandate();
-    let b = BudgetArgs {
-        tokens: Some(200),
-        cost_usd: None,
-    };
-    let e = narrow(&mut m, &b, &(100, 5), "t").unwrap_err().to_string();
+    let b = BudgetArgs { tokens: Some(200) };
+    let e = narrow(&mut m, &b, 100, "t").unwrap_err().to_string();
     assert!(e.contains("200 tokens is more than the 100"), "{e}");
-    let ok = BudgetArgs {
-        tokens: Some(50),
-        cost_usd: Some(0.000_004),
-    };
-    narrow(&mut m, &ok, &(100, 5), "t").unwrap();
-    assert_eq!((m.budget.tokens, m.budget.cost_micros), (50, 4));
-    let neg = BudgetArgs {
-        tokens: None,
-        cost_usd: Some(-1.0),
-    };
-    assert!(narrow(&mut m, &neg, &(100, 5), "t").is_err());
+    let ok = BudgetArgs { tokens: Some(50) };
+    narrow(&mut m, &ok, 100, "t").unwrap();
+    assert_eq!(m.budget.tokens, 50);
+    // An unknown key (the removed cost_usd) is refused, not ignored.
+    assert!(serde_json::from_str::<BudgetArgs>(r#"{"cost_usd":1}"#).is_err());
 }
 
 fn root_mandate() -> Mandate {
@@ -1255,7 +1261,6 @@ fn root_mandate() -> Mandate {
         rules: Vec::new(),
         budget: log10_proto::Budget {
             tokens: u64::MAX,
-            cost_micros: u64::MAX,
             deadline_ms: None,
             agents: u32::MAX,
             concurrency: u32::MAX,
@@ -1381,9 +1386,8 @@ fn a_command_agent_is_a_plan_task_saved_by_name_with_checked_values() {
         // A value outside the saved list is refused with the list.
         rig.host.run(&p, go("bad value")).await.unwrap();
         let last_req = rig.model.log.borrow().last().cloned().unwrap();
-        let said = last(&last_req, &|b| {
-            futures_util::FutureExt::now_or_never(rig.store.get_blob(b)).and_then(Result::ok)
-        });
+        let blobs = load_blobs(&last_req, &*rig.store).await;
+        let said = last(&last_req, &|b| blobs.get(b).map(Vec::as_slice));
         assert!(said.contains("model `m9` is not one of [m1, m2]"), "{said}");
         // An entry saved from an `external` context is neither listed nor run.
         std::fs::write(
@@ -1512,11 +1516,8 @@ async fn after_shot(png: bool) -> (Request, String) {
         .await
         .unwrap();
     let req = rig.model.log.borrow().last().cloned().unwrap();
-    let blobs = rig.store.clone();
-    let resolve = move |b: &Blob| {
-        futures_util::FutureExt::now_or_never(blobs.get_blob(b)).and_then(Result::ok)
-    };
-    let text = all(&req, &resolve);
+    let blobs = load_blobs(&req, &*rig.store).await;
+    let text = all(&req, &|b| blobs.get(b).map(Vec::as_slice));
     (req, text)
 }
 

@@ -3101,6 +3101,7 @@ dependencies = [
  "a2a-server-lf",
  "axum",
  "blake3",
+ "encoding_rs",
  "futures",
  "futures-util",
  "log10-cell",

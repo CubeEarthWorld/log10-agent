@@ -258,10 +258,10 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
         Ok(host
             .entries(&self.id)?
             .into_iter()
-            .filter_map(|e| match e {
-                Entry::Admin(Admin::Spawn {
+            .filter_map(|e| match e.admin() {
+                Some(Admin::Spawn {
                     session, prompt, ..
-                }) => Some((session, prompt)),
+                }) => Some((session.clone(), prompt.clone())),
                 _ => None,
             })
             .collect())
@@ -385,8 +385,8 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
             && let Some((e, words)) = rounds.iter().rev().find(|(_, w)| !w.is_empty())
         {
             let log = host.store().read(e, Seq(0)).await?;
-            let answer = log.iter().rev().find_map(|x| match x {
-                Entry::Admin(Admin::End { summary, .. }) => Some(summary.clone()),
+            let answer = log.iter().rev().find_map(|x| match x.admin() {
+                Some(Admin::End { summary, .. }) => Some(summary.clone()),
                 _ => None,
             });
             if let Some(a) = answer {

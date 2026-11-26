@@ -56,7 +56,11 @@ pub struct Cron {
     dow_any: bool,
 }
 
-const RANGES: [(u64, u64); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 6)];
+/// Day of week takes 0-7: 7 is Sunday too, as in Vixie cron.
+const RANGES: [(u64, u64); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+
+/// How far [`Cron::next`] looks: past the longest gap of any line (29 February, eight years over 2100).
+const HORIZON_DAYS: u64 = 9 * 366;
 
 fn field(s: &str, lo: u64, hi: u64) -> Option<u64> {
     let mut bits = 0u64;
@@ -95,33 +99,64 @@ impl Cron {
         for ((f, p), (lo, hi)) in fields.iter_mut().zip(&parts).zip(RANGES) {
             *f = field(p, lo, hi)?;
         }
-        Some(Self {
+        if let Some(dow) = fields.get_mut(4)
+            && *dow >> 7 & 1 == 1
+        {
+            *dow = (*dow | 1) & 0x7f;
+        }
+        // As in Vixie cron, a day field starting with `*` (`*/2` too) does not restrict.
+        let star = |i: usize| parts.get(i).is_some_and(|p| p.starts_with('*'));
+        let c = Self {
             fields,
-            dom_any: parts.get(2) == Some(&"*"),
-            dow_any: parts.get(4) == Some(&"*"),
-        })
+            dom_any: star(2),
+            dow_any: star(4),
+        };
+        // A line no date can match (`0 0 30 2 *`) would never fire: refuse it.
+        c.next(0).is_some().then_some(c)
     }
 
     /// Whether the minute `t` (minutes since the Unix epoch, UTC) matches. As in cron, when
     /// both days are restricted either one matching is enough.
     pub fn matches(&self, t: u64) -> bool {
-        let [mi, h, dom, mon, dow] = civil(t);
-        let has = |i: usize, v: u64| self.fields.get(i).is_some_and(|f| f >> v & 1 == 1);
-        let day = match (self.dom_any, self.dow_any) {
-            (false, false) => has(2, dom) || has(4, dow),
-            _ => has(2, dom) && has(4, dow),
-        };
-        has(0, mi) && has(1, h) && has(3, mon) && day
+        let [mi, h, dom, mon, dow, _] = civil(t);
+        self.has(0, mi) && self.has(1, h) && self.date(dom, mon, dow)
     }
 
-    /// The first matching minute at or after `t`, within eight days.
+    fn has(&self, i: usize, v: u64) -> bool {
+        self.fields.get(i).is_some_and(|f| f >> v & 1 == 1)
+    }
+
+    fn date(&self, dom: u64, mon: u64, dow: u64) -> bool {
+        let day = match (self.dom_any, self.dow_any) {
+            (false, false) => self.has(2, dom) || self.has(4, dow),
+            _ => self.has(2, dom) && self.has(4, dow),
+        };
+        self.has(3, mon) && day
+    }
+
+    /// The first matching minute at or after `t`, within [`HORIZON_DAYS`]; skips whole days and
+    /// hours that cannot match.
     pub fn next(&self, t: u64) -> Option<u64> {
-        (t..t + 8 * 24 * 60).find(|m| self.matches(*m))
+        let end = t.saturating_add(HORIZON_DAYS * 1440);
+        let mut m = t;
+        while m < end {
+            let [mi, h, dom, mon, dow, _] = civil(m);
+            if !self.date(dom, mon, dow) {
+                m = (m / 1440 + 1) * 1440;
+            } else if !self.has(1, h) {
+                m = (m / 60 + 1) * 60;
+            } else if self.has(0, mi) {
+                return Some(m);
+            } else {
+                m += 1;
+            }
+        }
+        None
     }
 }
 
-/// [minute, hour, day of month, month, day of week] of minute `t` since the epoch (UTC).
-fn civil(t: u64) -> [u64; 5] {
+/// [minute, hour, day of month, month, day of week, year] of minute `t` since the epoch (UTC).
+fn civil(t: u64) -> [u64; 6] {
     let days = t / 1440;
     let (mi, h) = (t % 60, t / 60 % 24);
     // Howard Hinnant's days-to-civil, for days since 1970-01-01.
@@ -133,19 +168,20 @@ fn civil(t: u64) -> [u64; 5] {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    [mi, h, d, m, (days + 4) % 7]
+    let y = era * 400 + yoe + u64::from(m <= 2);
+    [mi, h, d, m, (days + 4) % 7, y]
 }
 
 fn stamp(t: u64) -> String {
-    let [mi, h, d, m, _] = civil(t);
-    format!("{m:02}-{d:02} {h:02}:{mi:02} UTC")
+    let [mi, h, d, m, _, y] = civil(t);
+    format!("{y}-{m:02}-{d:02} {h:02}:{mi:02} UTC")
 }
 
 /// When a new schedule fires, for the caller: the next time of a cron line (`now` in minutes).
 fn fires(when: &When, now: u64) -> String {
     match when {
         When::Cron(c) => c.next(now).map_or_else(
-            || "not within 8 days; then at every match".into(),
+            || "never (no date matches)".into(),
             |t| format!("next at {}, then at every match", stamp(t)),
         ),
         When::Watch(p) => format!("each time {} changes", p.display()),
@@ -190,7 +226,9 @@ fn parse(args: &Value, workspace: &Path) -> Result<(Option<When>, String), Strin
         }
         (None, Some(p), None) => {
             let rel = Path::new(p);
-            if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+            if rel.as_os_str().is_empty()
+                || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+            {
                 return Err(format!("watch: `{p}` must be a path inside the workspace"));
             }
             When::Watch(workspace.join(rel))
@@ -231,6 +269,13 @@ impl<S: Store + 'static, M: Model + 'static> Schedules<S, M> {
         self.0.items.borrow_mut().insert(id, item);
     }
 
+    /// Removes schedule `id` when `owner` owns it; another root's schedule is not touched.
+    fn cancel(&self, owner: &SessionId, id: &str) -> bool {
+        let mut items = self.0.items.borrow_mut();
+        let mine = items.get(id).is_some_and(|i| i.owner == *owner);
+        mine && items.remove(id).is_some()
+    }
+
     /// Folds the `schedule` calls with an Ok Result in `session`'s log into the list (after a
     /// restart). The labels are those of the context at the call.
     pub async fn restore(&self, session: &SessionId) -> Result<(), Error> {
@@ -243,40 +288,51 @@ impl<S: Store + 'static, M: Model + 'static> Schedules<S, M> {
                 .unwrap_or_default(),
         );
         let mut calls = BTreeMap::new();
-        for (i, e) in entries.iter().enumerate() {
+        let mut acc_labels = Labels::default();
+        for e in &entries {
             match e {
+                Entry::Said { labels, .. } => {
+                    for l in &labels.0 {
+                        if !acc_labels.0.contains(l) {
+                            acc_labels.0.insert(l.clone());
+                        }
+                    }
+                }
                 Entry::Turn { calls: cs, .. } => {
                     for c in cs.iter().filter(|c| c.tool == "schedule") {
-                        calls.insert(c.id.clone(), (c.args.0.clone(), i));
+                        calls.insert(c.id.clone(), (c.args.0.clone(), acc_labels.clone()));
                     }
                 }
                 Entry::Result {
                     call,
-                    status: Outcome::Ok,
+                    status,
+                    labels,
                     ..
                 } => {
-                    let Some((args, at)) = calls.remove(call) else {
-                        continue;
-                    };
-                    let Ok(args) = serde_json::from_str::<Value>(&args) else {
-                        continue;
-                    };
-                    match parse(&args, &ws) {
-                        Ok((None, id)) => {
-                            self.0.items.borrow_mut().remove(&id);
+                    if *status == Outcome::Ok
+                        && let Some((args, call_labels)) = calls.remove(call)
+                        && let Ok(args) = serde_json::from_str::<Value>(&args)
+                    {
+                        match parse(&args, &ws) {
+                            Ok((None, id)) => {
+                                self.cancel(&owner, &id);
+                            }
+                            Ok((Some(when), text)) => {
+                                self.add(
+                                    format!("{}-{}", session.0, call.0),
+                                    owner.clone(),
+                                    when,
+                                    text,
+                                    call_labels,
+                                );
+                            }
+                            Err(_) => {}
                         }
-                        Ok((Some(when), text)) => {
-                            let labels =
-                                log10_kernel::labels::labels(entries.get(..at).unwrap_or_default());
-                            self.add(
-                                format!("{}-{}", session.0, call.0),
-                                owner.clone(),
-                                when,
-                                text,
-                                labels,
-                            );
+                    }
+                    for l in &labels.0 {
+                        if !acc_labels.0.contains(l) {
+                            acc_labels.0.insert(l.clone());
                         }
-                        Err(_) => {}
                     }
                 }
                 _ => {}
@@ -392,14 +448,14 @@ struct ScheduleTool<S: Store + 'static, M: Model + 'static> {
 impl<S: Store + 'static, M: Model + 'static> ScheduleTool<S, M> {
     fn call(&self, args: &Value, cx: &Cx<'_>) -> Result<String, Error> {
         let host = self.list.host()?;
-        let ws = host
-            .view(cx.session)?
+        let view = host.view(cx.session)?;
+        let ws = view
             .config
             .map(|c| PathBuf::from(c.workspace))
             .unwrap_or_default();
         match parse(args, &ws).map_err(Error::Refused)? {
             (None, id) => {
-                let gone = self.list.0.items.borrow_mut().remove(&id).is_some();
+                let gone = self.list.cancel(&host.root(cx.session)?, &id);
                 Ok(if gone {
                     format!("cancelled {id}")
                 } else {
@@ -408,13 +464,10 @@ impl<S: Store + 'static, M: Model + 'static> ScheduleTool<S, M> {
             }
             (Some(when), text) => {
                 let owner = host.root(cx.session)?;
-                let labels = host.view(cx.session)?.labels;
+                let labels = view.labels;
                 // The call's own id names it, so a restore gives it the same name.
-                let n = host
-                    .entries(cx.session)?
-                    .iter()
-                    .rev()
-                    .find_map(|e| match e {
+                let n = host.with_entries(cx.session, |entries| {
+                    entries.iter().rev().find_map(|e| match e {
                         Entry::Turn { calls, .. } => calls
                             .iter()
                             .rev()
@@ -425,7 +478,8 @@ impl<S: Store + 'static, M: Model + 'static> ScheduleTool<S, M> {
                             })
                             .map(|c| c.id.0.clone()),
                         _ => None,
-                    });
+                    })
+                })?;
                 let id = format!("{}-{}", cx.session.0, n.unwrap_or_default());
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
@@ -491,7 +545,7 @@ impl<S: Store + 'static, M: Model + 'static> Extension for Schedules<S, M> {
 
     /// A session's end fires the triggers waiting for it, once.
     fn on_entry(&self, session: &SessionId, entry: &Entry) {
-        if !matches!(entry, Entry::Admin(Admin::End { .. })) {
+        if !matches!(entry.admin(), Some(Admin::End { .. })) {
             return;
         }
         let due: Vec<Item> = {
@@ -575,7 +629,7 @@ mod tests {
     use super::*;
 
     /// Minutes since the epoch of a UTC date and time.
-    fn at(y: u64, mo: u64, d: u64, h: u64, mi: u64) -> u64 {
+    pub(super) fn at(y: u64, mo: u64, d: u64, h: u64, mi: u64) -> u64 {
         let is_leap =
             |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
         let days = (1970..y)
@@ -604,7 +658,7 @@ mod tests {
     fn cron_lines_match_their_minutes() {
         // 2026-11-16 is a Monday.
         let t = at(2026, 11, 16, 9, 30);
-        assert_eq!(civil(t), [30, 9, 16, 11, 1]);
+        assert_eq!(civil(t), [30, 9, 16, 11, 1, 2026]);
         assert!(Cron::parse("30 9 * * 1").unwrap().matches(t));
         assert!(!Cron::parse("30 9 * * 2").unwrap().matches(t));
         assert!(Cron::parse("*/15 8-10 * * *").unwrap().matches(t));
@@ -634,11 +688,142 @@ mod tests {
         let c = When::Cron(Cron::parse("30 9 * * *").unwrap());
         assert_eq!(
             fires(&c, at(2026, 11, 17, 10, 0)),
-            "next at 11-18 09:30 UTC, then at every match"
+            "next at 2026-11-18 09:30 UTC, then at every match"
         );
         assert_eq!(
             fires(&When::After(SessionId("w".into())), 0),
             "once, when w ends"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod edge_tests {
+    use super::tests::at;
+    use super::*;
+
+    #[test]
+    fn day_of_week_seven_is_sunday() {
+        // 2026-11-22 is a Sunday.
+        let sun = at(2026, 11, 22, 9, 0);
+        assert_eq!(civil(sun)[4], 0);
+        let c = Cron::parse("0 9 * * 7").unwrap();
+        assert!(c.matches(sun));
+        assert!(!c.matches(sun + 1440));
+        assert!(Cron::parse("0 9 * * 1-7").unwrap().matches(sun));
+        assert!(Cron::parse("0 9 * * 8").is_none());
+    }
+
+    #[test]
+    fn a_starred_step_in_a_day_field_does_not_restrict() {
+        // Vixie: `*/2` counts as `*`, so with a weekday both must hold (odd day AND Monday).
+        let c = Cron::parse("0 9 */2 * 1").unwrap();
+        let mon_even = at(2026, 11, 16, 9, 0); // Monday the 16th
+        let mon_odd = at(2026, 11, 23, 9, 0); // Monday the 23rd
+        let tue_odd = at(2026, 11, 17, 9, 0);
+        assert!(!c.matches(mon_even));
+        assert!(c.matches(mon_odd));
+        assert!(!c.matches(tue_odd));
+    }
+
+    #[test]
+    fn next_finds_monthly_yearly_and_leap_day_lines() {
+        let now = at(2026, 11, 24, 12, 0);
+        let c = Cron::parse("0 0 1 * *").unwrap();
+        assert_eq!(c.next(now), Some(at(2026, 12, 1, 0, 0)));
+        let c = Cron::parse("30 6 15 3 *").unwrap();
+        assert_eq!(c.next(now), Some(at(2027, 3, 15, 6, 30)));
+        let c = Cron::parse("0 0 29 2 *").unwrap();
+        assert_eq!(c.next(now), Some(at(2028, 2, 29, 0, 0)));
+        assert_eq!(stamp(at(2028, 2, 29, 0, 0)), "2028-02-29 00:00 UTC");
+        assert_eq!(
+            fires(&When::Cron(c), now),
+            "next at 2028-02-29 00:00 UTC, then at every match"
+        );
+    }
+
+    #[test]
+    fn a_line_no_date_matches_is_refused() {
+        for never in ["0 0 30 2 *", "0 0 31 4 *", "0 0 31 2,4,6,9,11 *"] {
+            assert!(Cron::parse(never).is_none(), "{never}");
+        }
+        // Either day field may match when both are given, so this one does fire.
+        assert!(Cron::parse("0 0 30 2 1").is_some());
+    }
+
+    #[test]
+    fn steps_lists_and_ranges_combine() {
+        let c = Cron::parse("5/20 */6 * * *").unwrap();
+        let t = at(2026, 11, 24, 6, 45);
+        assert!(c.matches(t));
+        assert!(c.matches(t - 20)); // 06:25
+        assert!(!c.matches(t - 21));
+        assert!(c.matches(at(2026, 11, 24, 18, 5)));
+        assert!(!c.matches(at(2026, 11, 24, 7, 5)));
+        let c = Cron::parse("0,30 9-17/4 * * 1-5").unwrap();
+        assert!(c.matches(at(2026, 11, 24, 13, 30)));
+        assert!(!c.matches(at(2026, 11, 24, 11, 30)));
+        assert!(!c.matches(at(2026, 11, 22, 13, 30))); // Sunday
+        for bad in [
+            "*/x * * * *",
+            "1-2-3 * * * *",
+            "-1 * * * *",
+            "* * * 13 *",
+            ",, * * * *",
+            "MON * * * *",
+        ] {
+            assert!(Cron::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn next_is_quick_even_far_ahead() {
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            Cron::parse("0 0 29 2 *")
+                .unwrap()
+                .next(at(2029, 3, 1, 0, 0));
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn watch_paths_must_stay_in_the_workspace() {
+        let ws = Path::new("/w");
+        for bad in ["../x", "/etc/passwd", "a/../../x", ""] {
+            assert!(
+                parse(&json!({"watch": bad, "text": "t"}), ws).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse(&json!({"cron": "* * * * *", "text": "  "}), ws).is_err());
+        assert!(parse(&json!({"cron": "* * * * *", "watch": "a", "text": "t"}), ws).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "agents"))]
+mod cancel_tests {
+    use super::*;
+    use crate::agents::tests::{MemStore, Script};
+
+    /// One root cannot cancel another root's schedule by its id, live or on a restore's fold.
+    #[test]
+    fn only_the_owner_cancels() {
+        let s: Schedules<MemStore, Script> = Schedules::default();
+        let (a, b) = (SessionId("a".into()), SessionId("b".into()));
+        let cron = When::Cron(Cron::parse("* * * * *").expect("cron"));
+        s.add(
+            "a-1".into(),
+            a.clone(),
+            cron,
+            "hi".into(),
+            Labels::default(),
+        );
+        assert!(!s.cancel(&b, "a-1"));
+        assert_eq!(s.upcoming(&a, 0).len(), 1);
+        assert!(!s.cancel(&a, "nope"));
+        assert!(s.cancel(&a, "a-1"));
+        assert!(s.upcoming(&a, 0).is_empty());
     }
 }

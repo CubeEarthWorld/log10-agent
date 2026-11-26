@@ -63,9 +63,10 @@ impl Default for Prefs {
 const KEYS: &str = include_str!("../web/data/keys.json");
 const EN: &str = include_str!("../web/data/lang/en.json");
 
-/// The default key of every action.
-pub(crate) fn default_keys() -> BTreeMap<String, String> {
-    serde_json::from_str(KEYS).unwrap_or_default()
+/// The default key of every action, parsed once.
+pub(crate) fn default_keys() -> &'static BTreeMap<String, String> {
+    static KEYS_MAP: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
+    KEYS_MAP.get_or_init(|| serde_json::from_str(KEYS).unwrap_or_default())
 }
 
 impl Prefs {

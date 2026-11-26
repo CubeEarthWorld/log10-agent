@@ -1,0 +1,117 @@
+(* Proof scaffolding for grants, the ports and the attention queue. *)
+
+module LemmasGrant
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.Map
+  use list.NumOcc
+  use option.Option
+  use core.Core
+  use lemmas_core.LemmasCore
+  use lemmas_decide.LemmasDecide
+  use grant.Grant
+
+  let rec lemma take_grant_num (gs: list grant) (s: subject) (gs': list grant) (g: grant)
+    requires { take_grant gs s = Some gs' }
+    ensures { num_occ g gs' + (if mint s = g then 1 else 0) = num_occ g gs }
+    variant { gs }
+  = match gs with
+    | Nil -> ()
+    | Cons g0 rest -> if redeem g0 s then ()
+      else match take_grant rest s with
+        | None -> ()
+        | Some gs'' -> take_grant_num rest s gs'' g
+        end
+      end
+
+  let rec lemma count_p_cong (p q: subject -> bool) (l: list subject)
+    requires { forall s. mem s l -> p s = q s }
+    ensures { count_p p l = count_p q l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons x r -> count_p_cong p q r
+    end
+
+  let rec lemma run_ports_num (gs: list grant) (ss: list subject) (rest: list grant)
+    (g: grant)
+    requires { run_ports gs ss = Some rest }
+    ensures { count_p (minted g) ss + num_occ g rest = num_occ g gs }
+    variant { ss }
+  = match ss with
+    | Nil -> ()
+    | Cons s rst -> match take_grant gs s with
+      | None -> ()
+      | Some gs' -> run_ports_num gs' rst rest g
+      end
+    end
+
+  (* `n` grants, all for `g` *)
+  let rec lemma grants_for_mem (g x: grant) (l: list int)
+    ensures { mem g (grants_for x l) -> g = x }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> grants_for_mem g x r
+    end
+
+  (* the shape of a successful `answer`: it is `answer_of` the instance `find_first`
+     returns, on the same queue *)
+  lemma answer_exists: forall q a r. answer q a = Some r ->
+    exists i. find_first (answer_hits a) q = Some i /\ r = answer_of i q a
+
+  let lemma answer_hits_mem (q: list inst) (a: ans) (r: resolved)
+    requires { answer q a = Some r }
+    ensures { exists i. mem i q /\ i.i_req = a.a_req /\ mint i.i_subj = a.a_inst }
+  = match find_first (answer_hits a) q with
+    | Some i -> find_first_some (answer_hits a) q i
+    | None -> ()
+    end
+
+  (* every grant `answer_of` mints is the answered instance's key *)
+  lemma answer_of_grants: forall i q a g.
+    mem g (answer_of i q a).rs_grants -> g = mint i.i_subj
+
+  let lemma answer_grants (q: list inst) (a: ans) (r: resolved)
+    requires { answer q a = Some r }
+    ensures { forall g. mem g r.rs_grants -> g = a.a_inst }
+  = match find_first (answer_hits a) q with
+    | Some i -> assert { r.rs_grants =
+        (if a.a_choice = CAllow then grants_for (mint i.i_subj) i.i_waiters else Nil) }
+    | None -> ()
+    end
+
+  let lemma answer_rest (q: list inst) (a: ans) (r: resolved)
+    requires { answer q a = Some r }
+    ensures { r.r_rest = filter (fun j -> not (j.i_req = a.a_req
+      && mint j.i_subj = a.a_inst)) q }
+  = ()
+
+  let lemma answer_rule (q: list inst) (a: ans) (r: resolved) (rule: rule)
+    requires { answer q a = Some r }
+    requires { r.r_rule = Some rule }
+    ensures { exists i. mem i q /\ mint i.i_subj = a.a_inst
+      /\ rule = answer_rule (subject_scope i.i_subj) i.i_labels a.a_choice }
+  = match find_first (answer_hits a) q with
+    | Some i -> find_first_some (answer_hits a) q i
+    | None -> ()
+    end
+
+  let lemma answer_once (q: list inst) (a: ans) (r: resolved)
+    requires { answer q a = Some r }
+    requires { a.a_scope = Once }
+    ensures { r.r_rule = None }
+  = ()
+
+  goal nested_labels_tighten_next: forall waits: bool, s next: subject, out: list int,
+    rs: rules, ls ls': list int, m: mandate, g: grant.
+    step_nested waits s out rs ls m = Some (g, ls') ->
+      subset ls ls' /\ mem external_label ls' /\ subset out ls'
+      /\ decision_le (decide_touch next rs ls m).dec (decide_touch next rs ls' m).dec
+
+
+end

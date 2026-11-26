@@ -5,6 +5,8 @@
 pub mod attention;
 pub mod batch;
 pub mod decide;
+#[cfg(test)]
+mod edge_tests;
 pub mod grant;
 pub mod key;
 pub mod labels;

@@ -1,0 +1,58 @@
+(* The mandate order: crates/log10-kernel/src/mandate.rs.
+   Port of spec/lean/Log10/Model/Mandate.lean. *)
+
+module Mandate
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use core.Core
+
+  (* mirrors crates/log10-kernel/src/mandate.rs:le (the deadline: `None` is unlimited) *)
+  function deadline_le (a b: option int) : bool = match b with
+    | None -> true
+    | Some q -> match a with
+      | Some p -> p <= q
+      | None -> false
+      end
+    end
+
+  (* mirrors crates/log10-kernel/src/mandate.rs:le (the budget) *)
+  predicate budget_le (a b: budget) =
+    deadline_le a.deadline b.deadline
+    && a.tokens <= b.tokens && a.agents <= b.agents && a.concurrency <= b.concurrency
+    && a.writers <= b.writers && a.questions <= b.questions
+
+  (* accessors of a `(label id, labels)` pair in a view *)
+  function labelled_fst (d: (int, list int)) : int = match d with (k, _) -> k end
+  function labelled_snd (d: (int, list int)) : list int = match d with (_, v) -> v end
+
+  (* mirrors crates/log10-kernel/src/mandate.rs:le (the view) *)
+  predicate view_le (a b: view) =
+    a.workspace <= b.workspace && subset b.hidden a.hidden && subset b.readonly a.readonly
+    && forall pl. mem pl b.labelled ->
+      exists qk. mem qk a.labelled /\ labelled_fst qk = labelled_fst pl
+        /\ subset (labelled_snd pl) (labelled_snd qk)
+
+  (* mirrors crates/log10-kernel/src/mandate.rs:le *)
+  predicate mandate_le (a b: mandate) =
+    view_le a.view b.view && budget_le a.budget b.budget
+    && strictness b.mode <= strictness a.mode
+    && (forall r. mem r b.rules -> mem r a.rules)
+
+  (* mirrors crates/log10-kernel/src/mandate.rs:attenuate *)
+  function attenuate (parent requested: mandate) : option mandate =
+    if mandate_le requested parent then Some requested else None
+
+  (* A lineage: each child's mandate is attenuated from its parent's. *)
+  function lineage (m: mandate) (rs: list mandate) : option mandate =
+    match rs with
+    | Nil -> Some m
+    | Cons r rest -> match attenuate m r with
+      | None -> None
+      | Some c -> lineage c rest
+      end
+    end
+
+end

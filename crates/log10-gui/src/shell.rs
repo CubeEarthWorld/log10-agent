@@ -147,6 +147,21 @@ impl Shell {
     }
 
     pub(crate) fn push(&mut self, m: ToPage) {
+        if let ToPage::Event {
+            ev: log10_proto::Event::Partial { session, text },
+        } = &m
+            && let Some(ToPage::Event {
+                ev:
+                    log10_proto::Event::Partial {
+                        session: prev,
+                        text: prev_text,
+                    },
+            }) = self.queue.back_mut()
+            && prev == session
+        {
+            prev_text.push_str(text);
+            return;
+        }
         self.queue.push_back(m);
         if self.queue.len() > QUEUE_LIMIT {
             self.queue.clear();
@@ -164,7 +179,7 @@ impl Shell {
         }
     }
 
-    pub(crate) fn page(&mut self, json: &str, now: Instant) {
+    pub(crate) fn page(&mut self, json: &str, _now: Instant) {
         if json.len() > MESSAGE_LIMIT {
             return;
         }
@@ -237,7 +252,7 @@ impl Shell {
                 nonce,
                 choice,
                 scope,
-            } => match self.gate.answer(&nonce, choice, scope, now) {
+            } => match self.gate.answer(&nonce, choice, scope) {
                 Ok(cmd) => {
                     self.answers += 1;
                     self.to_host(SHELL_IDS + self.answers, cmd);
@@ -338,14 +353,14 @@ impl Shell {
                             }
                         }
                         _ => {
-                            let nonce = self.writes.propose(file.clone(), path, text, now);
+                            let nonce = self.writes.propose(file.clone(), path, text);
                             self.push(ToPage::Proposed { file, nonce });
                         }
                     }
                 }
                 Err(reason) => self.push(ToPage::Refused { reason }),
             },
-            FromPage::Commit { nonce } => match self.writes.commit(&nonce, now) {
+            FromPage::Commit { nonce } => match self.writes.commit(&nonce) {
                 Ok(file) => self.push(ToPage::Written { file }),
                 Err(reason) => self.push(ToPage::Refused { reason }),
             },

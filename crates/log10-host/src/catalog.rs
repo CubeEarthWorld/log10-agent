@@ -3,6 +3,7 @@
 //! Exposure only decides what the model is shown; it is not access control. The gate judges the
 //! real tool name and arguments, never the bridge.
 
+use log10_proto::rank::{self, Doc, distance};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,6 +120,22 @@ pub struct Catalog {
     /// Hidden by config, not by the developer: declared deferred (so a session can `/use` it
     /// without changing the tools array) but never listed or found.
     masked: BTreeSet<String>,
+    /// Pre-built `Cfg::tools` definitions and their total JSON byte size.
+    declared: Vec<Value>,
+    declared_bytes: usize,
+    /// What a search reads of each deferred tool, built once in `new` (nothing changes a catalog
+    /// after it: every method takes `&self`).
+    docs: Vec<DocIx>,
+}
+
+/// A deferred tool as the search sees it: its place in `tools`, where its short name starts in
+/// its name, and the lowercase forms the fuzzy path compares.
+#[derive(Debug, Clone, PartialEq)]
+struct DocIx {
+    tool: usize,
+    short_at: usize,
+    short_lower: String,
+    name_lower: String,
 }
 
 impl Catalog {
@@ -147,23 +164,55 @@ impl Catalog {
             }
             t.exposure = e;
         }
-        let all: usize = tools
-            .iter()
-            .filter(|t| t.exposure != Exposure::Hidden)
-            .map(|t| definition(t).to_string().len())
-            .sum();
-        if all <= s.direct_budget {
-            let auto = tools
-                .iter_mut()
-                .filter(|t| t.exposure == Exposure::Deferred && free.contains(&t.name));
-            for t in auto {
-                t.exposure = Exposure::Direct;
+        // Only a real budget pays for the definitions' size: with none, `all <= 0` can hold only
+        // when nothing is shown and the loop below is empty anyway.
+        if s.direct_budget > 0 {
+            let all: usize = tools
+                .iter()
+                .filter(|t| t.exposure != Exposure::Hidden)
+                .map(|t| definition(t).to_string().len())
+                .sum();
+            if all <= s.direct_budget {
+                let auto = tools
+                    .iter_mut()
+                    .filter(|t| t.exposure == Exposure::Deferred && free.contains(&t.name));
+                for t in auto {
+                    t.exposure = Exposure::Direct;
+                }
             }
         }
+        let mut declared = Vec::new();
+        let mut declared_bytes = 0usize;
+        for t in &tools {
+            if t.exposure != Exposure::Hidden || masked.contains(&t.name) {
+                let mut d = definition(t);
+                if t.exposure != Exposure::Direct
+                    && let Some(o) = d.as_object_mut()
+                {
+                    o.insert("defer_loading".into(), json!(true));
+                }
+                declared_bytes += d.to_string().len();
+                declared.push(d);
+            }
+        }
+        let docs = tools
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.exposure == Exposure::Deferred)
+            .map(|(tool, t)| DocIx {
+                tool,
+                short_at: t.name.len() - short(t).len(),
+                short_lower: short(t).to_lowercase(),
+                name_lower: t.name.to_lowercase(),
+            })
+            .collect();
         Self {
             groups: groups.into_iter().collect(),
             tools,
             masked,
+            declared,
+            declared_bytes,
+            docs,
         }
     }
 
@@ -198,19 +247,13 @@ impl Catalog {
     /// Definitions for `Cfg::tools`: direct ones whole, deferred ones marked `defer_loading` (the
     /// encoder sends those to Anthropic and replaces them by the bridge elsewhere). Fixed for the
     /// session: loading a tool never changes this list.
-    pub fn declared(&self) -> Vec<Value> {
-        let shown = self.tools.iter().filter(|t| self.loadable(&t.name));
-        shown
-            .map(|t| {
-                let mut d = definition(t);
-                if t.exposure != Exposure::Direct
-                    && let Some(o) = d.as_object_mut()
-                {
-                    o.insert("defer_loading".into(), json!(true));
-                }
-                d
-            })
-            .collect()
+    pub fn declared(&self) -> &[Value] {
+        &self.declared
+    }
+
+    /// Precomputed sum of serialized byte lengths of `self.declared()`.
+    pub fn declared_bytes(&self) -> usize {
+        self.declared_bytes
     }
 
     fn deferred(&self) -> impl Iterator<Item = &Tool> {
@@ -279,8 +322,11 @@ fn line(s: &str, max: usize) -> &str {
 
 /// `mcp__srv__tool` in group `srv` is listed as `tool`; the search and `tool_call` accept both.
 fn short(t: &Tool) -> &str {
-    let p = format!("mcp__{}__", t.group);
-    t.name.strip_prefix(p.as_str()).unwrap_or(&t.name)
+    t.name
+        .strip_prefix("mcp__")
+        .and_then(|r| r.strip_prefix(t.group.as_str()))
+        .and_then(|r| r.strip_prefix("__"))
+        .unwrap_or(&t.name)
 }
 
 /// One line: an exact listed name is callable at once; the search reaches the rest.
@@ -364,48 +410,6 @@ pub fn index(c: &Catalog, budget: usize, bridge: bool) -> String {
     greedy(head_line.into(), &counts, budget)
 }
 
-/// Lowercase word pieces: split on non-alphanumerics and lower→upper case changes.
-fn tokens(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-    for ch in s.chars() {
-        if (!ch.is_alphanumeric() || (prev_lower && ch.is_uppercase())) && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-        }
-        if ch.is_alphanumeric() {
-            cur.extend(ch.to_lowercase());
-        }
-        prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut prev = row.first().copied().unwrap_or(0);
-        if let Some(f) = row.first_mut() {
-            *f = i + 1;
-        }
-        for (j, cb) in b.iter().enumerate() {
-            let (Some(&up), Some(&left)) = (row.get(j + 1), row.get(j)) else {
-                break;
-            };
-            let v = (prev + usize::from(ca != *cb)).min(up + 1).min(left + 1);
-            prev = up;
-            if let Some(x) = row.get_mut(j + 1) {
-                *x = v;
-            }
-        }
-    }
-    row.last().copied().unwrap_or(0)
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Found<'a> {
     pub tools: Vec<&'a Tool>,
@@ -418,81 +422,28 @@ pub struct Found<'a> {
 /// BM25 over the deferred tools: name words weigh 3×, description words 1×; an exact (full or
 /// short) name ranks first; ties break by name. No hit → names within edit distance.
 pub fn search<'a>(c: &'a Catalog, query: &str, limit: usize) -> Found<'a> {
-    const K1: f64 = 1.2;
-    const B: f64 = 0.75;
-    const NAME_W: f64 = 3.0;
-    let docs: Vec<(&Tool, Vec<String>, Vec<String>)> = c
-        .deferred()
-        .map(|t| (t, tokens(&t.name), tokens(&t.description)))
-        .collect();
-    let q = query.trim();
-    let mut qt = tokens(q);
-    qt.sort();
-    qt.dedup();
-    let n = docs.len() as f64;
-    let avg = |total: usize| (total as f64 / n.max(1.0)).max(1.0);
-    let avg_name = avg(docs.iter().map(|d| d.1.len()).sum());
-    let avg_desc = avg(docs.iter().map(|d| d.2.len()).sum());
-    let bm25 = |field: &[String], avg_len: f64, df: usize, term: &str| {
-        let tf = field.iter().filter(|w| *w == term).count() as f64;
-        if tf == 0.0 {
-            return 0.0;
-        }
-        let idf = (1.0 + (n - df as f64 + 0.5) / (df as f64 + 0.5)).ln();
-        idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * field.len() as f64 / avg_len))
-    };
-    let df: Vec<(usize, usize)> = qt
+    let (tools, docs): (Vec<&Tool>, Vec<Doc<'_>>) = c
+        .docs
         .iter()
-        .map(|term| {
-            let n = docs.iter().filter(|d| d.1.contains(term)).count();
-            (n, docs.iter().filter(|d| d.2.contains(term)).count())
+        .filter_map(|d| {
+            let t = c.tools.get(d.tool)?;
+            let doc = Doc {
+                name: &t.name,
+                short: t.name.get(d.short_at..)?,
+                description: &t.description,
+            };
+            Some((t, doc))
         })
-        .collect();
-    let mut scored: Vec<(f64, &Tool)> = docs
-        .iter()
-        .map(|(t, name, desc)| {
-            if t.name.eq_ignore_ascii_case(q) || short(t).eq_ignore_ascii_case(q) {
-                return (f64::INFINITY, *t);
-            }
-            let s = qt.iter().zip(&df).fold(0.0, |acc, (term, (dn, dd))| {
-                acc + NAME_W * bm25(name, avg_name, *dn, term) + bm25(desc, avg_desc, *dd, term)
-            });
-            (s, *t)
-        })
-        .filter(|(s, _)| *s > 0.0)
-        .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    if !scored.is_empty() {
-        let tools = scored.into_iter().take(limit).map(|(_, t)| t).collect();
-        return Found {
-            tools,
-            suggested: false,
-            corrected: false,
-        };
-    }
-    let d = near_d(c, q);
-    // One clear candidate is loaded at once instead of costing the model another round.
-    let clear = d.len() == 1 || d.first().is_some_and(|(x, _)| *x <= 1);
-    match d.first() {
-        Some((_, t)) if clear && limit > 0 => Found {
-            tools: vec![*t],
-            suggested: false,
-            corrected: true,
-        },
-        _ => near(c, q, limit),
-    }
-}
-
-/// Names within edit distance max(2, len/3) of `q`, nearest first.
-fn near<'a>(c: &'a Catalog, q: &str, limit: usize) -> Found<'a> {
+        .unzip();
+    let r = rank::rank(&docs, query, limit);
     Found {
-        tools: near_d(c, q)
-            .into_iter()
-            .take(limit)
-            .map(|(_, t)| t)
+        tools: r
+            .hits
+            .iter()
+            .filter_map(|i| tools.get(*i).copied())
             .collect(),
-        suggested: true,
-        corrected: false,
+        suggested: r.suggested,
+        corrected: r.corrected,
     }
 }
 
@@ -501,11 +452,11 @@ fn near_d<'a>(c: &'a Catalog, q: &str) -> Vec<(usize, &'a Tool)> {
     let ql: String = q.to_lowercase().chars().take(64).collect();
     let max = (ql.chars().count() / 3).max(2);
     let mut near: Vec<(usize, &Tool)> = c
-        .deferred()
-        .map(|t| {
-            let d =
-                distance(&ql, &short(t).to_lowercase()).min(distance(&ql, &t.name.to_lowercase()));
-            (d, t)
+        .docs
+        .iter()
+        .filter_map(|x| {
+            let d = distance(&ql, &x.short_lower).min(distance(&ql, &x.name_lower));
+            Some((d, c.tools.get(x.tool)?))
         })
         .filter(|(d, _)| *d <= max)
         .collect();
@@ -555,16 +506,20 @@ pub fn group_page(c: &Catalog, group: &str, page: usize, budget: usize) -> Strin
     json!({"group": group, "page": page, "pages": pages.len(), "list": list}).to_string()
 }
 
-/// Answers a `tool_search` call: `{group, page?}` lists, `{query}` searches and loads (body for
-/// `referenced`). `schemas`: full schemas for the top hits (0 on Anthropic).
-pub fn search_call(c: &Catalog, input: &Value, schemas: usize) -> String {
+/// Answers a `tool_search` call: `{group, page?}` lists, `{query}` searches and loads (the body
+/// and the names it loads, so the caller need not re-parse the body for [`referenced`]).
+/// `schemas`: full schemas for the top hits (0 on Anthropic).
+pub fn search_call(c: &Catalog, input: &Value, schemas: usize) -> (String, Vec<String>) {
     if let Some(g) = input.get("group").and_then(Value::as_str) {
         let page = input.get("page").and_then(Value::as_u64).unwrap_or(0);
-        return group_page(
-            c,
-            g,
-            usize::try_from(page).unwrap_or(usize::MAX),
-            PAGE_BUDGET,
+        return (
+            group_page(
+                c,
+                g,
+                usize::try_from(page).unwrap_or(usize::MAX),
+                PAGE_BUDGET,
+            ),
+            Vec::new(),
         );
     }
     let q = input
@@ -576,9 +531,15 @@ pub fn search_call(c: &Catalog, input: &Value, schemas: usize) -> String {
         .deferred()
         .find(|t| t.group.eq_ignore_ascii_case(q.trim()));
     if let Some(t) = group {
-        return group_page(c, &t.group, 0, PAGE_BUDGET);
+        return (group_page(c, &t.group, 0, PAGE_BUDGET), Vec::new());
     }
-    search_body(&search(c, q, SEARCH_LIMIT), schemas)
+    let found = search(c, q, SEARCH_LIMIT);
+    let names = if found.suggested {
+        Vec::new()
+    } else {
+        found.tools.iter().map(|t| t.name.clone()).collect()
+    };
+    (search_body(&found, schemas), names)
 }
 
 /// Tools loaded since the last Fold (`Admin::Loaded`): compaction does not carry them over.
@@ -588,8 +549,8 @@ pub fn loaded(entries: &[log10_proto::Entry]) -> BTreeSet<String> {
         .iter()
         .rev()
         .take_while(|e| !matches!(e, Entry::Fold { .. }));
-    tail.filter_map(|e| match e {
-        Entry::Admin(Admin::Loaded { tools }) => Some(tools.iter().cloned()),
+    tail.filter_map(|e| match e.admin() {
+        Some(Admin::Loaded { tools }) => Some(tools.iter().cloned()),
         _ => None,
     })
     .flatten()
@@ -670,8 +631,11 @@ pub fn resolve<'a>(
         _ => None,
     };
     let Some(tool) = exact.or(listed) else {
-        let near = near(c, name, 3);
-        let names: Vec<&str> = near.tools.iter().map(|t| t.name.as_str()).collect();
+        let names: Vec<&str> = near_d(c, name)
+            .into_iter()
+            .take(3)
+            .map(|(_, t)| t.name.as_str())
+            .collect();
         return Err(if names.is_empty() {
             format!("unknown tool `{name}`")
         } else {
@@ -1085,7 +1049,7 @@ mod tests {
     #[test]
     fn every_returned_hit_has_its_schema() {
         let c = github();
-        let b = search_call(
+        let (b, _) = search_call(
             &c,
             &json!({"query": "issue pull request repository"}),
             SEARCH_LIMIT,
@@ -1223,7 +1187,7 @@ mod tests {
     #[test]
     fn a_group_name_query_lists_the_group() {
         let c = github();
-        let b = search_call(&c, &json!({"query": "GitHub"}), 3);
+        let (b, _) = search_call(&c, &json!({"query": "GitHub"}), 3);
         assert!(b.contains("\"list\"") && b.contains("\"pages\"") && referenced(&b).is_empty());
     }
 
@@ -1243,9 +1207,9 @@ mod tests {
         assert_eq!(seen, 10);
         let unknown = group_page(&c, "nope", 0, 300);
         assert!(unknown.contains("unknown group") && unknown.contains("github"));
-        let via = search_call(&c, &json!({"group": "fs"}), 3);
+        let (via, _) = search_call(&c, &json!({"group": "fs"}), 3);
         assert!(via.contains("mcp__fs__readFile") && referenced(&via).is_empty());
-        let words = search_call(&c, &json!({"query": "readFile"}), 0);
+        let (words, _) = search_call(&c, &json!({"query": "readFile"}), 0);
         assert_eq!(
             referenced(&words).first().map(String::as_str),
             Some("mcp__fs__readFile")
@@ -1256,9 +1220,9 @@ mod tests {
     fn loading_does_not_survive_a_summary() {
         use log10_proto::{Admin, Entry};
         let l = |t: &str| {
-            Entry::Admin(Admin::Loaded {
+            Entry::Admin(Box::new(Admin::Loaded {
                 tools: vec![t.into()],
-            })
+            }))
         };
         let fold = || Entry::Fold {
             summary: "s".into(),
@@ -1275,6 +1239,32 @@ mod tests {
             let a = index(&c, budget, true);
             prop_assert!(a.len() <= budget);
             prop_assert_eq!(a, index(&c.clone(), budget, true));
+        }
+
+        /// The index built in `new` gives the results of building the documents per query.
+        #[test]
+        fn cached_documents_equal_fresh_ones(c in arb_catalog(), q in "[ -~]{0,20}", limit in 0usize..8) {
+            let tools: Vec<&Tool> = c.deferred().collect();
+            let docs: Vec<Doc<'_>> = tools
+                .iter()
+                .map(|t| Doc { name: &t.name, short: short(t), description: &t.description })
+                .collect();
+            let r = rank::rank(&docs, &q, limit);
+            let want = Found {
+                tools: r.hits.iter().filter_map(|i| tools.get(*i).copied()).collect(),
+                suggested: r.suggested,
+                corrected: r.corrected,
+            };
+            prop_assert_eq!(search(&c, &q, limit), want);
+            let ql: String = q.to_lowercase().chars().take(64).collect();
+            let max = (ql.chars().count() / 3).max(2);
+            let mut near: Vec<(usize, &Tool)> = tools
+                .iter()
+                .map(|t| (distance(&ql, &short(t).to_lowercase()).min(distance(&ql, &t.name.to_lowercase())), *t))
+                .filter(|(d, _)| *d <= max)
+                .collect();
+            near.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            prop_assert_eq!(near_d(&c, &q), near);
         }
 
         #[test]

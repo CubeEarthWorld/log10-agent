@@ -17,6 +17,7 @@ use log10_proto::{Approver, Entry, Mode, OperatorId, Outcome, Part, RoleName, Se
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use tokio::sync::mpsc::{Receiver, channel};
@@ -24,6 +25,8 @@ use tokio::sync::mpsc::{Receiver, channel};
 /// What a run needs besides the world.
 pub struct Rig<M> {
     pub model: Rc<M>,
+    /// A scripted inner model's wire-length cell, when the rig has one.
+    pub bytes: Option<Rc<Cell<u64>>>,
     pub store: Rc<FsStore>,
     pub provider: Provider,
     pub settings: Settings,
@@ -57,16 +60,16 @@ struct Shared<M> {
     sent: Rc<RefCell<Vec<(usize, u64)>>>,
     rounds: Rc<Cell<usize>>,
     max_rounds: usize,
+    /// The wire length of the last send, shared with a scripted inner model so its token
+    /// estimate reuses this encode instead of running a second one.
+    bytes: Rc<Cell<u64>>,
 }
 
-fn tools_hash(body: &[u8]) -> u64 {
+fn tools_hash(tools: &[Value]) -> u64 {
     use std::hash::{Hash, Hasher};
-    let v: Value = serde_json::from_slice(body).unwrap_or_default();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    v.get("tools")
-        .map(Value::to_string)
-        .unwrap_or_default()
-        .hash(&mut h);
+    // The array's JSON text is the same text the wire would carry.
+    serde_json::to_string(tools).unwrap_or_default().hash(&mut h);
     h.finish()
 }
 
@@ -81,12 +84,15 @@ impl<M: Model> Model for Shared<M> {
         self.rounds.set(n);
         if n >= self.max_rounds {
             // The round limit: a response with no calls ends the run (the harness, not the model).
-            let (tx, rx) = channel(1);
+            let (tx, rx) = channel(2);
+            // An empty answer is told once and then fails the turn, so the stop carries text.
+            drop(tx.try_send(Ok(Event::Text("[round limit]".into()))));
             drop(tx.try_send(Ok(Event::Stop(Stop::EndTurn))));
             return Ok(rx);
         }
         let body = encode(req, settings, &self.provider, resolve);
-        self.sent.borrow_mut().push((body.len(), tools_hash(&body)));
+        self.bytes.set(body.len() as u64);
+        self.sent.borrow_mut().push((body.len(), tools_hash(&req.tools)));
         self.inner.send(req, settings, resolve).await
     }
     fn search_schemas(&self) -> bool {
@@ -114,12 +120,16 @@ pub async fn drive<M: Model>(
     };
     let sent = Rc::new(RefCell::new(Vec::new()));
     let rounds = Rc::new(Cell::new(0usize));
+    // The scripted inner model (when the rig has one) reads this same cell, so its token
+    // estimate reuses the harness's encode instead of running a second one.
+    let bytes = rig.bytes.clone().unwrap_or_default();
     let shared = Rc::new(Shared {
         inner: rig.model.clone(),
         provider: rig.provider.clone(),
         sent: sent.clone(),
         rounds: rounds.clone(),
         max_rounds,
+        bytes: bytes.clone(),
     });
     let op = seal.operator(OperatorId("bench".into()), RoleName("bench".into()));
     let role = Role {
@@ -129,6 +139,15 @@ pub async fn drive<M: Model>(
     };
     // Scratch paths: no settings files exist there, so the Host reads the defaults.
     let scratch = std::env::temp_dir().join(format!("log10-bench-{id}-{}", std::process::id()));
+    // Removed when the run leaves this scope, error paths included: a full matrix otherwise
+    // leaks one directory (with its session store) per task into the temp folder.
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+    let _scratch = Scratch(scratch.clone());
     let host = match Host::new_unbounded(
         rig.store.clone(),
         shared,
@@ -274,7 +293,8 @@ mod tests {
             _settings: &Settings,
             _resolve: Resolve<'_>,
         ) -> Result<Receiver<Item>, Error> {
-            let (tx, rx) = channel(1);
+            let (tx, rx) = channel(2);
+            drop(tx.try_send(Ok(Event::Text("[stub]".into()))));
             drop(tx.try_send(Ok(Event::Stop(Stop::EndTurn))));
             Ok(rx)
         }
@@ -289,6 +309,7 @@ mod tests {
             sent: sent.clone(),
             rounds: Rc::new(Cell::new(0)),
             max_rounds: 8,
+            bytes: Rc::new(Cell::new(0)),
         };
         let settings = Settings {
             model: "m".into(),

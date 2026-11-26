@@ -67,8 +67,8 @@ pub const ENV_TOOLCHAIN: &[&str] = &["CARGO_HOME", "RUSTUP_HOME", "LIB", "LIBPAT
 /// The program and leading arguments that run a command string.
 #[derive(Debug, Clone)]
 pub struct Shell {
-    program: PathBuf,
-    args: Vec<String>,
+    pub(crate) program: PathBuf,
+    pub(crate) args: Vec<String>,
 }
 
 impl Shell {
@@ -251,7 +251,7 @@ fn capture(
                 break;
             };
             // What has to reach the file now: the chunk, or the head plus it on overflow.
-            let pending = {
+            let pending: Option<std::borrow::Cow<'_, [u8]>> = {
                 let mut g = c.lock().unwrap_or_else(PoisonError::into_inner);
                 let was = g.total;
                 g.total += n;
@@ -262,25 +262,27 @@ fn capture(
                 g.tail.drain(..over);
                 match (&file, g.lost.is_some()) {
                     (_, true) => None,
-                    (Some(_), false) => Some(bytes.to_vec()),
+                    (Some(_), false) => Some(std::borrow::Cow::Borrowed(bytes)),
                     (None, false) if g.total > KEEP => {
                         let mut all = g.head.clone();
                         all.extend(bytes.iter().skip(KEEP.saturating_sub(was)));
-                        Some(all)
+                        Some(std::borrow::Cow::Owned(all))
                     }
                     (None, false) => None,
                 }
             };
-            let Some(mut pending) = pending else { continue };
+            let Some(pending) = pending else { continue };
             let room = usize::try_from(limit.saturating_sub(written)).unwrap_or(usize::MAX);
-            if pending.len() > room {
-                pending.truncate(room);
+            let slice = if pending.len() > room {
                 c.lock().unwrap_or_else(PoisonError::into_inner).capped = true;
-            }
-            if pending.is_empty() {
+                pending.get(..room).unwrap_or_default()
+            } else {
+                &pending
+            };
+            if slice.is_empty() {
                 continue;
             }
-            written += pending.len() as u64;
+            written += slice.len() as u64;
             let opened = match file.take() {
                 Some(f) => Ok(f),
                 None => match &dir {
@@ -292,7 +294,7 @@ fn capture(
                 },
             };
             let wrote = match opened {
-                Ok(mut f) => match f.write_all(&pending).await {
+                Ok(mut f) => match f.write_all(slice).await {
                     Ok(()) => Ok(f),
                     Err(e) => Err(e.to_string()),
                 },
@@ -414,27 +416,39 @@ pub(crate) struct Procs {
     /// shortcut: a process that leaves its group (`setsid`) escapes; the Linux cell's PID namespace still ends it.
     #[cfg(unix)]
     groups: Mutex<Vec<u32>>,
+    /// Memory cap of each call (Windows: and of all of them together), bytes.
+    memory: Option<u64>,
 }
 
 impl Procs {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(memory: Option<u64>) -> Self {
         Self {
             jobs: Mutex::new(Vec::new()),
             next_job: AtomicU64::new(1),
             foreground: std::sync::atomic::AtomicUsize::new(0),
             exits: Arc::new(tokio::sync::watch::Sender::new(0)),
             #[cfg(windows)]
-            job: crate::job::Job::new(true),
+            // Watched too: a call under its own cap can still pass the session's total.
+            job: crate::job::Job::new(true, memory)
+                .and_then(|j| if memory.is_some() { j.watched() } else { Some(j) }),
             #[cfg(unix)]
             groups: Mutex::new(Vec::new()),
+            memory,
         }
     }
 
     /// Puts a child created suspended in the session job and in a fresh per-call job
-    /// (nested, so a timeout kills only this call's tree), then resumes it.
+    /// (nested, so a timeout kills only this call's tree; watched, so reaching the memory cap
+    /// is reported), then resumes it.
     #[cfg(windows)]
     fn adopt(&self, child: &tokio::process::Child) -> Result<crate::job::Job, String> {
-        let call = crate::job::Job::new(false);
+        let call = crate::job::Job::new(false, self.memory).and_then(|j| {
+            if self.memory.is_some() {
+                j.watched()
+            } else {
+                Some(j)
+            }
+        });
         match (&self.job, call, child.raw_handle(), child.id()) {
             (Some(session), Some(call), Some(h), Some(pid))
                 if session.assign(h) && call.assign(h) && crate::job::resume(pid) =>
@@ -521,12 +535,144 @@ enum End {
 struct Guard {
     #[cfg(windows)]
     job: crate::job::Job,
+    /// The session job's memory notifications before this call started.
+    #[cfg(windows)]
+    session_mark: u64,
+    /// The call's memory cap, bytes.
+    memory: Option<u64>,
+    /// The file a long command runs from; deleted with the call (or job).
+    _script: Option<Script>,
 }
+
+/// Longest command passed on the command line; longer ones run from a [`Script`].
+const MAX_INLINE_COMMAND: usize = 30_000;
+
+/// A command written to a file in the spool dir, removed on drop.
+#[derive(Debug)]
+struct Script(PathBuf);
+
+impl Script {
+    fn new(t: &Tools, cmd: &str) -> Result<Self, String> {
+        use std::io::Write;
+        t.real_inside(&t.spool_dir)?;
+        std::fs::create_dir_all(&t.spool_dir).map_err(|e| e.to_string())?;
+        let p = t.spool_dir.join(format!(
+            "cmd-{}-{}.sh",
+            std::process::id(),
+            SPOOL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+        let s = Self(p);
+        f.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(s)
+    }
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).ok();
+    }
+}
+
+/// What a failed command prints when an allocation failed (lowercase): GNU tools, libc, Rust,
+/// C++, Python, Go, Node, Java.
+#[cfg(unix)]
+const OOM_MARKS: [&str; 7] = [
+    "memory exhausted",
+    "cannot allocate memory",
+    "out of memory",
+    "memory allocation of",
+    "bad_alloc",
+    "memoryerror",
+    "outofmemory",
+];
 
 impl Guard {
     fn kill(&self) {
         #[cfg(windows)]
         self.job.kill();
+    }
+
+    /// A line telling the model the call reached the memory cap, so it changes the approach
+    /// instead of retrying. Windows: exact (the Job's notification). Unix: a guess from a
+    /// failure whose output reports an allocation failure, and labelled as one. `failed`: `None`
+    /// while the command runs, `Some(false)` after exit 0, `Some(true)` after any other end.
+    /// "killed" is said only of a command that did not end with exit 0.
+    fn memory_note(&self, procs: &Procs, failed: Option<bool>, output: &[u8]) -> Option<String> {
+        let mib = self.memory? >> 20;
+        let advice = "use less memory (a smaller input, a streaming tool, a simpler regex) \
+                      instead of retrying the same command";
+        #[cfg(windows)]
+        let _ = output;
+        #[cfg(windows)]
+        let total = procs
+            .job
+            .as_ref()
+            .is_some_and(|s| s.memory_hits() > self.session_mark);
+        #[cfg(windows)]
+        let mib = if total && !self.job.memory_hit() {
+            format!("{mib} MiB of all this session's commands together")
+        } else {
+            format!("{mib} MiB")
+        };
+        #[cfg(windows)]
+        return (total || self.job.memory_hit()).then(|| match failed {
+            Some(true) => format!(
+                "error: killed: memory limit {mib} reached (an allocation past it failed); {advice}"
+            ),
+            Some(false) => format!(
+                "note: an allocation hit the memory limit {mib} (the command handled it and exited 0); its output may be incomplete"
+            ),
+            None => format!(
+                "note: an allocation hit the memory limit {mib} (the command is still running); its output may be incomplete"
+            ),
+        });
+        #[cfg(unix)]
+        {
+            let _ = procs;
+            let text = String::from_utf8_lossy(output).to_lowercase();
+            (failed == Some(true) && OOM_MARKS.iter().any(|m| text.contains(m))).then(|| {
+                format!(
+                    "error: probably killed by the memory limit ({mib} MiB per process; the output reports a failed allocation); {advice}"
+                )
+            })
+        }
+    }
+}
+
+/// Lowers `RLIMIT_DATA` (soft and hard, so the command cannot raise it back) of the child about
+/// to exec. Not `RLIMIT_AS`: JVM, Go and V8 reserve far more address space than they use.
+/// shortcut: per process, not per command tree (N processes may use N x the cap); move to a
+/// delegated cgroup v2 `memory.max` per call once the cell gets a writable cgroup.
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "pre_exec runs between fork and exec; setrlimit is async-signal-safe"
+)]
+fn limit_data(c: &mut Command, bytes: u64) {
+    let mut now = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: `now` is a valid out-struct. An existing lower hard limit is kept (raising it is EPERM).
+    unsafe { libc::getrlimit(libc::RLIMIT_DATA, &mut now) };
+    let cap = libc::rlim_t::try_from(bytes)
+        .unwrap_or(libc::RLIM_INFINITY)
+        .min(now.rlim_max);
+    let lim = libc::rlimit {
+        rlim_cur: cap,
+        rlim_max: cap,
+    };
+    // SAFETY: the closure only calls setrlimit, which is async-signal-safe, on a local struct.
+    unsafe {
+        c.pre_exec(move || match libc::setrlimit(libc::RLIMIT_DATA, &lim) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
     }
 }
 
@@ -548,7 +694,24 @@ impl Tools {
         run: Run<'_>,
         stdin: Option<String>,
     ) -> Result<(tokio::process::Child, Guard), String> {
+        let mut script = None;
         let mut c = match run {
+            // Past the OS limit of one command line (Windows 32767 UTF-16 units, Linux 128 KiB
+            // per argument) a bash runs the command from a file instead.
+            Run::Shell(cmd) if cmd.len() > MAX_INLINE_COMMAND => {
+                if !matches!(self.shell.name(), "bash" | "sh") {
+                    return Err(format!(
+                        "the command is {} bytes, past the {} command-line limit; write it to a file and run that",
+                        cmd.len(),
+                        self.shell.name()
+                    ));
+                }
+                let s = Script::new(self, cmd)?;
+                let mut c = Command::new(&self.shell.program);
+                c.arg(self.rel(&s.0));
+                script = Some(s);
+                c
+            }
             Run::Shell(cmd) => {
                 let mut c = Command::new(&self.shell.program);
                 c.args(&self.shell.args).arg(cmd);
@@ -581,6 +744,10 @@ impl Tools {
         .kill_on_drop(true);
         #[cfg(unix)]
         c.process_group(0);
+        #[cfg(unix)]
+        if let Some(b) = self.procs.memory {
+            limit_data(&mut c, b);
+        }
         // Suspended until it is in the jobs, so nothing it starts can escape them.
         #[cfg(windows)]
         c.creation_flags(no_window_flag() | CREATE_SUSPENDED);
@@ -588,24 +755,45 @@ impl Tools {
             Run::Shell(_) => self.shell.program.display().to_string(),
             Run::Argv(a) => a.first().cloned().unwrap_or_default(),
         };
-        let mut child = c
-            .spawn()
-            .map_err(|e| format!("cannot start {program}: {e}"))?;
+        let mut child = c.spawn().map_err(|e| {
+            if self.root.is_dir() {
+                format!("cannot start {program}: {e}")
+            } else {
+                format!(
+                    "the workspace folder {} does not exist (deleted or moved); nothing can run in it",
+                    self.root.display()
+                )
+            }
+        })?;
         if let (Some(text), Some(mut w)) = (stdin, child.stdin.take()) {
             tokio::spawn(async move {
                 w.write_all(text.as_bytes()).await.ok();
             });
         }
         #[cfg(windows)]
+        let session_mark = self
+            .procs
+            .job
+            .as_ref()
+            .map_or(0, crate::job::Job::memory_hits);
+        #[cfg(windows)]
         let guard = match self.procs.adopt(&child) {
-            Ok(job) => Guard { job },
+            Ok(job) => Guard {
+                job,
+                memory: self.procs.memory,
+                session_mark,
+                _script: script,
+            },
             Err(e) => {
                 child.start_kill().ok();
                 return Err(e);
             }
         };
         #[cfg(not(windows))]
-        let guard = Guard {};
+        let guard = Guard {
+            memory: self.procs.memory,
+            _script: script,
+        };
         Ok((child, guard))
     }
 
@@ -715,6 +903,11 @@ impl Tools {
             ),
             End::Cancel => ("error: cancelled; process tree killed".to_owned(), None),
         };
+        let errs: Vec<u8> = err.head.iter().chain(&err.tail).copied().collect();
+        let header = match guard.memory_note(&self.procs, Some(exit != Some(0)), &errs) {
+            Some(note) => format!("{header}\n{note}"),
+            None => header,
+        };
         let sep: &[u8] = match (err.total, out.tail.back()) {
             (0, _) => b"",
             (_, None | Some(b'\n')) => b"stderr:\n",
@@ -753,6 +946,7 @@ impl Tools {
             model,
             display: None,
             exit,
+            attachments: Vec::new(),
         })
     }
 
@@ -1546,5 +1740,62 @@ mod tests {
         let t = Tools::new(d.path(), ".log10/out", Shell::powershell());
         let o = call(&t, "bash", json!({"command": "'hi'"})).await;
         assert_eq!((o.exit, o.model.trim_end()), (Some(0), "[exit 0]\nhi"));
+    }
+
+    /// An allocation past the cap fails and the result says so, foreground and background; a
+    /// command under it is untouched. Unix needs python3 (skipped without it).
+    #[tokio::test]
+    async fn memory_cap_is_enforced_and_reported() {
+        let d = temp();
+        #[cfg(windows)]
+        let (shell, big, small) = (
+            Shell::powershell(),
+            "$x = New-Object byte[] (512MB); if ($x) { 'ALLOC' + 'ATED' }",
+            "$x = New-Object byte[] (16MB); 'small'",
+        );
+        #[cfg(unix)]
+        let (shell, big, small) = (
+            Shell::detect(),
+            "python3 -c 'bytearray(512 << 20); print(\"ALLOC\" + \"ATED\")'",
+            "python3 -c 'bytearray(16 << 20); print(\"small\")'",
+        );
+        #[cfg(unix)]
+        if std::process::Command::new("python3")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let t = Tools::new(d.path(), ".log10/out", shell).with_memory(Some(256 << 20));
+        let o = call(&t, "bash", json!({"command": big})).await;
+        assert_ne!(o.exit, Some(0), "{}", o.model);
+        assert!(!o.model.contains("ALLOCATED"), "{}", o.model);
+        assert!(o.model.contains("killed"), "{}", o.model);
+        assert!(
+            o.model.contains("memory limit (256 MiB") || o.model.contains("memory limit 256 MiB"),
+            "{}",
+            o.model
+        );
+        let o = call(&t, "bash", json!({"command": small})).await;
+        assert_eq!(o.exit, Some(0), "{}", o.model);
+        assert!(!o.model.contains("memory limit"), "{}", o.model);
+        call(&t, "bash", json!({"command": big, "background": true})).await;
+        let o = call(&t, "bash", json!({"job": "j1", "wait_s": 60})).await;
+        assert!(o.model.contains("killed"), "{}", o.model);
+        assert!(o.model.contains("256 MiB"), "{}", o.model);
+        // A command that survives the failed allocation and exits 0 is not called killed
+        // (Windows only: Unix sees allocation failures only through a failed exit).
+        #[cfg(windows)]
+        {
+            let o = call(&t, "bash", json!({"command": format!("{big}; exit 0")})).await;
+            assert_eq!(o.exit, Some(0), "{}", o.model);
+            assert!(!o.model.contains("killed"), "{}", o.model);
+            assert!(
+                o.model.contains("note: an allocation hit the memory limit 256 MiB (the command handled it and exited 0)"),
+                "{}",
+                o.model
+            );
+        }
     }
 }

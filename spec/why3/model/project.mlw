@@ -1,0 +1,174 @@
+(* Entries, the label fold, and the projection of a log into one request:
+   crates/log10-proto/src/entry.rs, crates/log10-kernel/src/labels.rs and project.rs.
+   Port of spec/lean/Log10/Model/Project.lean. Texts, blobs and call ids are `int` ids;
+   a part is one text; Admin entries are opaque. *)
+
+module Project
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.FoldLeft
+  use list.Nth
+  use option.Option
+  use core.Core
+
+  (* mirrors crates/log10-proto/src/entry.rs:Speaker (ids dropped) *)
+  type speaker = Operator | Party | Agent | System
+
+  (* mirrors crates/log10-proto/src/entry.rs:Outcome *)
+  type outcome = Ok | Error | Denied | Cancelled | Unknown
+
+  (* mirrors crates/log10-proto/src/entry.rs:Entry *)
+  type entry =
+    | Said speaker int (list int)
+    | Turn int (list int)
+    | Result int outcome int (list int)
+    | Fold int
+    | Admin int
+
+  (* mirrors crates/log10-kernel/src/labels.rs:labels (a list union) *)
+  function labels_of (es: list entry) : list int =
+    match es with
+    | Nil -> Nil
+    | Cons e r -> match e with
+      | Said _ _ l -> l ++ labels_of r
+      | Result _ _ _ l -> l ++ labels_of r
+      | _ -> labels_of r
+      end
+    end
+
+  (* A child's report to its parent: a Said of speaker Agent carrying the child's labels. *)
+  function report (child: list entry) (text: int) : entry =
+    Said Agent text (labels_of child)
+
+  (* mirrors crates/log10-kernel/src/project.rs:Role *)
+  type role = User | Assistant | Tool
+
+  (* mirrors crates/log10-kernel/src/project.rs:Part *)
+  type part =
+    | Text int
+    | PartSaid speaker int
+    | Call int
+    | PartResult int outcome int
+
+  type message = { m_role: role; m_parts: list part }
+
+  (* mirrors crates/log10-kernel/src/project.rs:project (`enumerate`) *)
+  function indexed (l: list 'a) (n: int) : list (int, 'a) =
+    match l with
+    | Nil -> Nil
+    | Cons a r -> Cons (n, a) (indexed r (n + 1))
+    end
+
+  (* `List.take` *)
+  function take (n: int) (l: list 'a) : list 'a =
+    match l with
+    | Nil -> Nil
+    | Cons x r -> if n <= 0 then Nil else Cons x (take (n - 1) r)
+    end
+
+  (* `List.drop` *)
+  function drop (n: int) (l: list 'a) : list 'a =
+    match l with
+    | Nil -> Nil
+    | Cons _ r -> if n <= 0 then l else drop (n - 1) r
+    end
+
+  (* mirrors crates/log10-kernel/src/project.rs:project (`rposition` of the last Fold, else
+     0) *)
+  function last_fold_go (es: list (int, entry)) (acc: int) : int =
+    match es with
+    | Nil -> acc
+    | Cons (i, e) r -> match e with
+      | Fold _ -> last_fold_go r i
+      | _ -> last_fold_go r acc
+      end
+    end
+
+  function last_fold (es: list entry) : int = last_fold_go (indexed es 0) 0
+
+  (* mirrors crates/log10-kernel/src/project.rs:project (the first unused Result j > i) *)
+  function find_result (tail: list (int, entry)) (i: int) (used: list int)
+    (c: int) : option (int, outcome, int) =
+    match tail with
+    | Nil -> None
+    | Cons (j, e) rest -> match e with
+      | Result c' st b _ ->
+        if c' = c && i < j && not (mem j used) then Some (j, st, b)
+        else find_result rest i used c
+      | _ -> find_result rest i used c
+      end
+    end
+
+  (* mirrors crates/log10-kernel/src/project.rs:project (one call group; `None` =
+     incomplete) *)
+  function match_calls (tail: list (int, entry)) (i: int) (used: list int)
+    (cs: list int) : option (list part, list int) =
+    match cs with
+    | Nil -> Some (Nil, used)
+    | Cons c rest -> match find_result tail i used c with
+      | None -> None
+      | Some (j, st, b) -> match match_calls tail i (Cons j used) rest with
+        | None -> None
+        | Some (pu, used') -> Some (Cons (PartResult c st b) pu, used')
+        end
+      end
+    end
+
+  (* the Assistant message's call parts (`cs.map(Part::Call)`) *)
+  function calls_parts (cs: list int) : list part =
+    fold_left (fun (a: list part) (c: int) -> a ++ Cons (Call c) Nil) Nil cs
+
+  (* mirrors crates/log10-kernel/src/project.rs:project (the message loop) *)
+  function project_go (tail: list (int, entry)) (l: list (int, entry))
+    (used: list int) : list message =
+    match l with
+    | Nil -> Nil
+    | Cons (i, e) rest -> match e with
+      | Said sp t _ -> Cons { m_role = User; m_parts = Cons (PartSaid sp t) Nil }
+        (project_go tail rest used)
+      | Fold t -> Cons { m_role = User; m_parts = Cons (Text t) Nil }
+        (project_go tail rest used)
+      | Turn t cs -> match match_calls tail i used cs with
+        | None -> Nil
+        | Some (tool, used') ->
+          Cons { m_role = Assistant; m_parts = Cons (Text t) (calls_parts cs) }
+            ((if tool = Nil then Nil else Cons { m_role = Tool; m_parts = tool } Nil)
+              ++ project_go tail rest used')
+        end
+      | Result _ _ _ _ -> project_go tail rest used
+      | Admin _ -> project_go tail rest used
+      end
+    end
+
+  (* mirrors crates/log10-kernel/src/project.rs:project (the first Said stays pinned after
+     a Fold) *)
+  function projected (es: list entry) : list entry =
+    let k = last_fold es in
+    if k = 0 then es
+    else
+      let pin = match es with
+        | Cons (Said _ _ _) _ -> take 1 es
+        | _ -> Nil
+        end in
+      pin ++ drop k es
+
+  (* `List.IsPrefix` on projected messages *)
+  predicate msg_prefix (a b: list message) = match a with
+    | Nil -> true
+    | Cons x r -> match b with
+      | Nil -> false
+      | Cons y s -> x = y && msg_prefix r s
+      end
+    end
+
+  (* mirrors crates/log10-kernel/src/project.rs:project (system and tools are fixed per
+     role) *)
+  function project (es: list entry) : list message =
+    let tail = indexed (projected es) 0 in
+    project_go tail tail Nil
+
+end

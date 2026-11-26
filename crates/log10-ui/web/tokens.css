@@ -56,7 +56,7 @@ html:has(.shell[data-theme=dark]){color-scheme:dark}
   /* 8px grid: --s2/--s4/--s5 are the steps (8/16/24), --s1/--s3 the half steps (4/12). */
   --s1:0.25rem;--s2:0.5rem;--s3:0.75rem;--s4:1rem;--s5:1.5rem;
   /* One radius scale: rows, windows and dialogs derive from --radius. */
-  --radius:0.5rem;--r-sm:calc(var(--radius) - 2px);--r-row:var(--radius);--radius-window:calc(var(--radius) + 4px);--r-pill:999px;
+  --radius:0.5rem;--r-xs:max(2px,calc(var(--radius) - 4px));--r-sm:calc(var(--radius) - 2px);--r-row:var(--radius);--radius-window:calc(var(--radius) + 4px);--r-pill:999px;--corner:squircle;
   --shadow:0 4px 12px -2px rgba(0,0,0,.12);--shadow-modal:0 14px 22px -6px rgba(0,0,0,.28);
   --g:clamp(24px,1.6vw,56px);
   --topbar-h:0px;--pane-header-h:42px;--icon-button:2rem;--control-h:2.15rem;--ring-w:2px;
@@ -75,3 +75,5 @@ html:has(.shell[data-text-size="1300"]){--zoom:1.3}
 .shell[data-motion=reduce],.shell[data-motion=reduce] *,.shell[data-motion=reduce] *::before,.shell[data-motion=reduce] *::after{animation:none!important;transition:none!important}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 @media (forced-colors:active){:focus-visible{outline:2px solid CanvasText}}
+*,::before,::after{corner-shape:var(--corner,squircle)}
+html{background:var(--desk)}

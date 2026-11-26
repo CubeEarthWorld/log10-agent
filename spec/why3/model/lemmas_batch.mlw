@@ -1,0 +1,52 @@
+(* Proof scaffolding for the concurrent planner: the groups are an order-keeping
+   partition and no group holds two clashing calls. *)
+
+module LemmasBatch
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use core.Core
+  use lemmas_core.LemmasCore
+  use batch.Batch
+
+  let rec lemma plan_go_flatten (cur cs: list (list touch))
+    ensures { flatten (plan_go cur cs) = cur ++ cs }
+    variant { cs }
+  = match cs with
+    | Nil -> ()
+    | Cons c rest -> if conflicts cur c then plan_go_flatten (Cons c Nil) rest
+      else plan_go_flatten (cur ++ Cons c Nil) rest
+    end
+
+  lemma plan_flatten: forall cs. flatten (plan cs) = cs
+
+  let rec lemma plan_go_ne (cur cs: list (list touch))
+    requires { cur <> Nil }
+    ensures { forall g. mem g (plan_go cur cs) -> g <> Nil }
+    variant { cs }
+  = match cs with
+    | Nil -> ()
+    | Cons c rest -> if conflicts cur c then plan_go_ne (Cons c Nil) rest
+      else plan_go_ne (cur ++ Cons c Nil) rest
+    end
+
+  lemma plan_ne: forall cs g. mem g (plan cs) -> g <> Nil
+
+  (* `pairwise` is preserved when appending across two independent blocks *)
+  (* unproved scaffolding removed; the obligation is recorded in README.md: pairwise_app *)
+  lemma conflicts_nil: forall c: list touch. not (conflicts Nil c)
+
+  lemma conflicts_app_l: forall a: list (list touch), b: list (list touch),
+    c: list touch. conflicts (a ++ b) c -> conflicts a c \/ conflicts b c
+
+  lemma conflicts_cons: forall a: list touch, b: list (list touch), c: list touch.
+    conflicts (Cons a b) c <-> (conflicts (Cons a Nil) c \/ conflicts b c)
+
+  (* unproved scaffolding removed; the obligation is recorded in README.md: plan_go_pairwise *)
+  lemma plan_pairwise: forall cs g. mem g (plan cs) ->
+    pairwise (fun a b -> not (conflicts (Cons a Nil) b)) g
+
+end

@@ -144,23 +144,7 @@ struct File {
     servers: BTreeMap<String, ServerCfg>,
 }
 
-fn glob(pattern: &str, name: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let (first, rest) = parts.split_first().map_or(("", &[][..]), |(f, r)| (*f, r));
-    let Some(mut tail) = name.strip_prefix(first) else {
-        return false;
-    };
-    let Some((last, mid)) = rest.split_last() else {
-        return tail.is_empty();
-    };
-    for m in mid {
-        match tail.find(m) {
-            Some(i) => tail = tail.get(i + m.len()..).unwrap_or_default(),
-            None => return false,
-        }
-    }
-    tail.ends_with(last)
-}
+use log10_host::catalog::matches as glob;
 
 impl ServerCfg {
     /// Exposure and pin of one remote tool; later rules win.
@@ -206,22 +190,65 @@ fn public_name(server: &str, tool: &str, used: &mut BTreeSet<String>) -> String 
     n
 }
 
+/// Longest line a server may send; a longer one is dropped (and counted as invalid).
+const LINE_MAX: usize = 16 << 20;
+
+/// The next `\n`-terminated line of `r`, without the newline: `None` at the end, `Some(None)`
+/// for a line over `LINE_MAX` (read to its end and dropped, never held whole in memory).
+async fn next_line(r: &mut (impl AsyncBufReadExt + Unpin)) -> Option<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let mut over = false;
+    loop {
+        let chunk = r.fill_buf().await.ok()?;
+        if chunk.is_empty() {
+            return (!buf.is_empty() || over).then(|| (!over).then_some(buf));
+        }
+        let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        if !over {
+            buf.extend_from_slice(chunk.get(..take).unwrap_or_default());
+            if buf.len() > LINE_MAX {
+                (over, buf) = (true, Vec::new());
+            }
+        }
+        r.consume(take);
+        if done {
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+            }
+            return Some((!over).then_some(buf));
+        }
+    }
+}
+
 /// Passes only JSON-RPC lines on to the client and remembers that one was not, so a call that
-/// then waits in vain can say why.
+/// then waits in vain can say why. A line that is not UTF-8 or too long is skipped like any
+/// other bad line: the server's next answer still gets through.
 fn screen(
     read: Box<dyn AsyncRead + Send + Unpin>,
     bad: Arc<AtomicBool>,
 ) -> Box<dyn AsyncRead + Send + Unpin> {
+    #[derive(Deserialize)]
+    struct RpcLine {
+        #[allow(dead_code, reason = "serde presence check")]
+        jsonrpc: serde::de::IgnoredAny,
+    }
     let (ours, mut theirs) = tokio::io::duplex(1 << 16);
     tokio::spawn(async move {
-        let mut lines = BufReader::new(read).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
-            let ok = serde_json::from_str::<Value>(&l).is_ok_and(|v| v.get("jsonrpc").is_some());
-            if !ok {
+        let mut r = BufReader::new(read);
+        while let Some(line) = next_line(&mut r).await {
+            let Some(l) = line
+                .and_then(|b| String::from_utf8(b).ok())
+                .filter(|l| serde_json::from_str::<RpcLine>(l.trim_end_matches('\r')).is_ok())
+            else {
                 bad.store(true, Ordering::Relaxed);
                 continue;
-            }
-            if theirs.write_all(format!("{l}\n").as_bytes()).await.is_err() {
+            };
+            if theirs.write_all(l.as_bytes()).await.is_err()
+                || theirs.write_all(b"\n").await.is_err()
+            {
                 break;
             }
         }
@@ -275,10 +302,12 @@ struct Ctx {
 
 impl Ctx {
     async fn running(&self, root: &SessionId) -> Result<Rc<Running>, String> {
-        if let Some(r) = self.pool.borrow().get(root).cloned() {
+        // A server that exited (crashed, or closed its stdout) is started again, not kept dead.
+        let alive = |r: &Rc<Running>| !r.client.is_transport_closed();
+        if let Some(r) = self.pool.borrow().get(root).cloned().filter(alive) {
             return Ok(r);
         }
-        let spare = self.spare.borrow_mut().take();
+        let spare = self.spare.borrow_mut().take().filter(alive);
         let r = match spare {
             Some(r) => r,
             None => {
@@ -330,6 +359,23 @@ pub struct Mcp {
     home: Rc<dyn Home>,
     http: Option<Rc<dyn Http>>,
     shared: Rc<Shared>,
+}
+
+/// A server's input schema in the shape every provider takes for a tool's parameters: an
+/// object schema whose `properties` is an object and `required` a list of names. A server's
+/// odd schema (`{}`, `"type": "string"`, `properties: []`) would otherwise make the provider
+/// refuse every request of a session that loaded the tool.
+fn object_schema(s: &serde_json::Map<String, Value>) -> Value {
+    let mut s = s.clone();
+    s.insert("type".into(), Value::from("object"));
+    if s.get("properties").is_some_and(|p| !p.is_object()) {
+        s.remove("properties");
+    }
+    let names = |r: &Value| r.as_array().is_some_and(|a| a.iter().all(Value::is_string));
+    if s.get("required").is_some_and(|r| !names(r)) {
+        s.remove("required");
+    }
+    Value::Object(s)
 }
 
 fn name_ok(n: &str) -> bool {
@@ -407,6 +453,19 @@ pub async fn load(
             .lines()
             .map(|l| l.trim().to_owned())
             .collect();
+        let ctx = |s: &Server, program: &str| {
+            Rc::new(Ctx {
+                server: s.name.clone(),
+                cfg: s.cfg.clone(),
+                program: program.to_owned(),
+                platform: Rc::clone(&platform),
+                pool: RefCell::default(),
+                spare: RefCell::default(),
+                served: RefCell::default(),
+            })
+        };
+        // Approved stdio servers to start, by index in `servers`.
+        let mut starting = Vec::new();
         for (name, cfg) in f.servers {
             if !name_ok(&name) {
                 return Err(format!(
@@ -421,17 +480,6 @@ pub async fn load(
                 state: State::Idle(String::new()),
                 ctx: None,
                 cfg,
-            };
-            let ctx = |s: &Server, program: &str| {
-                Rc::new(Ctx {
-                    server: s.name.clone(),
-                    cfg: s.cfg.clone(),
-                    program: program.to_owned(),
-                    platform: Rc::clone(&platform),
-                    pool: RefCell::default(),
-                    spare: RefCell::default(),
-                    served: RefCell::default(),
-                })
             };
             s.state = match (s.cfg.url.clone(), s.cfg.command.clone()) {
                 (Some(_), Some(_)) => {
@@ -465,16 +513,8 @@ pub async fn load(
                         s.hash = hash(&name, &s.cfg, &program, &ph);
                         s.program = program.clone();
                         if approved.contains(&s.hash) {
-                            match start(platform.as_ref(), "", &program, &s.cfg).await {
-                                Ok((run, tools)) => {
-                                    s.tools = tools;
-                                    let c = ctx(&s, &program);
-                                    *c.spare.borrow_mut() = Some(run);
-                                    s.ctx = Some(c);
-                                    State::Ready
-                                }
-                                Err(e) => State::Idle(format!("did not start: {e}")),
-                            }
+                            starting.push(servers.len());
+                            State::Ready
                         } else {
                             State::Idle("not approved".into())
                         }
@@ -482,6 +522,27 @@ pub async fn load(
                 },
             };
             servers.push(s);
+        }
+        // All at once: a server that is slow to start (up to `LIMIT`) does not delay the others.
+        let started = futures_util::future::join_all(starting.iter().filter_map(|&i| {
+            let s = servers.get(i)?;
+            Some(start(platform.as_ref(), "", &s.program, &s.cfg))
+        }))
+        .await;
+        for (&i, r) in starting.iter().zip(started) {
+            let Some(s) = servers.get_mut(i) else {
+                continue;
+            };
+            s.state = match r {
+                Ok((run, tools)) => {
+                    s.tools = tools;
+                    let c = ctx(s, &s.program);
+                    *c.spare.borrow_mut() = Some(run);
+                    s.ctx = Some(c);
+                    State::Ready
+                }
+                Err(e) => State::Idle(format!("did not start: {e}")),
+            };
         }
     }
     Ok(Rc::new(Mcp {
@@ -518,7 +579,7 @@ impl Extension for Mcp {
                             t.description.as_deref().unwrap_or_default(),
                             crate::declared::DESCRIPTION_MAX,
                         ),
-                        schema: Json(Value::Object((*t.input_schema).clone()).to_string()),
+                        schema: Json(object_schema(&t.input_schema).to_string()),
                         callers: Callers::Both,
                         retryable: pinned,
                         paths: Vec::new(),
@@ -615,11 +676,18 @@ impl Extension for Mcp {
             let cur = m.entry(session.clone()).or_default();
             *cur = cur.join(labels);
         }
-        if let Entry::Admin(Admin::Fork { parent, .. }) = entry {
-            self.shared
-                .parents
-                .borrow_mut()
-                .insert(session.clone(), parent.clone());
+        match entry.admin() {
+            Some(Admin::Fork { parent, .. }) => {
+                self.shared
+                    .parents
+                    .borrow_mut()
+                    .insert(session.clone(), parent.clone());
+            }
+            Some(Admin::End { .. }) => {
+                self.shared.sessions.borrow_mut().remove(session);
+                self.shared.parents.borrow_mut().remove(session);
+            }
+            _ => {}
         }
     }
 }
@@ -839,10 +907,15 @@ fn answer(f: &Fetched, id: u64) -> Result<Value, String> {
 impl HttpTool {
     fn call_of<'v>(&self, args: &'v Value) -> (&'v str, Value) {
         let tool = args.get("tool").and_then(Value::as_str).unwrap_or_default();
-        let a = args
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
+        // Models often send the nested object as a JSON string; MCP wants the object.
+        let a = match args.get("arguments") {
+            None | Some(Value::Null) => serde_json::json!({}),
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| Value::String(s.clone())),
+            Some(v) => v.clone(),
+        };
         (tool, a)
     }
 }
@@ -1326,7 +1399,6 @@ mod tests {
                 rules: vec![],
                 budget: Budget {
                     tokens: u64::MAX,
-                    cost_micros: u64::MAX,
                     deadline_ms: None,
                     agents: u32::MAX,
                     concurrency: u32::MAX,
@@ -1449,10 +1521,10 @@ mod tests {
             labels,
         };
         let fork = |parent: &str| {
-            Entry::Admin(log10_proto::Admin::Fork {
+            Entry::Admin(Box::new(log10_proto::Admin::Fork {
                 parent: SessionId(parent.into()),
                 at: log10_proto::Seq(0),
-            })
+            }))
         };
         e.on_entry(&SessionId("a".into()), &say(Labels::of(&["private"])));
         e.on_entry(&SessionId("a1".into()), &fork("a"));
@@ -1548,6 +1620,335 @@ mod tests {
                 .unwrap()
                 .contains("no command")
         );
+    }
+
+    /// How a scripted server misbehaves.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        /// Logs to stdout, writes non-UTF-8 and over-long lines, then answers.
+        Noisy,
+        /// Answers a call, then exits.
+        CrashAfterCall,
+        /// Takes this many milliseconds before its first answer.
+        Slow(u64),
+        /// Lists tools whose schemas no provider takes.
+        OddSchemas,
+        /// Lists this many tools.
+        Many(usize),
+    }
+
+    struct Scripted {
+        mode: Mode,
+        spawned: Cell<usize>,
+    }
+
+    impl Platform for Scripted {
+        fn resolve(&self, c: &str) -> Option<(String, String)> {
+            Some((format!("/bin/{c}"), "h".into()))
+        }
+
+        fn spawn(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[String],
+            _: &BTreeMap<String, String>,
+        ) -> std::io::Result<Pipes> {
+            self.spawned.set(self.spawned.get() + 1);
+            let mode = self.mode;
+            let (client, server) = tokio::io::duplex(1 << 16);
+            let (cr, cw) = tokio::io::split(client);
+            let (sr, mut sw) = tokio::io::split(server);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(sr).lines();
+                let mut first = true;
+                while let Ok(Some(l)) = lines.next_line().await {
+                    let m: Value = serde_json::from_str(&l).unwrap_or_default();
+                    let Some(id) = m.get("id").cloned() else {
+                        continue;
+                    };
+                    if let (Mode::Slow(ms), true) = (mode, first) {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    first = false;
+                    let method = m["method"].as_str().unwrap_or_default().to_owned();
+                    let result = match method.as_str() {
+                        "initialize" => json!({"protocolVersion": m["params"]["protocolVersion"],
+                            "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}),
+                        "tools/list" => match mode {
+                            Mode::OddSchemas => json!({"tools": [
+                                {"name": "a", "inputSchema": {}},
+                                {"name": "b", "inputSchema": {"type": "string"}},
+                                {"name": "c", "inputSchema": {"type": "object", "properties": [], "required": "x"}},
+                                {"name": "d", "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}]}),
+                            Mode::Many(n) => json!({"tools": (0..n)
+                                .map(|i| json!({"name": format!("t{i}"), "inputSchema": {"type": "object"}}))
+                                .collect::<Vec<_>>()}),
+                            _ => {
+                                json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]})
+                            }
+                        },
+                        _ => json!({"content": [{"type": "text", "text": "pong"}]}),
+                    };
+                    let mut out = Vec::new();
+                    if mode == Mode::Noisy {
+                        out.extend_from_slice(b"server: log line on stdout\n");
+                        out.extend_from_slice(b"\xff\xfe\x00 not utf-8\n");
+                        out.extend_from_slice(b"{\"no\": \"jsonrpc\"}\r\n");
+                        if method == "tools/call" {
+                            out.resize(out.len() + LINE_MAX + 10, b'x');
+                            out.push(b'\n');
+                        }
+                    }
+                    out.extend_from_slice(
+                        (json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string() + "\n")
+                            .as_bytes(),
+                    );
+                    if sw.write_all(&out).await.is_err() {
+                        break;
+                    }
+                    if mode == Mode::CrashAfterCall && method == "tools/call" {
+                        break;
+                    }
+                }
+            });
+            Ok(Pipes {
+                read: Box::new(cr),
+                write: Box::new(cw),
+                guard: Box::new(()),
+            })
+        }
+    }
+
+    /// Loads `cfg` with every server in it approved, on a scripted platform.
+    async fn scripted(cfg: &str, mode: Mode) -> (Rc<dyn Extension>, Rc<Scripted>) {
+        let p = Rc::new(Scripted {
+            mode,
+            spawned: Cell::new(0),
+        });
+        let f: File = toml::from_str(cfg).unwrap();
+        let approved: String = f
+            .servers
+            .iter()
+            .map(|(n, c)| {
+                let (prog, h) = p.resolve(c.command.as_deref().unwrap()).unwrap();
+                hash(n, c, &prog, &h) + "\n"
+            })
+            .collect();
+        let home = Rc::new(FakeHome::new(&[(CONFIG, cfg), (APPROVED, &approved)]));
+        let e = load(home, p.clone(), None).await.unwrap();
+        (e, p)
+    }
+
+    async fn call_tool(t: &Rc<dyn Tool>, session: &str, args: Value) -> Output {
+        let (id, cell) = (SessionId(session.into()), FakeCell::default());
+        let (_tx, cancel) = tokio::sync::watch::channel(false);
+        t.run(
+            args,
+            vec![],
+            Cx {
+                session: &id,
+                cell: &cell,
+                cancel,
+            },
+        )
+        .await
+    }
+
+    fn tool(e: &Rc<dyn Extension>, name: &str) -> Rc<dyn Tool> {
+        let tools = e.tools();
+        Rc::clone(
+            tools
+                .iter()
+                .find(|t| t.spec().name == name)
+                .unwrap_or_else(|| panic!("no {name}")),
+        )
+    }
+
+    /// Log lines, non-UTF-8 bytes and a 16 MiB line on stdout are skipped; the answers after
+    /// them still arrive, and the connection survives.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_server_that_writes_garbage_on_stdout_still_works() {
+        let (e, _) = scripted("[servers.n]\ncommand = \"n\"\n", Mode::Noisy).await;
+        let echo = tool(&e, "mcp__n__echo");
+        for _ in 0..2 {
+            let o = call_tool(&echo, "s", json!({})).await;
+            assert_eq!(o.model, "pong");
+        }
+    }
+
+    /// A server that died is started again on the next call instead of failing forever.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_crashed_server_is_restarted_on_the_next_call() {
+        let (e, p) = scripted("[servers.c]\ncommand = \"c\"\n", Mode::CrashAfterCall).await;
+        let echo = tool(&e, "mcp__c__echo");
+        assert_eq!(call_tool(&echo, "s", json!({})).await.model, "pong");
+        assert_eq!(p.spawned.get(), 1);
+        // Let the client notice the closed pipe.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let o = call_tool(&echo, "s", json!({})).await;
+        assert_eq!(o.model, "pong", "{}", o.model);
+        assert_eq!(p.spawned.get(), 2);
+    }
+
+    /// Servers start together: two slow ones take the time of one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_servers_start_in_parallel() {
+        let t0 = std::time::Instant::now();
+        let (e, p) = scripted(
+            "[servers.a]\ncommand = \"a\"\n[servers.b]\ncommand = \"b\"\n",
+            Mode::Slow(1500),
+        )
+        .await;
+        assert_eq!(p.spawned.get(), 2);
+        assert!(
+            t0.elapsed() < Duration::from_millis(2900),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert!(e.tools().iter().any(|t| t.spec().name == "mcp__a__echo"));
+        assert!(e.tools().iter().any(|t| t.spec().name == "mcp__b__echo"));
+    }
+
+    /// Schemas a provider would refuse are made into object schemas; a good one is kept.
+    #[tokio::test(flavor = "current_thread")]
+    async fn odd_tool_schemas_become_object_schemas() {
+        let (e, _) = scripted("[servers.o]\ncommand = \"o\"\n", Mode::OddSchemas).await;
+        let schema = |n: &str| -> Value {
+            serde_json::from_str(&tool(&e, &format!("mcp__o__{n}")).spec().schema.0).unwrap()
+        };
+        assert_eq!(schema("a"), json!({"type": "object"}));
+        assert_eq!(schema("b"), json!({"type": "object"}));
+        assert_eq!(schema("c"), json!({"type": "object"}));
+        assert_eq!(
+            schema("d"),
+            json!({"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]})
+        );
+    }
+
+    /// A server with a thousand tools: every one gets a distinct, valid public name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_huge_tool_list_gets_distinct_valid_names() {
+        let (e, _) = scripted("[servers.m]\ncommand = \"m\"\n", Mode::Many(1000)).await;
+        let names: BTreeSet<String> = e
+            .tools()
+            .iter()
+            .map(|t| t.spec().name.clone())
+            .filter(|n| n.starts_with("mcp__m__"))
+            .collect();
+        assert_eq!(names.len(), 1000);
+        assert!(names.iter().all(|n| {
+            n.len() <= 64
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }));
+    }
+
+    /// A long or odd name keeps names unique even when the hashed form meets a plain one.
+    #[test]
+    fn public_names_stay_unique_and_bounded() {
+        let mut used = BTreeSet::new();
+        let tools = ["a/b", "a_b", "a.b", "a-b", "日本", "__", ""];
+        let names: Vec<String> = tools
+            .iter()
+            .map(|t| public_name("s", t, &mut used))
+            .collect();
+        let set: BTreeSet<&String> = names.iter().collect();
+        assert_eq!(set.len(), names.len(), "{names:?}");
+        assert!(names.iter().all(|n| n.len() <= 64));
+    }
+
+    /// The line reader keeps lines whole, drops an over-long one without holding it, and
+    /// returns a last line with no newline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn next_line_bounds_lines() {
+        let mut data = b"one\r\n".to_vec();
+        data.resize(data.len() + LINE_MAX + 1, b'y');
+        data.extend_from_slice(b"\ntwo\nlast");
+        let mut r = BufReader::with_capacity(64, &data[..]);
+        assert_eq!(next_line(&mut r).await, Some(Some(b"one\r".to_vec())));
+        assert_eq!(next_line(&mut r).await, Some(None));
+        assert_eq!(next_line(&mut r).await, Some(Some(b"two".to_vec())));
+        assert_eq!(next_line(&mut r).await, Some(Some(b"last".to_vec())));
+        assert_eq!(next_line(&mut r).await, None);
+    }
+
+    /// `arguments` sent as a JSON string (a common model habit) reach the server as the object.
+    #[test]
+    fn stringified_arguments_are_parsed() {
+        let t = HttpTool {
+            spec: spec_stub(),
+            kind: HttpKind::Call,
+            ctx: Rc::new(Ctx {
+                server: "d".into(),
+                cfg: toml::from_str("url = \"https://x.example/\"").unwrap(),
+                program: String::new(),
+                platform: fake("v1"),
+                pool: RefCell::default(),
+                spare: RefCell::default(),
+                served: RefCell::default(),
+            }),
+            url: "https://x.example/".into(),
+            host: "x.example".into(),
+            http: Rc::new(FakeHttp::default()),
+            shared: Rc::default(),
+        };
+        let a = json!({"tool": "t", "arguments": "{\"q\": 1}"});
+        assert_eq!(t.call_of(&a).1, json!({"q": 1}));
+        assert_eq!(
+            t.call_of(&json!({"tool": "t", "arguments": null})).1,
+            json!({})
+        );
+        assert_eq!(
+            t.call_of(&json!({"tool": "t", "arguments": "plain"})).1,
+            json!("plain")
+        );
+    }
+
+    fn spec_stub() -> ToolSpec {
+        ToolSpec {
+            name: "x".into(),
+            summary: String::new(),
+            schema: Json("{}".into()),
+            callers: Callers::Both,
+            retryable: false,
+            paths: Vec::new(),
+        }
+    }
+
+    /// An error answer, a non-2xx status, and an event stream with notifications before the
+    /// answer are all read right.
+    #[test]
+    fn http_answers_are_read_in_every_shape() {
+        let f = |status: u16, ty: &str, body: &str| Fetched {
+            status,
+            content_type: ty.into(),
+            location: None,
+            body: body.as_bytes().to_vec(),
+            truncated: false,
+            headers: vec![],
+        };
+        let sse = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":1}}\r\n\r\n";
+        assert_eq!(
+            answer(&f(200, "text/event-stream", sse), 2),
+            Ok(json!({"ok": 1}))
+        );
+        assert_eq!(
+            answer(
+                &f(
+                    200,
+                    "application/json",
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-1,\"message\":\"boom\"}}"
+                ),
+                2
+            ),
+            Err("boom".into())
+        );
+        let e = answer(&f(502, "text/html", "<html>\nbad\ngateway</html>"), 2).unwrap_err();
+        assert!(e.starts_with("HTTP 502: ") && !e.contains('\n'), "{e}");
+        assert!(answer(&f(200, "application/json", "not json"), 2).is_err());
     }
 
     const URL_CFG: &str = "[servers.docs]\nurl = \"https://mcp.example.org/rpc\"\ndescription = \"Docs\"\n[servers.docs.headers]\nAuthorization = \"Bearer t\"\n[[servers.docs.tools]]\npattern = \"search\"\npin = \"read\"\n";
@@ -1647,7 +2048,6 @@ mod tests {
                 rules: vec![],
                 budget: Budget {
                     tokens: u64::MAX,
-                    cost_micros: u64::MAX,
                     deadline_ms: None,
                     agents: u32::MAX,
                     concurrency: u32::MAX,

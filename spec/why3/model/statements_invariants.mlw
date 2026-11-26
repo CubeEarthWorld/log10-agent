@@ -1,0 +1,183 @@
+(* FROZEN. The twelve invariants of spec/v2/design.md §6, over the v2 kernel model.
+   Port of spec/lean/Log10/Statements/Invariants.lean: every `def NAME : Prop` there is a
+   `goal NAME` here, with the same meaning. Proof scaffolding lives in `lemmas_*.mlw`.
+
+   The goal text below is frozen by `statements.sha256`; a helper lemma may only add
+   facts, it can never weaken a statement. *)
+
+module StatementsInvariants
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.NumOcc
+  use option.Option
+  use core.Core
+  use batch.Batch
+  use brief.Brief
+  use grant.Grant
+  use mandate.Mandate
+  use project.Project
+  use sched.Sched
+  use lemmas_core.LemmasCore
+  use lemmas_decide.LemmasDecide
+  use lemmas_project.LemmasProject
+  use lemmas_grant.LemmasGrant
+  use lemmas_mandate.LemmasMandate
+  use lemmas_batch.LemmasBatch
+  use lemmas_brief.LemmasBrief
+  use lemmas_sched.LemmasSched
+
+  (* Inv 1: every call through a port spends one unused grant bound to its tool, Touch and
+     arguments, so no subject crosses the boundary more often than grants for it were
+     made. *)
+  goal effects_bounded_by_grants:
+    forall gs rest ss. run_ports gs ss = Some rest ->
+      forall g. count_p (fun s -> mint s = g) ss + num_occ g rest = num_occ g gs
+
+  (* Inv 1: a grant redeems exactly the subject it was made for. *)
+  goal redeem_iff_same_subject:
+    forall s t. redeem (mint s) t <-> mint s = mint t
+
+  (* Inv 2: `authorize` makes a grant only when `decide` allows, and only for its
+     subject. *)
+  goal authorize_only_on_allow:
+    forall s rs ls m g. authorize s rs ls m = Some g ->
+      (decide_touch s rs ls m).dec = AllowD /\ g = mint s
+
+  (* Inv 2: an answer makes grants only when it allows, only for the instance it
+     answers. *)
+  goal answer_grants_only_on_allow:
+    forall q a r. answer q a = Some r -> forall g. mem g r.rs_grants ->
+      a.a_choice = CAllow /\ g = a.a_inst
+      /\ exists i. mem i q /\ i.i_req = a.a_req /\ mint i.i_subj = a.a_inst
+
+  (* Inv 2 (with §3.4): a nested `tool` call from a command grants only when the tool does
+     not wait, touches outside the cell, and `decide` allows (it never asks). *)
+  goal nested_only_outside_allow:
+    forall waits s rs ls m g. authorize_nested waits s rs ls m = Some g ->
+      waits = false /\ inside s.st_target = false
+      /\ (decide_touch s rs ls m).dec = AllowD /\ g = mint s
+
+  (* Inv 3 & 7 (with §3.4): after a nested `tool` call succeeds in a command, the
+     command's active labels grow (with `external` and the call's output labels) and never
+     loosen the next decision in the same command. *)
+  goal nested_labels_tighten_next:
+    forall waits s next out rs ls ls' m g.
+      step_nested waits s out rs ls m = Some (g, ls') ->
+        subset ls ls' /\ mem external_label ls' /\ subset out ls'
+        /\ decision_le (decide_touch next rs ls m).dec (decide_touch next rs ls' m).dec
+
+  (* Inv 2: a reviewer's answer never goes beyond the one call (it adds no rule). *)
+  goal reviewer_answer_is_once:
+    forall q req inst c r. answer q (reviewer_answer req inst c) = Some r ->
+      r.r_rule = None
+
+  (* Inv 3: project rules, extension votes and label rules, however many are added, never
+     loosen any decision. *)
+  goal tightening_never_loosens:
+    forall s rs ls m p v l.
+      decision_le (decide_touch s rs ls m).dec
+        (decide_touch s { rs with project_rules = rs.project_rules ++ p; votes = rs.votes ++ v;
+                                 label_rules = rs.label_rules ++ l } ls m).dec
+
+  (* Inv 3: a developer deny is never replaced. *)
+  goal developer_deny_final:
+    forall s rs ls m w. layer rs.developer s ls = Some (Deny, w) ->
+      (decide_touch s rs ls m).dec = DenyD
+
+  (* Inv 3 (with §3.3): a label entering the context never loosens a decision; the
+     allows given before it stop. *)
+  goal more_labels_never_loosen:
+    forall s rs a b m.
+      decision_le (decide_touch s rs a m).dec (decide_touch s rs (a ++ b) m).dec
+
+  (* Inv 4: except at a Fold, appending an entry only extends the projection. *)
+  goal project_prefix:
+    forall es e. (forall t. e <> Fold t) ->
+      msg_prefix (project es) (project (es ++ Cons e Nil))
+
+  (* Inv 5: every mandate of a lineage is within its root's. *)
+  goal lineage_le_root:
+    forall root m reqs. lineage root reqs = Some m -> mandate_le m root
+
+  (* Inv 6: in every reachable state (live or replayed) the true spend is within the token
+     budget or the run is stopped; writers and the concurrency limit stay within the
+     budget. *)
+  goal budget_never_exceeded:
+    forall b replay evs. 0 <= b.tokens -> 0 <= b.writers ->
+      let s = run (if replay then st_resuming b else st_new b) evs in
+      (s.spent <= b.tokens \/ s.stopped)
+      /\ writers_running s <= b.writers /\ s.limit <= b.concurrency
+
+  (* Inv 6: nothing starts (and so nothing is reserved) beyond the budget: after a step
+     that starts a task, spent plus reserved is within the token budget. *)
+  goal starts_within_budget:
+    forall b replay evs e n.
+      let s = step (run (if replay then st_resuming b else st_new b) evs) e in
+      mem (ActStart n) (out_actions s) ->
+        (out_state s).spent + reserved (out_state s) <= b.tokens
+
+  (* Inv 7: labels only grow along a log (a Fold included). *)
+  goal labels_monotone:
+    forall l l'. subset (labels_of l) (labels_of (l ++ l'))
+
+  (* Inv 7: a child's report brings all the child's labels into the parent's context. *)
+  goal child_labels_inherited:
+    forall parent child text.
+      subset (labels_of child) (labels_of (parent ++ Cons (report child text) Nil))
+
+  (* Inv 8: an outside touch is allowed only by a full-access base (the Operator's
+     choice) or an allow rule (developer, Operator rule or Operator answer) valid under
+     the current labels. *)
+  goal outside_allow_needs_rule:
+    forall s rs ls m.
+      inside s.st_target = false -> (decide_touch s rs ls m).dec = AllowD ->
+        m.mode = Full
+        \/ exists r. mem r (rs.developer ++ rs.operator ++ rs.answers)
+             /\ r.value = Allow /\ matches r s /\ subset ls r.labels
+
+  (* Inv 9: with a restricted label whose allow table does not list the target, every
+     mode asks a human at least. *)
+  goal restricted_needs_human:
+    forall s rs ls m.
+      restricted_hit rs ls s.st_target ->
+        decision_le AskHuman (decide_touch s rs ls m).dec
+
+  (* Inv 10: the groups are an order-keeping partition of the calls (results are
+     committed in this order whatever order they finish in). *)
+  goal plan_partitions_in_order:
+    forall cs. flatten (plan cs) = cs /\ forall g. mem g (plan cs) -> g <> Nil
+
+  (* Inv 10: no group holds two clashing calls, so never two changes of one target. *)
+  goal plan_no_clash_in_group:
+    forall cs g. mem g (plan cs) ->
+      pairwise (fun a b -> not (conflicts (Cons a Nil) b)) g
+
+  (* Inv 11: an answer gives grants only for its own instance key and leaves every other
+     request waiting. *)
+  goal answer_reaches_only_its_instance:
+    forall q a r. answer q a = Some r ->
+      (forall g. mem g r.rs_grants -> g = a.a_inst)
+      /\ r.r_rest = filter (fun j -> not (j.i_req = a.a_req && mint j.i_subj = a.a_inst)) q
+
+  (* Inv 11: a scoped answer adds a rule for exactly its scope key, under the card's
+     labels. *)
+  goal answer_rule_is_its_scope_key:
+    forall q a r rule. answer q a = Some r -> r.r_rule = Some rule ->
+      exists i. mem i q /\ mint i.i_subj = a.a_inst
+        /\ rule = answer_rule (subject_scope i.i_subj) i.i_labels a.a_choice
+
+  (* Inv 12: an episode built from its only inputs stays within the bound. *)
+  goal episode_bounded:
+    forall p. (episode_of p).e_len <= brief_bound
+
+  (* Inv 12: an episode starts with every label of the trigger, exchange, runs and
+     schedules put into it. *)
+  goal episode_keeps_labels:
+    forall p x. mem x (Cons p.trigger (Cons p.exchange (p.runs ++ p.schedules))) ->
+      subset x.p_labels (episode_of p).e_labels
+
+end

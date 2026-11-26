@@ -1,0 +1,324 @@
+(* Proof scaffolding for the decision: the label monotonicity of `layer` and
+   `decide_touch` (invariants 3 and 7), the deny and allow lemmas, and the roles
+   order used by `finish`. Not frozen. *)
+
+module LemmasDecide
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.FoldLeft
+  use option.Option
+  use core.Core
+  use lemmas_core.LemmasCore
+
+  (* ---------- the roles order ---------- *)
+
+  lemma subset_nil_eq: forall q: list int. subset q Nil -> q = Nil
+
+  let lemma roles_le_trans (a b c: option (list int))
+    requires { roles_le a b } requires { roles_le b c }
+    ensures { roles_le a c }
+  = match a with
+    | None -> ()
+    | Some p -> match b with
+      | None -> ()
+      | Some q -> match c with
+        | None -> ()
+        | Some r -> subset_trans r q p
+        end
+      end
+    end
+
+  lemma filter_mem_subset: forall x x' y y': list int.
+    subset y' y -> subset x' x ->
+    subset (filter (fun z -> mem z y') x') (filter (fun z -> mem z y) x)
+
+  let lemma roles_le_meet (a a' b b': option (list int))
+    requires { roles_le a a' } requires { roles_le b b' }
+    ensures { roles_le (meet a b) (meet a' b') }
+  = match a, a', b, b' with
+    | Some p, Some p', Some q, Some q' -> filter_mem_subset p p' q q'
+    | _ -> ()
+    end
+
+  let lemma roles_le_meet_left (a b: option (list int))
+    ensures { roles_le a (meet a b) }
+  = match a, b with
+    | Some p, Some q -> ()
+    | _ -> ()
+    end
+
+  let rec lemma mfold_le_acc (a b: option (list int)) (l: list rule)
+    requires { roles_le a b }
+    ensures { roles_le (mfold a l) (mfold b l) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest -> mfold_le_acc (meet a (roles_of r)) (meet b (roles_of r)) rest
+    end
+
+  let rec lemma mfold_self (a: option (list int)) (l: list rule)
+    ensures { roles_le a (mfold a l) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest ->
+      roles_le_meet_left a (roles_of r);
+      mfold_self (meet a (roles_of r)) rest
+    end
+
+  let rec lemma filter_app (p: rule -> bool) (a b: list rule)
+    ensures { filter p (a ++ b) = filter p a ++ filter p b }
+    variant { a }
+  = match a with
+    | Nil -> ()
+    | Cons _ r -> filter_app p r b
+    end
+
+  lemma mfold_append: forall a b: list rule, x: option (list int).
+    mfold x (a ++ b) = mfold (mfold x a) b
+
+  let rec lemma mfold_append_le (x: option (list int)) (l1 l2: list rule)
+    ensures { roles_le (mfold x l1) (mfold x (l1 ++ l2)) }
+    variant { l2 }
+  = match l2 with
+    | Nil -> ()
+    | Cons r rest ->
+      mfold_append l1 (Cons r rest) x
+    end
+
+  let rec lemma mfold_filter_le (p q: rule -> bool) (l: list rule)
+    (x: option (list int))
+    requires { forall r. mem r l -> p r = true -> q r = true }
+    ensures { roles_le (mfold x (filter p l)) (mfold x (filter q l)) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons a r ->
+      if p a then begin
+        assert { q a = true };
+        mfold_filter_le p q r (meet x (roles_of a))
+      end else begin
+        mfold_filter_le p q r x;
+        if q a then begin
+          mfold_le_acc x (meet x (roles_of a)) (filter q r);
+          roles_le_trans (mfold x (filter p r)) (mfold x (filter q r))
+            (mfold (meet x (roles_of a)) (filter q r))
+        end
+      end
+    end
+
+  (* ---------- finish ---------- *)
+
+  let lemma finish_mono_same (d: decision) (rA rC: option (list int)) (fl: bool)
+    requires { roles_le rA rC }
+    ensures { decision_le (finish d rA fl).dec (finish d rC fl).dec }
+  = match d with
+    | AllowD -> ()
+    | DenyD -> ()
+    | AskD | AskHuman -> match rA with
+      | None -> ()
+      | Some p -> match rC with
+        | None -> ()
+        | Some q -> match p with
+          | Nil -> subset_nil_eq q
+          | Cons _ _ -> ()
+          end
+        end
+      end
+    end
+
+  let lemma finish_le_gen (dA dC: decision) (rA rC: option (list int)) (fl: bool)
+    requires { decision_le dA dC } requires { roles_le rA rC }
+    ensures { decision_le (finish dA rA fl).dec (finish dC rC fl).dec }
+  = match dA with
+    | AllowD -> ()
+    | DenyD -> ()
+    | AskD -> match dC with
+      | AllowD -> ()
+      | DenyD -> ()
+      | AskD -> finish_mono_same AskD rA rC fl
+      | AskHuman -> match rA with
+        | None -> ()
+        | Some p -> match rC with
+          | None -> ()
+          | Some q -> match p with
+            | Nil -> subset_nil_eq q
+            | Cons _ _ -> ()
+            end
+          end
+        end
+      end
+    | AskHuman -> match dC with
+      | AllowD -> ()
+      | DenyD -> ()
+      | AskD -> ()
+      | AskHuman -> finish_mono_same AskHuman rA rC fl
+      end
+    end
+
+  let lemma layer_roles_allow (h: list rule)
+    requires { layer_value (layer_of_hits h) = Some Allow }
+    ensures { layer_roles (layer_of_hits h) = None }
+  = match h with
+    | Nil -> ()
+    | Cons x t ->
+      let win = win_of (Cons x t) (max_spec t (rule_spec x)) in
+      assert { win_value win = Allow };
+      assert { forall r. mem r (filter (fun (r: rule) ->
+          permit_eq r.value (win_value win)) win) -> r.value = Allow };
+      mfold_none_allow (filter (fun (r: rule) ->
+        permit_eq r.value (win_value win)) win)
+    end
+
+  lemma decision_join_allow_both: forall a b: decision.
+    decision_join a b = AllowD -> a = AllowD /\ b = AllowD
+
+  let lemma finish_allow_inv (d: decision) (r: option (list int)) (f: bool)
+    requires { (finish d r f).dec = AllowD }
+    ensures { d = AllowD }
+  = match d with
+    | AllowD -> ()
+    | _ -> ()
+    end
+
+  (* unproved scaffolding removed; the obligation is recorded in README.md: finish_ge_d *)
+  let rec lemma dfold_allow_only (l: list rule)
+    requires { dfold AllowD l = AllowD }
+    ensures { forall r. mem r l -> r.value = Allow }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest ->
+      assert { dfold (decision_join AllowD (permit_to_decision r.value)) rest = AllowD };
+      dfold_ge_acc (decision_join AllowD (permit_to_decision r.value)) rest;
+      assert { decision_join AllowD (permit_to_decision r.value) = AllowD };
+      decision_join_allow_both AllowD (permit_to_decision r.value);
+      assert { r.value = Allow };
+      dfold_allow_only rest
+    end
+
+  (* ---------- the layer choice ---------- *)
+
+  lemma base_ge_allow: forall m: mode, s: subject.
+    permit_rank Allow <= permit_rank (base m s)
+
+  lemma permit_rank_le_deny: forall p: permit. permit_rank p <= permit_rank Deny
+
+  goal layer_none_none: forall rules: list rule, s: subject, ls ls': list int.
+    subset ls ls' -> layer rules s ls = None -> layer rules s ls' = None
+
+  let lemma layer_labels_opt (rules: list rule) (s: subject) (ls ls': list int)
+    requires { subset ls ls' }
+    ensures { opt_layer_le (layer rules s ls) (layer rules s ls') }
+  = assert { forall r. mem r (hits rules s ls) -> hit s ls' r = false -> r.value = Allow };
+    assert { forall x. mem x (hits rules s ls) -> hit s ls' x = true -> hit s ls x = true };
+    filter_filter_imp (hit s ls') (hit s ls) rules;
+    assert { hits rules s ls' = filter (hit s ls') (hits rules s ls) };
+    layer_of_hits_mono (hits rules s ls) (hit s ls')
+
+  goal replace_by_mono: forall a a' b b': option (permit, list rule).
+    opt_layer_le a a' -> opt_layer_le b b' ->
+    opt_layer_le (replace_by a b) (replace_by a' b')
+
+  (* unproved scaffolding removed; the obligation is recorded in README.md: top_layer_mono *)
+  goal layer_or_base_mono: forall top top': option (permit, list rule), b: permit.
+    opt_permit_le (layer_value top) (layer_value top') ->
+    (layer_value top = None -> layer_value top' = None) ->
+    permit_rank (layer_or_base top b) <= permit_rank (layer_or_base top' b)
+
+  lemma finish_le_weak: forall dA dC: decision, rA rC: option (list int), fl: bool.
+    decision_le dA dC -> (dC = DenyD \/ roles_le rA rC) ->
+    decision_le (finish dA rA fl).dec (finish dC rC fl).dec
+
+  function loose_roles (s: subject) (rs: rules) (ls: list int) (m: mandate) :
+    option (list int) =
+    layer_roles (top_layer (layer rs.developer s ls)
+      (layer rs.operator s ls) (layer rs.answers s ls))
+
+  (* unproved scaffolding removed; the obligation is recorded in README.md: decide_loose_mono *)
+  (* ---------- tight ---------- *)
+
+  lemma tight_mem_mono: forall s: subject, rs: rules, ls ls': list int, m: mandate, r: rule.
+    subset ls ls' -> mem r (tight s rs ls m) -> mem r (tight s rs ls' m)
+
+  lemma tight_mem_subset_append: forall s: subject, rs: rules, ls: list int, m: mandate,
+    p v l: list rule, r: rule.
+    mem r (tight s rs ls m) ->
+    mem r (tight s { rs with project_rules = rs.project_rules ++ p; votes = rs.votes ++ v;
+                             label_rules = rs.label_rules ++ l } ls m)
+
+  (* unproved scaffolding removed; the obligation is recorded in README.md: decide_touch_mono *)
+  lemma more_labels_never_loosen: forall s: subject, rs: rules, a b: list int, m: mandate.
+    decision_le (decide_touch s rs a m).dec (decide_touch s rs (a ++ b) m).dec
+
+  lemma tightening_never_loosens: forall s: subject, rs: rules, ls: list int, m: mandate,
+    p v l: list rule.
+    decision_le (decide_touch s rs ls m).dec
+      (decide_touch s { rs with project_rules = rs.project_rules ++ p; votes = rs.votes ++ v;
+                               label_rules = rs.label_rules ++ l } ls m).dec
+
+
+  (* ---------- deny, allow and restricted ---------- *)
+
+  lemma decision_join_deny_r: forall d: decision. decision_join d DenyD = DenyD
+
+  lemma finish_deny: forall r: option (list int), f: bool.
+    (finish DenyD r f).dec = DenyD
+
+  let rec lemma dfold_deny (l: list rule)
+    ensures { dfold DenyD l = DenyD }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest -> dfold_deny rest
+    end
+
+  goal decide_touch_deny: forall s: subject, rs: rules, ls: list int, m: mandate,
+    w: list rule.
+    layer rs.developer s ls = Some (Deny, w) -> (decide_touch s rs ls m).dec = DenyD
+
+  lemma restricted_hit_labels_mono: forall rs: rules, ls ls': list int, t: list int.
+    subset ls ls' -> restricted_hit rs ls t -> restricted_hit rs ls' t
+
+  goal decide_touch_restricted: forall s: subject, rs: rules, ls: list int, m: mandate.
+    restricted_hit rs ls s.st_target ->
+    decision_le AskHuman (decide_touch s rs ls m).dec
+
+  goal layer_allow_rule: forall rules: list rule, s: subject, ls: list int,
+    w: list rule.
+    layer rules s ls = Some (Allow, w) ->
+    exists r. mem r rules /\ r.value = Allow /\ matches r s /\ subset ls r.labels
+
+  lemma replace_chain: forall a b c t: option (permit, list rule).
+    t = replace_by (replace_by a b) c ->
+    t = c \/ (c = None /\ t = b) \/ (c = None /\ b = None /\ t = a)
+
+  lemma base_allow_outside: forall m: mode, s: subject.
+    inside s.st_target = false -> base m s = Allow -> m = Full
+
+  goal decide_loose_allow_rule: forall s: subject, rs: rules, ls: list int, m: mandate.
+    inside s.st_target = false -> loose_dec s rs ls m = AllowD ->
+    m.mode = Full \/
+    (exists r. mem r (rs.developer ++ rs.operator ++ rs.answers)
+      /\ r.value = Allow /\ matches r s /\ subset ls r.labels)
+
+  goal outside_allow_needs_rule: forall s: subject, rs: rules, ls: list int, m: mandate.
+    inside s.st_target = false -> (decide_touch s rs ls m).dec = AllowD ->
+      m.mode = Full \/
+      (exists r. mem r (rs.developer ++ rs.operator ++ rs.answers)
+        /\ r.value = Allow /\ matches r s /\ subset ls r.labels)
+
+  lemma developer_deny_final: forall s: subject, rs: rules, ls: list int, m: mandate,
+    w: list rule.
+    layer rs.developer s ls = Some (Deny, w) -> (decide_touch s rs ls m).dec = DenyD
+
+  lemma restricted_needs_human: forall s: subject, rs: rules, ls: list int, m: mandate.
+    restricted_hit rs ls s.st_target ->
+      decision_le AskHuman (decide_touch s rs ls m).dec
+
+
+end

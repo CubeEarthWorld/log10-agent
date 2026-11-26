@@ -1,0 +1,206 @@
+(* Proof scaffolding for the log projection: labels and their concatenation. *)
+
+module LemmasProject
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use core.Core
+  use lemmas_core.LemmasCore
+  use project.Project
+
+  let rec lemma labels_of_app (l m: list entry)
+    ensures { labels_of (l ++ m) = labels_of l ++ labels_of m }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons e r -> match e with
+      | Said _ _ _ -> labels_of_app r m
+      | Result _ _ _ _ -> labels_of_app r m
+      | _ -> labels_of_app r m
+      end
+    end
+
+  lemma report_labels: forall child: list entry, text: int.
+    labels_of (Cons (report child text) Nil) = labels_of child
+
+  let rec lemma labels_of_subset_app (l m: list entry)
+    ensures { subset (labels_of l) (labels_of (l ++ m)) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons e r -> match e with
+      | Said _ _ _ -> labels_of_subset_app r m
+      | Result _ _ _ _ -> labels_of_subset_app r m
+      | _ -> labels_of_subset_app r m
+      end
+    end
+
+  (* ---------- indexed ---------- *)
+
+  let rec lemma indexed_app (l1 l2: list entry) (n: int)
+    ensures { indexed (l1 ++ l2) n = indexed l1 n ++ indexed l2 (n + length l1) }
+    variant { l1 }
+  = match l1 with
+    | Nil -> ()
+    | Cons a r ->
+      assert { indexed (Cons a r ++ l2) n = Cons (n, a) (indexed (r ++ l2) (n + 1)) };
+      assert { indexed (Cons a r) n = Cons (n, a) (indexed r (n + 1)) };
+      assert { n + length (Cons a r) = n + 1 + length r };
+      indexed_app r l2 (n + 1)
+    end
+
+  let rec lemma indexed_bounds (l: list entry) (n: int) (x: (int, entry))
+    requires { mem x (indexed l n) }
+    ensures { n <= (match x with (i, _) -> i end)
+      /\ (match x with (i, _) -> i end) < n + length l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons a r -> match x with
+      | (i, _) -> if i = n then () else indexed_bounds r (n + 1) x
+      end
+    end
+
+  (* ---------- last_fold ---------- *)
+
+  let rec lemma last_fold_go_app (l1 l2: list (int, entry)) (acc: int)
+    ensures { last_fold_go (l1 ++ l2) acc = last_fold_go l2 (last_fold_go l1 acc) }
+    variant { l1 }
+  = match l1 with
+    | Nil -> ()
+    | Cons (i, e) r -> match e with
+      | Fold _ -> last_fold_go_app r l2 i
+      | _ -> last_fold_go_app r l2 acc
+      end
+    end
+
+  let rec lemma last_fold_go_mem (l: list (int, entry)) (acc: int)
+    ensures { last_fold_go l acc = acc \/
+      exists x: (int, entry). mem x l /\ (match x with (i, _) -> i end) = last_fold_go l acc }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons (i, e) r -> match e with
+      | Fold _ -> last_fold_go_mem r i
+      | _ -> last_fold_go_mem r acc
+      end
+    end
+
+  lemma last_fold_bound: forall es: list entry.
+    last_fold es = 0 \/ last_fold es < length es
+
+  let lemma last_fold_snoc (es: list entry) (e: entry)
+    requires { forall t. e <> Fold t }
+    ensures { last_fold (es ++ Cons e Nil) = last_fold es }
+  = assert { indexed (es ++ Cons e Nil) 0 = indexed es 0 ++ Cons (length es, e) Nil };
+    assert { last_fold (es ++ Cons e Nil) =
+      last_fold_go (indexed es 0 ++ Cons (length es, e) Nil) 0 };
+    last_fold_go_app (indexed es 0) (Cons (length es, e) Nil) 0;
+    match e with
+    | Fold _ -> ()
+    | _ -> assert { last_fold_go (Cons (length es, e) Nil)
+             (last_fold_go (indexed es 0) 0) = last_fold_go (indexed es 0) 0 }
+    end
+
+  (* ---------- drop ---------- *)
+
+  let rec lemma drop_app (k: int) (l m: list entry)
+    requires { k <= length l }
+    ensures { drop k (l ++ m) = drop k l ++ m }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if k <= 0 then () else drop_app (k - 1) r m
+    end
+
+  (* ---------- projected ---------- *)
+
+  lemma projected_snoc: forall es: list entry, e: entry.
+    (match e with Fold _ -> false | _ -> true end) ->
+      projected (es ++ Cons e Nil) = projected es ++ Cons e Nil
+
+  (* ---------- project_go ---------- *)
+
+  let rec lemma find_result_app (tail extra: list (int, entry)) (i: int) (used: list int)
+    (c: int) (r: (int, outcome, int))
+    requires { find_result tail i used c = Some r }
+    ensures { find_result (tail ++ extra) i used c = Some r }
+    variant { tail }
+  = match tail with
+    | Nil -> ()
+    | Cons (j, e) rest -> match e with
+      | Result c' st b _ ->
+        if c' = c && i < j && not (mem j used) then ()
+        else find_result_app rest extra i used c r
+      | _ -> find_result_app rest extra i used c r
+      end
+    end
+
+  let rec lemma match_calls_app (tail extra: list (int, entry)) (i: int) (cs: list int)
+    (used: list int) (pu: (list part, list int))
+    requires { match_calls tail i used cs = Some pu }
+    ensures { match_calls (tail ++ extra) i used cs = Some pu }
+    variant { cs }
+  = match cs with
+    | Nil -> ()
+    | Cons c rest -> match find_result tail i used c with
+      | None -> ()
+      | Some (j, st, b) -> match match_calls tail i (Cons j used) rest with
+        | None -> ()
+        | Some q -> match_calls_app tail extra i rest (Cons j used) q
+        end
+      end
+    end
+
+  let rec lemma msg_prefix_app (a b c: list message)
+    requires { msg_prefix b c }
+    ensures { msg_prefix (a ++ b) (a ++ c) }
+    variant { a }
+  = match a with
+    | Nil -> ()
+    | Cons _ r -> msg_prefix_app r b c
+    end
+
+  let rec lemma project_go_prefix (tail extra l: list (int, entry)) (used: list int)
+    ensures { msg_prefix (project_go tail l used)
+      (project_go (tail ++ extra) (l ++ extra) used) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons (i, e) rest -> match e with
+      | Said _ _ _ -> project_go_prefix tail extra rest used
+      | Fold _ -> project_go_prefix tail extra rest used
+      | Result _ _ _ _ -> project_go_prefix tail extra rest used
+      | Admin _ -> project_go_prefix tail extra rest used
+      | Turn t cs -> match match_calls tail i used cs with
+        | None -> ()
+        | Some (tool, used') ->
+          match_calls_app tail extra i cs used (tool, used');
+          assert { project_go tail (Cons (i, Turn t cs) rest) used =
+            Cons { m_role = Assistant; m_parts = Cons (Text t) (calls_parts cs) }
+              ((if tool = Nil then Nil else Cons { m_role = Tool; m_parts = tool } Nil)
+                ++ project_go tail rest used') };
+          assert { project_go (tail ++ extra) (Cons (i, Turn t cs) (rest ++ extra)) used =
+            Cons { m_role = Assistant; m_parts = Cons (Text t) (calls_parts cs) }
+              ((if tool = Nil then Nil else Cons { m_role = Tool; m_parts = tool } Nil)
+                ++ project_go (tail ++ extra) (rest ++ extra) used') };
+          project_go_prefix tail extra rest used'
+        end
+      end
+    end
+
+  let lemma project_prefix_lem (es: list entry) (e: entry)
+    requires { forall t. e <> Fold t }
+    ensures { msg_prefix (project es) (project (es ++ Cons e Nil)) }
+  = let extra = Cons (length (projected es), e) Nil in
+    projected_snoc es e;
+    assert { projected (es ++ Cons e Nil) = projected es ++ Cons e Nil };
+    assert { indexed (projected (es ++ Cons e Nil)) 0
+      = indexed (projected es) 0 ++ extra };
+    project_go_prefix (indexed (projected es) 0) extra (indexed (projected es) 0) Nil
+
+end

@@ -1,6 +1,6 @@
 # log10
 
-An agent harness in Rust: a pure kernel decides what a model may do, a host runs the model and the tools, and OS cells confine the tools. The log is append-only and hash-chained; permissions are single-use grants, and the safety invariants are modelled in Lean 4 (`spec/lean`).
+An agent harness in Rust: a pure kernel decides what a model may do, a host runs the model and the tools, and OS cells confine the tools. The log is append-only and hash-chained; permissions are single-use grants, and the safety invariants are modelled in Why3 (`spec/why3/model`).
 
 Design: [spec/design.md](spec/design.md). Work units and status: [spec/workplan.md](spec/workplan.md).
 
@@ -32,7 +32,7 @@ log10 --help
 log10 exec "task text"
 ```
 
-The provider is chosen by `LOG10_PROVIDER`, `LOG10_BASE_URL`, `LOG10_MODEL` and `LOG10_API_KEY_ENV` (the name of the variable that holds the key). They can also live in `config.json` in the home (`%LOCALAPPDATA%\log10-agent`, or `$XDG_DATA_HOME/log10-agent`), where `"key": "id"` names a key file `keys/id`; the variables override the file.
+The provider is chosen by `LOG10_PROVIDER`, `LOG10_BASE_URL`, `LOG10_MODEL` and `LOG10_API_KEY_ENV` (the name of the variable that holds the key). They can also live in `config.json` in the home (`%LOCALAPPDATA%\log10`, or `$XDG_DATA_HOME/log10`), where `"key": "id"` names a key file `keys/id`; the variables override the file.
 
 ## Use as a library
 

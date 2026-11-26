@@ -204,8 +204,8 @@ fn answers_by(h: &Host<FsStore, Scripted>) -> Vec<By> {
     h.entries(&sid())
         .unwrap()
         .into_iter()
-        .filter_map(|e| match e {
-            Entry::Admin(Admin::Answer { by, .. }) => Some(by),
+        .filter_map(|e| match e.admin() {
+            Some(Admin::Answer { by, .. }) => Some(by.clone()),
             _ => None,
         })
         .collect()
@@ -394,7 +394,7 @@ async fn a_human_answer_is_logged_and_a_session_answer_holds() {
         .entries(&sid())
         .unwrap()
         .into_iter()
-        .filter(|e| matches!(e, Entry::Admin(Admin::Answer { .. })))
+        .filter(|e| matches!(e.admin(), Some(Admin::Answer { .. })))
         .count();
     assert_eq!(answers, 2);
     // A new host rebuilds the session answers from the log alone: no card, no approver.
@@ -813,7 +813,7 @@ fn no_tool_names_in_host_production_code() {
     let mut hits = Vec::new();
     for p in all {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        if ["tests.rs", "testutil.rs", "nested_tests.rs"].contains(&name.as_str()) {
+        if name.ends_with("tests.rs") || name == "testutil.rs" {
             continue;
         }
         let text = std::fs::read_to_string(&p).unwrap();
@@ -928,8 +928,8 @@ async fn reviewer_answers_an_outside_call_once_and_adds_no_rule() {
         .entries(&sid())
         .unwrap()
         .iter()
-        .filter_map(|e| match e {
-            Entry::Admin(Admin::Answer { by, scope, .. }) => Some((by.clone(), *scope)),
+        .filter_map(|e| match e.admin() {
+            Some(Admin::Answer { by, scope, .. }) => Some((by.clone(), *scope)),
             _ => None,
         })
         .collect();
@@ -1028,7 +1028,7 @@ async fn the_reviewer_sees_what_the_person_said_and_the_call_never_results_or_mo
     // Its round is charged to the session, so to the run.
     let charged =
         h.entries(&sid()).unwrap().iter().any(
-            |e| matches!(e, Entry::Admin(Admin::Charge { by, .. }) if by.starts_with("reviewer")),
+            |e| matches!(e.admin(), Some(Admin::Charge { by, .. }) if by.starts_with("reviewer")),
         );
     assert!(charged);
     assert!(matches!(answers_by(&h).as_slice(), [By::Reviewer { .. }]));
@@ -1134,14 +1134,14 @@ async fn a_failure_card_goes_when_the_person_speaks_or_dismisses_it() {
     let failed = Ok(TurnEnd::Failed {
         message: "model: 500".into(),
     });
-    h.after_turn(&sid(), &failed);
+    h.after_turn(&sid(), &failed).await;
     let cards = h.cards();
     assert!(
         matches!(&cards[..], [c] if matches!(&c.kind, log10_proto::CardKind::Failure { what, .. } if what == "model: 500"))
     );
     h.run(&sid(), hi(&o)).await.unwrap();
     assert!(h.cards().is_empty(), "speaking clears it");
-    h.after_turn(&sid(), &failed);
+    h.after_turn(&sid(), &failed).await;
     let r = h.cards()[0].request.clone();
     h.answer(
         &o,
@@ -1623,6 +1623,11 @@ impl Tool for OpTool {
     fn exposure(&self) -> log10_proto::Exposure {
         self.exposure
     }
+
+    /// `lazy` stands for a skill: its result is instructions for the model.
+    fn prompts(&self) -> bool {
+        self.spec.name == "lazy"
+    }
 }
 
 impl Extension for Ops {
@@ -1729,6 +1734,39 @@ async fn a_bare_slash_runs_as_the_operator_through_the_gate() {
     );
 }
 
+/// A bare `/skill` starts the work at once: its body enters the log and the model's turn runs,
+/// with the rest of the line as the person's words (not a usage error for a no-argument tool).
+#[tokio::test(flavor = "current_thread")]
+async fn a_bare_slash_skill_runs_the_model_on_its_body() {
+    let w = World::new("skill");
+    let model = Rc::new(Scripted::new(vec![]));
+    let h = ops_host(&w, Rc::clone(&model));
+    let o = op();
+    h.start(&o, sid(), w.start(None, None, Front::Interactive))
+        .await
+        .unwrap();
+    assert_eq!(say(&h, &o, "/lazy crates/x").await, TurnEnd::Done);
+    assert_eq!(
+        model.requests.borrow().len(),
+        1,
+        "the skill went to the model"
+    );
+    let texts: Vec<String> = h
+        .entries(&sid())
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e {
+            Entry::Said { parts, .. } => match &parts[0] {
+                Part::Text(t) => Some(t.clone()),
+                Part::Attachment { .. } => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "/lazy crates/x"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "lazy ran"), "{texts:?}");
+}
+
 /// E3: `/name` inside a sentence loads that deferred tool (logged), and goes to the model.
 #[tokio::test(flavor = "current_thread")]
 async fn a_slash_name_in_a_sentence_loads_the_tool() {
@@ -1744,13 +1782,56 @@ async fn a_slash_name_in_a_sentence_loads_the_tool() {
         .entries(&sid())
         .unwrap()
         .into_iter()
-        .filter_map(|e| match e {
-            Entry::Admin(Admin::Loaded { tools }) => Some(tools),
+        .filter_map(|e| match e.admin() {
+            Some(Admin::Loaded { tools }) => Some(tools.clone()),
             _ => None,
         })
         .collect();
     assert_eq!(loaded, [["lazy".to_owned()]]);
     assert_eq!(model.requests.borrow().len(), 1);
+}
+
+/// `/goal`: the goal is logged, rides last in every request (not in the log's projection), and
+/// clearing it takes it out.
+#[tokio::test(flavor = "current_thread")]
+async fn a_goal_is_shown_to_the_model_until_cleared() {
+    use crate::tool::Control;
+    let w = World::new("goal");
+    let model = Rc::new(Scripted::new(vec![]));
+    let h = ops_host(&w, Rc::clone(&model));
+    let o = op();
+    h.start(&o, sid(), w.start(None, None, Front::Interactive))
+        .await
+        .unwrap();
+    let ctl = crate::host::front::Ctl(&h);
+    ctl.set_goal(&o, &sid(), Some("ship v2")).await.unwrap();
+    ctl.set_goal(&o, &sid(), Some("ship v2")).await.unwrap();
+    assert_eq!(ctl.goal(&sid()).await.unwrap().as_deref(), Some("ship v2"));
+    let goals = h
+        .entries(&sid())
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e.admin(), Some(Admin::Goal { .. })))
+        .count();
+    assert_eq!(goals, 1, "an unchanged goal is not logged again");
+    say(&h, &o, "hello").await;
+    let last_text = |n: usize| {
+        let reqs = model.requests.borrow();
+        let m = reqs[n].messages.last().unwrap().clone();
+        match &m.parts[0] {
+            log10_kernel::project::Part::Text(t) => t.clone(),
+            _ => String::new(),
+        }
+    };
+    assert!(
+        last_text(0).starts_with("<goal>ship v2</goal>"),
+        "{}",
+        last_text(0)
+    );
+    ctl.set_goal(&o, &sid(), None).await.unwrap();
+    assert_eq!(ctl.goal(&sid()).await.unwrap(), None);
+    say(&h, &o, "again").await;
+    assert_eq!(last_text(1), "again");
 }
 
 /// E3: a branch is a copy of the log up to where it forked, so it carries the labels of that
@@ -1787,8 +1868,8 @@ async fn a_branch_inherits_the_labels_of_the_fork_point() {
     assert!(Labels::of(&["external"]).is_subset(&labels_of(late.clone()).await));
     let e = store.read(&early, Seq(0)).await.unwrap();
     assert!(matches!(
-        e.last(),
-        Some(Entry::Admin(Admin::Fork { parent: p, at })) if *p == parent && *at == Seq(2)
+        e.last().and_then(Entry::admin),
+        Some(Admin::Fork { parent: p, at }) if *p == parent && *at == Seq(2)
     ));
     assert_eq!(
         store.header(&early).await.unwrap().unwrap().parent,
@@ -2020,4 +2101,120 @@ async fn a_call_cut_at_the_output_limit_gets_a_result_and_the_turn_goes_on() {
     assert_eq!(w.gauge.max.get(), 0, "nothing ran");
     let last = format!("{:?}", model.requests.borrow()[2].messages.last());
     assert!(last.contains("cut at the output limit"), "{last}");
+}
+
+/// A stream that breaks midway (idle timeout) is retried as a whole; the broken half is never
+/// logged and the turn ends with the retried answer.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stream_broken_midway_is_retried_whole() {
+    let w = World::new("broken-stream");
+    let model = Rc::new(Scripted::new(vec![text("whole")]));
+    model.broken.set(1);
+    let no_wait: crate::model::Sleep = Rc::new(|_| Box::pin(async {}));
+    let h = w.host_rc(Rc::clone(&model)).with_sleep(no_wait);
+    let o = op();
+    h.start(
+        &o,
+        sid(),
+        w.start(Some(Mode::Full), None, Front::Interactive),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.run(&sid(), hi(&o)).await.unwrap(), TurnEnd::Done);
+    let log = format!("{:?}", h.entries(&sid()).unwrap());
+    assert!(log.contains("whole") && !log.contains("half"), "{log}");
+}
+
+/// S2: an answer cut again after the one "continue" note fails the turn; it never ends as done.
+#[tokio::test(flavor = "current_thread")]
+async fn an_answer_cut_twice_fails_the_turn() {
+    use crate::model::{Event as Ev, Stop};
+    let w = World::new("cut-twice");
+    let model = Rc::new(Scripted::new(vec![
+        vec![Ev::Text("half".into()), Ev::Stop(Stop::MaxTokens)],
+        vec![Ev::Text("more".into()), Ev::Stop(Stop::MaxTokens)],
+    ]));
+    let h = w.host_rc(Rc::clone(&model));
+    let o = op();
+    h.start(
+        &o,
+        sid(),
+        w.start(Some(Mode::Full), None, Front::Interactive),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        h.run(&sid(), hi(&o)).await.unwrap(),
+        TurnEnd::Failed { .. }
+    ));
+    assert_eq!(model.requests.borrow().len(), 2);
+}
+
+/// §3.3: a session carrying a restricted label (`private`) can only talk to or switch to a model
+/// whose `models.toml` entry explicitly lists that label in `labels`.
+#[tokio::test(flavor = "current_thread")]
+async fn restricted_label_requires_model_declaration_in_models_toml() {
+    let w = World::new("model-labels");
+    let model = Rc::new(Scripted::new(vec![text("ok")]));
+    let h = bare_host(&w, Rc::clone(&model), vec![role("s", &[])]);
+    let o = op();
+    let s = w.start_in(None, None, Front::Interactive, Rc::new(crate::cell::NoCell));
+    h.start(&o, sid(), s).await.unwrap();
+
+    // Inject a `private`-labelled message into the session log.
+    let err = h
+        .run(
+            &sid(),
+            Some(Input::System {
+                from: "test".into(),
+                parts: vec![Part::Text("secret".into())],
+                labels: Labels::of(&[log10_proto::PRIVATE]),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::Refused(ref m) if m.contains("models.toml labels")),
+        "{err:?}"
+    );
+    assert!(
+        model.requests.borrow().is_empty(),
+        "must refuse before calling model"
+    );
+
+    // Switching to another unapproved model on this labelled context is also refused.
+    let sw = h.switch_model(&sid(), "other").await.unwrap_err();
+    assert!(
+        matches!(sw, crate::Error::Refused(ref m) if m.contains("models.toml labels")),
+        "{sw:?}"
+    );
+
+    // Declaring `labels = ["private"]` for `safe` in home/models.toml allows switching & running on private context.
+    std::fs::create_dir_all(w.home()).unwrap();
+    std::fs::write(
+        w.home().join("models.toml"),
+        "[models.safe]\nlabels = [\"private\"]\n",
+    )
+    .unwrap();
+    let h2 = bare_host(&w, Rc::clone(&model), vec![role("s", &[])]);
+    let s2 = w.start_in(None, None, Front::Interactive, Rc::new(crate::cell::NoCell));
+    h2.start(&o, SessionId("safe-sess".into()), s2)
+        .await
+        .unwrap();
+    h2.switch_model(&SessionId("safe-sess".into()), "safe")
+        .await
+        .unwrap();
+    assert_eq!(
+        h2.run(
+            &SessionId("safe-sess".into()),
+            Some(Input::System {
+                from: "test".into(),
+                parts: vec![Part::Text("secret".into())],
+                labels: Labels::of(&[log10_proto::PRIVATE]),
+            }),
+        )
+        .await
+        .unwrap(),
+        TurnEnd::Done
+    );
 }

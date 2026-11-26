@@ -82,8 +82,9 @@ async fn connect(
         home,
         std::env::current_dir().map_err(|e| e.to_string())?,
     );
-    let cells: log10_ext::agents::Cells = Rc::new(|ws: &Path| {
-        crate::exec::launch_executor(ws).map_or_else(
+    let home_dir = home.to_path_buf();
+    let cells: log10_ext::agents::Cells = Rc::new(move |ws: &Path| {
+        crate::exec::launch_executor(&home_dir, ws).map_or_else(
             |_| Rc::new(log10_host::cell::NoCell) as Rc<dyn log10_host::cell::Cell>,
             |l| l.cell,
         )
@@ -193,10 +194,15 @@ async fn pager(guard: &Guard, keys: &mut EventStream, pal: &Palette, text: &str)
         return;
     }
     let mut top = 0usize;
+    let mut wrapped: Option<(usize, Vec<Vec<md::Cell>>)> = None;
     loop {
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
         let (w, h) = (usize::from(w), usize::from(h));
-        let (rows, t) = screen::page(text, w, h, top);
+        if wrapped.as_ref().is_none_or(|(cw, _)| *cw != w) {
+            wrapped = Some((w, screen::wrap_page(text, w)));
+        }
+        let all = wrapped.as_ref().map_or(&[][..], |(_, v)| v.as_slice());
+        let (rows, t) = screen::page_from(all, h, top);
         top = t;
         if screen::draw_page(&mut std::io::BufWriter::new(stdout().lock()), &rows, pal).is_err() {
             break;
@@ -333,7 +339,7 @@ async fn session(home: PathBuf, ws: PathBuf, seal: &'static Seal) -> Result<i32,
                 }
                 _ => { broken = true; app.quit = Some(1); }
             },
-            line = lines.recv(), if !inline && !eof && app.session.is_some() => match line {
+            line = lines.recv(), if !inline && !eof => match line {
                 Some(l) => app.on_line(&l, now),
                 None => eof = true,
             },
@@ -354,13 +360,10 @@ async fn session(home: PathBuf, ws: PathBuf, seal: &'static Seal) -> Result<i32,
             () = until(save.due()) => { save.clear(); app.flush_draft(); }
             () = until(app.stuck_due()) => app.unstick(Instant::now()),
         }
-        // Input ended: leave once the turn is over, or at once when a card waits (nobody can
-        // answer it any more; our own Host's turn is cancelled on the way out).
-        if eof
-            && (!app.running || app.head_card().is_some())
-            && app.out.is_empty()
-            && app.quit.is_none()
-        {
+        // Input ended: nobody can read further output or answer a card, and an attached Host's
+        // turn would keep this process parked until its own timeouts — leave now (a turn still
+        // running on an in-process Host is cancelled by `Own`'s drop on the way out).
+        if eof && app.quit.is_none() {
             app.quit = Some(0);
         }
         for eff in std::mem::take(&mut app.effects) {

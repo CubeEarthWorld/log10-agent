@@ -7,7 +7,6 @@ use super::{Front, Host, Input, Live, Start, root_mandate};
 use crate::cell::Cell;
 use crate::error::Error;
 use crate::model::Model;
-use crate::store::Header;
 use crate::store::Store;
 use log10_proto::{
     Admin, Call, CallId, Change, Entry, Json, Mandate, Outcome, RoleName, Run, RunId, Seq,
@@ -19,13 +18,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 /// A plan's tasks as its parent's log names them: (child session, name, after, tier).
-fn spawns(parent: &Live) -> Vec<(SessionId, String, Vec<String>, Tier)> {
-    parent
-        .entries
-        .borrow()
+pub(super) fn spawns(parent: &Live) -> Vec<(SessionId, String, Vec<String>, Tier)> {
+    spawns_in(&parent.entries.borrow())
+}
+
+/// [`spawns`] of a log that is not open (read from the store).
+pub(super) fn spawns_in(entries: &[Entry]) -> Vec<(SessionId, String, Vec<String>, Tier)> {
+    entries
         .iter()
-        .filter_map(|e| match e {
-            Entry::Admin(Admin::Spawn {
+        .filter_map(|e| match e.admin() {
+            Some(Admin::Spawn {
                 session,
                 name,
                 after,
@@ -61,12 +63,17 @@ fn depth<'a>(
 
 /// The mandate `parent` logged for `child`, if it spawned it.
 fn spawned(parent: &Live, child: &SessionId) -> Option<Mandate> {
-    parent.entries.borrow().iter().rev().find_map(|e| match e {
-        Entry::Admin(Admin::Spawn {
-            session, mandate, ..
-        }) if session == child => Some(Mandate::clone(mandate)),
-        _ => None,
-    })
+    parent
+        .entries
+        .borrow()
+        .iter()
+        .rev()
+        .find_map(|e| match e.admin() {
+            Some(Admin::Spawn {
+                session, mandate, ..
+            }) if session == child => Some(Mandate::clone(mandate)),
+            _ => None,
+        })
 }
 
 /// The task's tier, and the model, effort and connection its parent chose for it.
@@ -78,8 +85,8 @@ fn spawned_choice(parent: &Live, child: &SessionId) -> Choice {
         .borrow()
         .iter()
         .rev()
-        .find_map(|e| match e {
-            Entry::Admin(Admin::Spawn {
+        .find_map(|e| match e.admin() {
+            Some(Admin::Spawn {
                 session,
                 tier,
                 model,
@@ -99,7 +106,7 @@ pub const BUDGET_SPENT: &str = "stopped: the task's budget";
 
 /// Bounds the walk to the root (a log can only name a parent that spawned it, so a cycle needs a
 /// forged store; this keeps even that finite).
-const DEPTH_MAX: usize = 64;
+pub(super) const DEPTH_MAX: usize = 64;
 
 impl<S: Store, M: Model> Host<S, M> {
     /// The fleet topic (§3.7): the plans of this Host's sessions, a fold of their logs (a task
@@ -144,13 +151,7 @@ impl<S: Store, M: Model> Host<S, M> {
             .and_then(|c| c.config().ok())
             .map(|c| c.model)
             .unwrap_or_default();
-        let h = child.map(|c| {
-            let mut h = Header::new(session.clone());
-            for e in c.entries.borrow().iter() {
-                h.apply(e);
-            }
-            h
-        });
+        let h = child.as_ref().map(|c| c.header.borrow());
         let elapsed_ms = self.clocks.borrow().get(session).map_or(0, |(t, end)| {
             end.unwrap_or_else(|| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX))
         });
@@ -240,31 +241,18 @@ impl<S: Store, M: Model> Host<S, M> {
         self.model.providers()
     }
 
-    /// Why `live` may not go on: its mandate's tokens or cost are spent (a root has no limit).
+    /// Why `live` may not go on: its mandate's tokens are spent (a root has no limit). Cost is
+    /// shown (the `Stats` topic), never a limit (owner, 2026-11-24).
     pub(super) fn over_budget(&self, live: &Live) -> Result<Option<String>, Error> {
         let b = self.mandate_of(live)?.budget;
-        if b.tokens == u64::MAX && b.cost_micros == u64::MAX {
-            return Ok(None);
-        }
-        let mut h = Header::new(live.id.clone());
-        for e in live.entries.borrow().iter() {
-            h.apply(e);
-        }
+        let h = live.header.borrow();
         let tokens = h.usage.input.saturating_add(h.usage.output);
-        Ok(if tokens > b.tokens {
-            Some(format!(
+        Ok((tokens > b.tokens).then(|| {
+            format!(
                 "{BUDGET_SPENT} of {} tokens is spent ({tokens} used)",
                 b.tokens
-            ))
-        } else if h.usage.cost_micros > b.cost_micros {
-            Some(format!(
-                "{BUDGET_SPENT} of ${:.4} is spent (${:.4} used)",
-                b.cost_micros as f64 / 1e6,
-                h.usage.cost_micros as f64 / 1e6
-            ))
-        } else {
-            None
-        })
+            )
+        }))
     }
 
     /// Tells the fleet topic how `child` of `parent` stands now.
@@ -275,15 +263,20 @@ impl<S: Store, M: Model> Host<S, M> {
         }
     }
 
-    /// The live parent of a live child. A branch at 0 also starts with a Fork, but nobody
-    /// spawned it, so it is a root.
-    fn parent_live(&self, live: &Live) -> Option<Rc<Live>> {
-        let parent = match live.entries.borrow().first() {
-            Some(Entry::Admin(Admin::Fork { parent, at: Seq(0) })) => parent.clone(),
+    /// The live parent and Spawn mandate of a live child. A branch at 0 also starts with a Fork,
+    /// but nobody spawned it, so it is a root.
+    fn parent_spawn(&self, live: &Live) -> Option<(Rc<Live>, Mandate)> {
+        let parent = match live.entries.borrow().first().and_then(Entry::admin) {
+            Some(Admin::Fork { parent, at: Seq(0) }) => parent.clone(),
             _ => return None,
         };
         let p = self.get(&parent).ok()?;
-        spawned(&p, &live.id).is_some().then_some(p)
+        let m = spawned(&p, &live.id)?;
+        Some((p, m))
+    }
+
+    pub(super) fn parent_live(&self, live: &Live) -> Option<Rc<Live>> {
+        self.parent_spawn(live).map(|(p, _)| p)
     }
 
     pub(super) fn root_live(&self, live: &Live) -> Result<Rc<Live>, Error> {
@@ -302,9 +295,8 @@ impl<S: Store, M: Model> Host<S, M> {
 
     /// A root's mandate is its mode over the whole workspace; a child's is its Spawn.
     pub(super) fn mandate_of(&self, live: &Live) -> Result<Mandate, Error> {
-        match self.parent_live(live) {
-            Some(p) => spawned(&p, &live.id)
-                .ok_or_else(|| Error::Corrupt(format!("no spawn for {}", live.id.0))),
+        match self.parent_spawn(live) {
+            Some((_, m)) => Ok(m),
             None => Ok(root_mandate(live.config()?.mode)),
         }
     }
@@ -413,7 +405,7 @@ impl<S: Store, M: Model> Host<S, M> {
             Admin::Spawn { session, .. } => Some(session.clone()),
             _ => None,
         };
-        self.push(&live, Entry::Admin(a)).await?;
+        self.push(&live, Entry::Admin(Box::new(a))).await?;
         match spawn {
             Some(child) => self.publish_task(&live, &child),
             None => {
@@ -481,10 +473,10 @@ impl<S: Store, M: Model> Host<S, M> {
         if self.is_running(&id) {
             return Ok(());
         }
-        let fork = Entry::Admin(Admin::Fork {
+        let fork = Entry::Admin(Box::new(Admin::Fork {
             parent: parent.clone(),
             at: Seq(0),
-        });
+        }));
         match self.store.read(&id, Seq(0)).await?.first() {
             None => {
                 self.store.append(&id, &fork).await?;

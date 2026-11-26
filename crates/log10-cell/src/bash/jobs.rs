@@ -253,8 +253,22 @@ impl Tools {
             .map_err(io)?;
         let mut b = Vec::new();
         f.take(TAIL as u64).read_to_end(&mut b).await.map_err(io)?;
+        let failed = match state.as_str() {
+            "running" => None,
+            "exit 0" => Some(false),
+            _ => Some(true),
+        };
+        let note = self
+            .procs
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|j| j.id == id)
+            .and_then(|e| e.guard.memory_note(&self.procs, failed, &b))
+            .map_or_else(String::new, |n| format!("{n}\n"));
         Ok(Output::text(format!(
-            "[job {id} {state}; {len} bytes; full output: {}]\n{}{}",
+            "[job {id} {state}; {len} bytes; full output: {}]\n{note}{}{}",
             self.rel(&file),
             if cut {
                 format!("{}\n", self.cap_note())

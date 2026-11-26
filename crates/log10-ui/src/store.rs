@@ -59,6 +59,11 @@ impl Slot {
                 self.ended = None;
                 Effect::Changed(topic.clone())
             }
+            // The streamed attempt broke off and is asked again: what it showed is void.
+            Event::PartialReset { .. } => {
+                self.partial.clear();
+                Effect::Changed(topic.clone())
+            }
             Event::TurnDone { outcome, .. } => {
                 self.partial.clear();
                 self.ended = Some(outcome);
@@ -105,6 +110,7 @@ impl Slot {
                 }
             }
             (Some(State::Settings(s)), Change::Settings(v)) => *s = v,
+            (Some(State::Stats(s)), Change::Stats(v)) => *s = v,
             _ => return false,
         }
         true
@@ -129,9 +135,9 @@ pub fn topic_of(ev: &Event) -> Option<Topic> {
         Event::Snapshot { topic, .. } | Event::Delta { topic, .. } | Event::Lagged { topic } => {
             Some(topic.clone())
         }
-        Event::Partial { session, .. } | Event::TurnDone { session, .. } => {
-            Some(Topic::Session(session.clone()))
-        }
+        Event::Partial { session, .. }
+        | Event::PartialReset { session }
+        | Event::TurnDone { session, .. } => Some(Topic::Session(session.clone())),
         Event::Reply { .. } | Event::Groups { .. } => None,
     }
 }
@@ -139,7 +145,7 @@ pub fn topic_of(ev: &Event) -> Option<Topic> {
 /// The session a topic shows, if it is a per-session topic.
 pub fn session_of(topic: &Topic) -> Option<&SessionId> {
     match topic {
-        Topic::Session(s) | Topic::Tools(s) => Some(s),
+        Topic::Session(s) | Topic::Tools(s) | Topic::Stats(s) => Some(s),
         _ => None,
     }
 }
@@ -320,5 +326,22 @@ mod tests {
             },
         );
         assert!(s.partial.is_empty());
+    }
+
+    /// A stream that broke and is asked again: what it showed goes, the retry starts afresh.
+    #[test]
+    fn a_partial_reset_drops_the_broken_attempt() {
+        let t = Topic::Session(sid());
+        let mut s = Slot::default();
+        let part = |text: &str| Event::Partial {
+            session: sid(),
+            text: text.into(),
+        };
+        s.apply(&t, part("half"));
+        let e = s.apply(&t, Event::PartialReset { session: sid() });
+        assert_eq!(e, Effect::Changed(t.clone()));
+        s.apply(&t, part("whole"));
+        assert_eq!(s.partial, "whole");
+        assert_eq!(topic_of(&Event::PartialReset { session: sid() }), Some(t));
     }
 }

@@ -186,7 +186,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     G: Gate + ?Sized,
 {
-    let (head, early) = read_head(&mut s).await?;
+    let (head, early) = tokio::time::timeout(DIAL, read_head(&mut s))
+        .await
+        .map_err(|_| "timed out reading request head".to_owned())??;
     let Some((host, port)) = target(&head) else {
         return answer(&mut s, "405 Method Not Allowed", "only CONNECT host:port").await;
     };
@@ -371,7 +373,6 @@ mod tests {
                     rules: Vec::new(),
                     budget: log10_proto::Budget {
                         tokens: u64::MAX,
-                        cost_micros: u64::MAX,
                         deadline_ms: None,
                         agents: u32::MAX,
                         concurrency: u32::MAX,
@@ -681,7 +682,6 @@ mod tests {
                         rules: Vec::new(),
                         budget: log10_proto::Budget {
                             tokens: u64::MAX,
-                            cost_micros: u64::MAX,
                             deadline_ms: None,
                             agents: u32::MAX,
                             concurrency: u32::MAX,

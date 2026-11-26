@@ -59,6 +59,8 @@ struct Rec {
     len: u64,
     bytes: Option<Vec<u8>>,
     link: Option<PathBuf>,
+    /// Unix permission bits (git runs only an executable hook); 0 elsewhere.
+    mode: u32,
     unknown: bool,
 }
 
@@ -67,6 +69,7 @@ impl Rec {
         self.hash == o.hash
             && self.len == o.len
             && self.link == o.link
+            && self.mode == o.mode
             && match (&self.bytes, &o.bytes) {
                 (Some(a), Some(b)) => a == b,
                 _ => true,
@@ -92,17 +95,19 @@ struct State {
 #[derive(Debug, Clone)]
 pub struct GitGuard(State);
 
-fn record(p: &Path, out: &mut Files) {
-    let Ok(m) = std::fs::symlink_metadata(p) else {
-        return;
-    };
+fn record_meta(p: &Path, m: &std::fs::Metadata, out: &mut Files) {
     let unknown = || Rec {
         hash: [0; 32],
         len: 0,
         bytes: None,
         link: None,
+        mode: 0,
         unknown: true,
     };
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777;
+    #[cfg(not(unix))]
+    let mode = 0;
     let rec = if m.file_type().is_symlink() {
         Rec {
             link: Some(std::fs::read_link(p).unwrap_or_default()),
@@ -116,6 +121,7 @@ fn record(p: &Path, out: &mut Files) {
                 len: b.len() as u64,
                 bytes: (b.len() as u64 <= KEEP_BYTES).then_some(b),
                 link: None,
+                mode,
                 unknown: false,
             },
             Err(_) => unknown(),
@@ -126,19 +132,35 @@ fn record(p: &Path, out: &mut Files) {
     out.insert(p.to_owned(), rec);
 }
 
+fn record(p: &Path, out: &mut Files) {
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return;
+    };
+    record_meta(p, &m, out);
+}
+
 fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
 
-fn children(p: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(p)
-        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
-        .unwrap_or_default()
+fn dir_entries(p: &Path) -> Vec<(PathBuf, bool)> {
+    let Ok(rd) = std::fs::read_dir(p) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| {
+        let e = e.ok()?;
+        let is_dir = e
+            .file_type()
+            .ok()
+            .is_some_and(|ft| ft.is_dir() && !ft.is_symlink());
+        Some((e.path(), is_dir))
+    })
+    .collect()
 }
 
 fn walk(dir: &Path, depth: u8, out: &mut Files) {
-    for p in children(dir) {
-        if is_real_dir(&p) {
+    for (p, is_dir) in dir_entries(dir) {
+        if is_dir {
             if depth < MAX_DEPTH {
                 walk(&p, depth + 1, out);
             }
@@ -151,8 +173,8 @@ fn walk(dir: &Path, depth: u8, out: &mut Files) {
 /// Git directories below `dir` (`modules`, `worktrees`): a directory with `HEAD` is one, any
 /// other is a grouping directory (a submodule named `a/b`).
 fn scan_children(dir: &Path, depth: u8, st: &mut State) {
-    for c in children(dir) {
-        if !is_real_dir(&c) {
+    for (c, is_dir) in dir_entries(dir) {
+        if !is_dir {
             record(&c, &mut st.files);
         } else if c.join("HEAD").is_file() {
             scan(&c, depth + 1, st);
@@ -182,23 +204,29 @@ fn scan(dir: &Path, depth: u8, st: &mut State) {
 
 /// `config` and `hooks/**` of every repository nested below `dir`.
 fn find_nested(dir: &Path, depth: u8, budget: &mut u32, out: &mut Files) {
-    for c in children(dir) {
+    for (c, is_dir) in dir_entries(dir) {
         if *budget == 0 {
             return;
         }
         *budget -= 1;
+        if !is_dir {
+            continue;
+        }
         let name = c.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !is_real_dir(&c) || [".git", "node_modules", "target"].contains(&name) {
+        if [".git", "node_modules", "target"].contains(&name) {
             continue;
         }
         let dot = c.join(".git");
-        if is_real_dir(&dot) {
-            record(&dot.join("config"), out);
-            if is_real_dir(&dot.join("hooks")) {
-                walk(&dot.join("hooks"), 0, out);
+        if let Ok(m) = std::fs::symlink_metadata(&dot) {
+            if m.is_dir() {
+                record(&dot.join("config"), out);
+                let hooks = dot.join("hooks");
+                if is_real_dir(&hooks) {
+                    walk(&hooks, 0, out);
+                }
+            } else {
+                record_meta(&dot, &m, out);
             }
-        } else {
-            record(&dot, out);
         }
         if depth < NEST_DEPTH {
             find_nested(&c, depth + 1, budget, out);
@@ -209,9 +237,11 @@ fn find_nested(dir: &Path, depth: u8, budget: &mut u32, out: &mut Files) {
 /// The current state. With `prev`, only the directories it recorded (and `root/.git`) are scanned;
 /// without it (a snapshot), a `.git` file's `gitdir:` is followed: to that directory and, when it
 /// lies inside the common dir it names, to the common dir.
-fn read_state(root: &Path, prev: Option<&State>) -> State {
+fn read_state(root: &Path, prev: Option<&State>, include_nested: bool) -> State {
     let mut st = State::default();
-    find_nested(root, 0, &mut { NEST_BUDGET }, &mut st.nested);
+    if include_nested {
+        find_nested(root, 0, &mut { NEST_BUDGET }, &mut st.nested);
+    }
     let dot = root.join(".git");
     let Ok(m) = std::fs::symlink_metadata(&dot) else {
         return st;
@@ -263,7 +293,7 @@ fn gitdir_tops(root: &Path, dot: &Path) -> Vec<PathBuf> {
 
 /// Records the git-executed files of the repository at `root`.
 pub fn snapshot(root: &Path) -> GitGuard {
-    GitGuard(read_state(root, None))
+    GitGuard(read_state(root, None, true))
 }
 
 /// `git` for the host's own use in `root` (design §3.4): hooks and fsmonitor off, no optional
@@ -304,9 +334,8 @@ fn diff(old: &Files, new: &Files, nested: bool, out: &mut Vec<Change>) {
 }
 
 impl GitGuard {
-    /// What differs from the snapshot. A `.git` that did not exist then is one `Added` entry.
-    pub fn check(&self, root: &Path) -> Vec<Change> {
-        let now = read_state(root, Some(&self.0));
+    fn check_inner(&self, root: &Path, include_nested: bool) -> Vec<Change> {
+        let now = read_state(root, Some(&self.0), include_nested);
         let mut out = Vec::new();
         if self.0.present {
             diff(&self.0.files, &now.files, false, &mut out);
@@ -317,8 +346,15 @@ impl GitGuard {
                 nested: false,
             });
         }
-        diff(&self.0.nested, &now.nested, true, &mut out);
+        if include_nested {
+            diff(&self.0.nested, &now.nested, true, &mut out);
+        }
         out
+    }
+
+    /// What differs from the snapshot. A `.git` that did not exist then is one `Added` entry.
+    pub fn check(&self, root: &Path) -> Vec<Change> {
+        self.check_inner(root, true)
     }
 
     /// Puts the recorded files back and deletes files added inside the recorded directories;
@@ -334,7 +370,7 @@ impl GitGuard {
         }
         let (mut done, mut errs) = (Vec::new(), Vec::new());
         let dot = root.join(".git");
-        for c in self.check(root) {
+        for c in self.check_inner(root, false) {
             if c.nested || c.kind == ChangeKind::Unknown {
                 continue;
             }
@@ -410,7 +446,13 @@ impl GitGuard {
             (Some(t), _) => std::os::unix::fs::symlink(t, p).map_err(e),
             #[cfg(not(unix))]
             (Some(_), _) => Err("cannot recreate a link here".into()),
-            (None, Some(b)) => std::fs::write(p, b).map_err(e),
+            (None, Some(b)) => {
+                std::fs::write(p, b).map_err(e)?;
+                #[cfg(unix)]
+                std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(rec.mode))
+                    .map_err(e)?;
+                Ok(())
+            }
             (None, None) => Err(format!("larger than {KEEP_BYTES} bytes; cannot restore")),
         }
     }

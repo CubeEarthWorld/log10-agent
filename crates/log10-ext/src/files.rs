@@ -105,10 +105,9 @@ impl Extension for Files {
     /// A fold drops earlier results from the context: their reads are no longer "above".
     /// Ending a session also drops its per-session read cache.
     fn on_entry(&self, session: &SessionId, entry: &Entry) {
-        if matches!(
-            entry,
-            Entry::Fold { .. } | Entry::Admin(log10_proto::Admin::End { .. })
-        ) {
+        if matches!(entry, Entry::Fold { .. })
+            || matches!(entry.admin(), Some(log10_proto::Admin::End { .. }))
+        {
             self.seen.borrow_mut().retain(|(s, _), _| *s != session.0);
         }
     }
@@ -143,7 +142,10 @@ impl FileTool {
     fn unchanged(&self, session: &SessionId, args: &Value, mut out: Output) -> Output {
         let key = (session.0.clone(), args.to_string());
         let mut seen = self.seen.borrow_mut();
-        if out.status != Outcome::Ok || out.model.len() > log10_host::shape::LIMIT {
+        if out.status != Outcome::Ok
+            || out.model.len() > log10_host::shape::LIMIT
+            || !out.attachments.is_empty()
+        {
             seen.remove(&key);
             return out;
         }

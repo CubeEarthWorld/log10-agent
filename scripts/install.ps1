@@ -4,7 +4,7 @@
 #   scripts\install.ps1 -CliOnly        the CLI alone
 #   scripts\install.ps1 -NoBuild -From DIR   install already built binaries from DIR
 #   scripts\install.ps1 -Uninstall      remove the files, the PATH entry and the Start menu entry
-# Settings, keys and sessions live in the home (%LOCALAPPDATA%\log10-agent) and are never touched.
+# Settings, keys and sessions live in the home (%LOCALAPPDATA%\log10) and are never touched.
 param(
     [switch]$CliOnly,
     [switch]$NoBuild,

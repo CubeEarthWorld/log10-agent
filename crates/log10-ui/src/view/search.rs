@@ -85,13 +85,12 @@ pub(super) fn Search() -> Element {
             close_label: t("閉じる"),
             onclose: move |_| overlay.set(Overlay::None),
             div { class: "palette",
-                input {
-                    class: "field-input",
-                    autofocus: true,
+                crate::ui::Input {
+                    value: q(),
                     aria_label: t("検索"),
                     placeholder: t("全セッションの名前と、開いているセッションの中身を探す"),
-                    value: "{q}",
-                    oninput: move |e| {
+                    autofocus: true,
+                    oninput: move |e: FormEvent| {
                         q.set(e.value());
                         sel.set(0);
                     },
@@ -112,7 +111,7 @@ pub(super) fn Search() -> Element {
                         }
                     },
                 }
-                p { class: "meta", {tf("{} 件", &[&hits.len()])} }
+                p { class: "meta tnum", {tf("{} 件", &[&hits.len()])} }
                 div { class: "palette-list", role: "listbox",
                     for (i , (id , what)) in hits.into_iter().enumerate() {
                         {

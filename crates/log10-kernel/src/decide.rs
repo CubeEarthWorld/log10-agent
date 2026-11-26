@@ -61,17 +61,22 @@ impl Verdict {
     }
 
     /// Both restrictions hold.
-    pub fn join(self, o: Verdict) -> Verdict {
-        let mut used = self.used;
-        used.extend(o.used);
-        used.sort();
-        used.dedup();
-        finish(
+    pub fn join(mut self, o: Verdict) -> Verdict {
+        self.join_with(o);
+        self
+    }
+
+    pub(crate) fn join_with(&mut self, o: Verdict) {
+        self.used.extend(o.used);
+        self.used.sort();
+        self.used.dedup();
+        let next = finish(
             self.decision.max(o.decision),
-            meet(self.roles, o.roles),
+            meet(self.roles.take(), o.roles),
             self.floor || o.floor,
-            used,
-        )
+            std::mem::take(&mut self.used),
+        );
+        *self = next;
     }
 }
 
@@ -130,32 +135,45 @@ pub fn strictness(m: Mode) -> u8 {
 }
 
 pub fn digest(r: &Rule) -> String {
-    let mut bytes = Vec::new();
-    let ok = serde_json::to_value(r).is_ok_and(|v| canonical(&v, &mut bytes).is_ok());
-    if !ok {
-        bytes = format!("{r:?}").into_bytes();
+    let mut buf = Vec::new();
+    if serde_json::to_value(r).is_ok_and(|v| canonical(&v, &mut buf).is_ok()) {
+        blake3::hash(&buf).to_hex().to_string()
+    } else {
+        blake3::hash(format!("{r:?}").as_bytes())
+            .to_hex()
+            .to_string()
     }
-    blake3::hash(&bytes).to_hex().to_string()
 }
 
 fn name_matches(p: &Pattern, s: &str) -> bool {
     match p {
         Pattern::Any => true,
         Pattern::Prefix(x) => covers(&canonical_pattern(x), s),
-        Pattern::Exact(x) => canonical_pattern(x) == s,
+        Pattern::Exact(x) => canonical_pattern(x).as_ref() == s,
     }
 }
 
 /// An allow names exactly what it allows. A deny or ask also reaches the same host on any port
 /// and a web origin's host by its `net:` name; its class is a lower bound (a deny of reads denies
-/// changes and commits too), an allow's class is a ceiling.
-fn covers_touch(r: &Rule, s: &Subject) -> bool {
+/// changes and commits too), an allow's class is a ceiling. `forms` are the target's
+/// [`host_forms`], computed once per `decide` (empty for `cell:`/`svc:` targets).
+fn covers_touch(r: &Rule, s: &Subject, forms: &[String]) -> bool {
     let t = &s.touch().target.0;
     if r.value == Permit::Allow {
         name_matches(&r.target, t) && s.touch().class <= r.class
     } else {
-        (name_matches(&r.target, t) || host_forms(t).iter().any(|h| name_matches(&r.target, h)))
-            && s.touch().class >= r.class
+        let hit = match &r.target {
+            Pattern::Any => true,
+            Pattern::Prefix(x) => {
+                let c = canonical_pattern(x);
+                covers(&c, t) || forms.iter().any(|h| covers(&c, h))
+            }
+            Pattern::Exact(x) => {
+                let c = canonical_pattern(x);
+                c.as_ref() == *t || forms.iter().any(|h| h == c.as_ref())
+            }
+        };
+        hit && s.touch().class >= r.class
     }
 }
 
@@ -216,27 +234,35 @@ fn holds(c: &Cond, args: Option<&Value>) -> Option<bool> {
         Op::Le(n) => cmp(v, *n, true),
         Op::Ge(n) => cmp(v, *n, false),
         Op::In(xs) => {
-            let r: Vec<Option<bool>> = xs.iter().map(|s| scalar_eq(s, v)).collect();
-            if r.contains(&Some(true)) {
+            let mut judged = false;
+            let hit = xs.iter().any(|s| match scalar_eq(s, v) {
+                Some(true) => true,
+                x => {
+                    judged |= x.is_some();
+                    false
+                }
+            });
+            if hit {
                 Some(true)
             } else {
-                r.iter().any(Option::is_some).then_some(false)
+                judged.then_some(false)
             }
         }
         Op::Type(t) => Some(type_of(v) == *t),
     }
 }
 
-fn matches(r: &Rule, s: &Subject) -> bool {
+fn matches(r: &Rule, s: &Subject, forms: &[String]) -> bool {
     tool_matches(&r.tool, s.tool())
-        && covers_touch(r, s)
+        && covers_touch(r, s, forms)
         && r.args.iter().all(|c| holds(c, s.args()) == Some(true))
 }
 
 /// A rule for this call whose conditions cannot be judged on these arguments.
-fn unjudged(r: &Rule, s: &Subject) -> bool {
-    tool_matches(&r.tool, s.tool())
-        && covers_touch(r, s)
+fn unjudged(r: &Rule, s: &Subject, forms: &[String]) -> bool {
+    !r.args.is_empty()
+        && tool_matches(&r.tool, s.tool())
+        && covers_touch(r, s, forms)
         && r.args.iter().any(|c| holds(c, s.args()).is_none())
 }
 
@@ -253,16 +279,42 @@ fn spec(r: &Rule) -> Spec {
 
 /// A loosening source's say: its most specific matching rules, joined. An `allow` counts only
 /// while every context label is one it was given under; `ask` and `deny` never lapse, so a new
-/// label can only tighten.
-fn layer<'a>(rules: &'a [Rule], s: &Subject, labels: &Labels) -> Option<(Permit, Vec<&'a Rule>)> {
-    let hits: Vec<&Rule> = rules
-        .iter()
-        .filter(|r| matches(r, s) && (r.value != Permit::Allow || labels.is_subset(&r.labels)))
-        .collect();
-    let top = hits.iter().map(|r| spec(r)).max()?;
-    let win: Vec<&Rule> = hits.into_iter().filter(|r| spec(r) == top).collect();
-    let v = win.iter().map(|r| r.value).max()?;
-    Some((v, win.into_iter().filter(|r| r.value == v).collect()))
+/// label can only tighten. When `digests` is false, `win` stays empty and `roles` are folded
+/// in the same pass (`lemmas_opt.mlw: mfold_singleton, mfold_snoc`).
+fn layer<'a>(
+    rules: &'a [Rule],
+    s: &Subject,
+    labels: &Labels,
+    forms: &[String],
+    digests: bool,
+) -> Option<(Permit, Option<BTreeSet<RoleName>>, Vec<&'a Rule>)> {
+    let mut best: Option<(Spec, Permit, Option<BTreeSet<RoleName>>, Vec<&'a Rule>)> = None;
+    for r in rules {
+        if !(matches(r, s, forms) && (r.value != Permit::Allow || labels.is_subset(&r.labels))) {
+            continue;
+        }
+        let sp = spec(r);
+        match &mut best {
+            None => best = Some((sp, r.value, roles_of(r), if digests { vec![r] } else { Vec::new() })),
+            Some((top, v, roles, win)) => {
+                if sp > *top || (sp == *top && r.value > *v) {
+                    *top = sp;
+                    *v = r.value;
+                    *roles = roles_of(r);
+                    if digests {
+                        win.clear();
+                        win.push(r);
+                    }
+                } else if sp == *top && r.value == *v {
+                    *roles = meet(roles.take(), roles_of(r));
+                    if digests {
+                        win.push(r);
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, v, roles, win)| (v, roles, win))
 }
 
 fn meet(
@@ -308,29 +360,42 @@ fn finish(
 /// Step 5: a restricted label in the context whose allow table does not list the target.
 fn restricted_hit(rules: &Rules, labels: &Labels, target: &str) -> bool {
     labels.0.iter().any(|l| {
-        let decl: Vec<&Restricted> = rules.restricted.iter().filter(|r| r.label == *l).collect();
-        (l.0 == PRIVATE || !decl.is_empty())
-            && !decl
-                .iter()
-                .any(|r| r.allow.iter().any(|p| name_matches(p, target)))
+        let mut decl = rules.restricted.iter().filter(|r| r.label == *l).peekable();
+        (l.0 == PRIVATE || decl.peek().is_some())
+            && !decl.any(|r| r.allow.iter().any(|p| name_matches(p, target)))
     })
 }
 
 /// `decide(Touch, args, rules, labels, mandate)` (§3.5); the subject carries the tool, the Touch
 /// and the arguments. `labels` are the context's labels now.
 pub fn decide(s: &Subject, rules: &Rules, labels: &Labels, mandate: &Mandate) -> Verdict {
+    run(s, rules, labels, mandate, true)
+}
+
+/// Only the decision of [`decide`]: the digests of the rules used (a hash of each rule's text)
+/// are not computed, since a decision never depends on them.
+pub fn decide_decision(s: &Subject, rules: &Rules, labels: &Labels, mandate: &Mandate) -> Decision {
+    run(s, rules, labels, mandate, false).decision
+}
+
+fn run(s: &Subject, rules: &Rules, labels: &Labels, mandate: &Mandate, digests: bool) -> Verdict {
     let fl = floor(&s.touch().target);
     if s.refused() {
         // 0. A target that has no canonical form (userinfo, query, fragment, bad host).
         return finish(Decision::Deny, None, fl, Vec::new());
     }
+    // The deny/ask name forms of this call's target: one derivation, every rule scan reuses it.
+    let forms = host_forms(&s.touch().target.0);
     let mut used: Vec<&Rule> = Vec::new();
     let mut roles = None;
-    let dev = layer(&rules.developer, s, labels);
+    let dev = layer(&rules.developer, s, labels, &forms, digests);
     let mut d = if fl {
         // 1. Only the Operator, for this call. A developer deny stays final (safe side).
         match dev {
-            Some((Permit::Deny, w)) => {
+            Some((Permit::Deny, _, w)) => {
+                if !digests {
+                    return finish(Decision::Deny, None, fl, Vec::new());
+                }
                 used.extend(w);
                 Decision::Deny
             }
@@ -341,19 +406,16 @@ pub fn decide(s: &Subject, rules: &Rules, labels: &Labels, mandate: &Mandate) ->
         let mut p = base(mandate.mode, s.touch());
         let mut winners = Vec::new();
         // 3. Developer, Operator rules, Operator answers replace it in this order.
-        let dev_deny = matches!(dev, Some((Permit::Deny, _)));
-        if let Some((v, w)) = dev {
-            (p, winners) = (v, w);
+        let dev_deny = matches!(dev, Some((Permit::Deny, ..)));
+        if let Some((v, r, w)) = dev {
+            (p, roles, winners) = (v, r, w);
         }
-        if !dev_deny {
-            for src in [&rules.operator, &rules.answers] {
-                if let Some((v, w)) = layer(src, s, labels) {
-                    (p, winners) = (v, w);
-                }
-            }
-        }
-        for r in &winners {
-            roles = meet(roles, roles_of(r));
+        // `answers` overwrites `operator` when it matches (lemmas_opt: step3_answers_overwrites_operator).
+        if !dev_deny
+            && let Some((v, r, w)) = layer(&rules.answers, s, labels, &forms, digests)
+                .or_else(|| layer(&rules.operator, s, labels, &forms, digests))
+        {
+            (p, roles, winners) = (v, r, w);
         }
         used.extend(winners);
         // 4. Read-only forbids changes and commits whatever step 3 said.
@@ -361,9 +423,13 @@ pub fn decide(s: &Subject, rules: &Rules, labels: &Labels, mandate: &Mandate) ->
             p = Permit::Deny;
         }
         let mut d = Decision::from(p);
+        if !digests && d == Decision::Deny {
+            // `step6_deny_stays_deny` + `finish_deny_ignores_roles` in lemmas_opt.mlw.
+            return finish(Decision::Deny, None, fl, Vec::new());
+        }
         // 5. Restricted labels, in every mode.
-        if restricted_hit(rules, labels, &s.touch().target.0) {
-            d = d.max(Decision::AskHuman);
+        if d < Decision::AskHuman && restricted_hit(rules, labels, &s.touch().target.0) {
+            d = Decision::AskHuman;
         }
         d
     };
@@ -374,25 +440,36 @@ pub fn decide(s: &Subject, rules: &Rules, labels: &Labels, mandate: &Mandate) ->
         .chain(&rules.votes)
         .chain(&rules.labels)
         .chain(&mandate.rules);
-    for r in tight.filter(|r| r.labels.is_subset(labels) && matches(r, s)) {
+    for r in tight.filter(|r| r.labels.is_subset(labels) && matches(r, s, &forms)) {
         d = d.max(r.value.into());
         roles = meet(roles, roles_of(r));
-        used.push(r);
+        if digests {
+            used.push(r);
+        }
     }
     // A rule whose argument conditions cannot be judged here never lets the call through unasked.
-    let all = [
-        &rules.developer,
-        &rules.operator,
-        &rules.answers,
-        &rules.project,
-        &rules.votes,
-        &rules.labels,
-        &mandate.rules,
-    ];
-    if all.iter().any(|src| src.iter().any(|r| unjudged(r, s))) {
-        d = d.max(Decision::Ask);
+    if d == Decision::Allow {
+        let all = [
+            &rules.developer,
+            &rules.operator,
+            &rules.answers,
+            &rules.project,
+            &rules.votes,
+            &rules.labels,
+            &mandate.rules,
+        ];
+        if all
+            .iter()
+            .any(|src| src.iter().any(|r| unjudged(r, s, &forms)))
+        {
+            d = Decision::Ask;
+        }
     }
-    let mut digests: Vec<String> = used.into_iter().map(digest).collect();
+    let mut digests: Vec<String> = if digests {
+        used.into_iter().map(digest).collect()
+    } else {
+        Vec::new()
+    };
     digests.sort();
     digests.dedup();
     finish(d, roles, fl, digests)
@@ -466,6 +543,20 @@ pub(crate) mod tests {
     }
 
     use Decision::{Allow, Ask, AskHuman, Deny};
+
+    /// The canonical-name memo is keyed by pattern text, so editing a rule set between two
+    /// decisions is always seen.
+    #[test]
+    fn a_changed_rule_set_is_never_judged_by_an_old_pattern() {
+        let s = subject("fetch", "net:a.org", Class::Read, "{}");
+        let mut r = Rules::default();
+        r.operator.push(exact("fetch", "net:A.ORG", Permit::Allow));
+        assert_eq!(d(&s, &r, &none(), Mode::Normal), Allow);
+        r.operator[0].target = Pattern::Exact("net:b.org".into());
+        assert_eq!(d(&s, &r, &none(), Mode::Normal), Ask);
+        r.project.push(exact("fetch", "net:a.org", Permit::Deny));
+        assert_eq!(d(&s, &r, &none(), Mode::Normal), Deny);
+    }
 
     /// Step 2: every cell of the mode table, with no rules.
     #[test]
@@ -955,7 +1046,10 @@ pub(crate) mod tests {
             Class::Commit,
             Permit::Allow,
         );
-        assert!(!matches(&star, &read), "a star in a name is literal");
+        assert!(
+            !matches(&star, &read, &host_forms(&read.touch().target.0)),
+            "a star in a name is literal"
+        );
     }
 
     /// A child's report carries the child's labels into the parent's context.
@@ -1147,7 +1241,10 @@ pub(crate) mod tests {
                 Class::Read,
                 Permit::Deny,
             ));
-            prop_assume!(layer(&q.developer, &s, &l).is_some_and(|(v, _)| v == Permit::Deny));
+            prop_assume!(
+                layer(&q.developer, &s, &l, &host_forms(&s.touch().target.0), false)
+                    .is_some_and(|(v, ..)| v == Permit::Deny)
+            );
             q.operator.extend(op);
             q.answers.extend(answers);
             prop_assert_eq!(decide(&s, &q, &l, &mandate(m)).decision, Deny);
@@ -1175,6 +1272,15 @@ pub(crate) mod tests {
             prop_assert!(stricter(&j, &a) && stricter(&j, &b));
             prop_assert_eq!(j.clone(), b.clone().join(a.clone()));
             prop_assert_eq!(j.clone().join(j.clone()).decision, j.decision);
+        }
+
+        /// Skipped digests change no decision.
+        #[test]
+        fn decision_only_path_equals_decide(
+            s in arb_subject(), r in arb_rules(), l in arb_labels(), m in arb_mode(),
+        ) {
+            let m = mandate(m);
+            prop_assert_eq!(decide_decision(&s, &r, &l, &m), decide(&s, &r, &l, &m).decision());
         }
     }
 }

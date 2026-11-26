@@ -36,6 +36,19 @@ pub(super) fn question(call: &Call, out: &Output) -> Option<Vec<Question>> {
 }
 
 impl<S: Store, M: Model> Host<S, M> {
+    /// Makes the entries of `id` (and its root's, where answers land) durable: one flush and
+    /// fsync for the whole turn (the group commit; design §3.5's "answers before grants" keeps
+    /// the answer buffered in the same journal).
+    pub(crate) async fn sync_session(&self, id: &SessionId) {
+        self.store.sync(id).await.ok();
+        if let Ok(live) = self.get(id)
+            && let Ok(root) = self.root_live(&live)
+            && root.id != *id
+        {
+            self.store.sync(&root.id).await.ok();
+        }
+    }
+
     fn raise(&self, root: SessionId, kind: CardKind) {
         let n = self.next.get() + 1;
         self.next.set(n);
@@ -99,8 +112,10 @@ impl<S: Store, M: Model> Host<S, M> {
         hit
     }
 
-    /// After a run of `id`: a failure card when it failed.
-    pub(crate) fn after_turn(&self, id: &SessionId, end: &Result<TurnEnd, Error>) {
+    /// After a run of `id`: make the turn's entries durable (a group commit — `append` only
+    /// buffers), then a failure card when it failed.
+    pub(crate) async fn after_turn(&self, id: &SessionId, end: &Result<TurnEnd, Error>) {
+        self.sync_session(id).await;
         let failed = match end {
             Err(e) => e.to_string(),
             Ok(TurnEnd::Failed { message }) => message.clone(),

@@ -25,7 +25,6 @@ pub fn le(a: &Mandate, b: &Mandate) -> bool {
     };
     let budget = deadline
         && x.tokens <= y.tokens
-        && x.cost_micros <= y.cost_micros
         && x.agents <= y.agents
         && x.concurrency <= y.concurrency
         && x.writers <= y.writers
@@ -37,12 +36,14 @@ pub fn le(a: &Mandate, b: &Mandate) -> bool {
 
 /// blake3 (hex) of the canonical encoding.
 pub fn digest(m: &Mandate) -> String {
-    let mut bytes = Vec::new();
-    let ok = serde_json::to_value(m).is_ok_and(|v| canonical(&v, &mut bytes).is_ok());
-    if !ok {
-        bytes = format!("{m:?}").into_bytes();
+    let mut buf = Vec::new();
+    if serde_json::to_value(m).is_ok_and(|v| canonical(&v, &mut buf).is_ok()) {
+        blake3::hash(&buf).to_hex().to_string()
+    } else {
+        blake3::hash(format!("{m:?}").as_bytes())
+            .to_hex()
+            .to_string()
     }
-    blake3::hash(&bytes).to_hex().to_string()
 }
 
 pub fn attenuate(parent: &Mandate, requested: Mandate) -> Result<Mandate, Exceeds> {
@@ -74,7 +75,6 @@ pub(crate) mod tests {
             rules: vec![],
             budget: Budget {
                 tokens: 10,
-                cost_micros: 10,
                 deadline_ms: Some(10),
                 agents: 2,
                 concurrency: 1,
@@ -106,20 +106,14 @@ pub(crate) mod tests {
             (ws, arb_set(), arb_set(), labelled),
             arb_mode(),
             prop::collection::vec(arb_rule(), 0..3),
-            (
-                0..4u64,
-                0..4u32,
-                0..4u32,
-                prop::option::of(0..4u64),
-                0..3u64,
-            ),
+            (0..4u64, 0..4u32, 0..4u32, prop::option::of(0..4u64)),
         )
             .prop_map(
                 |(
                     (workspace, hidden, readonly, labelled),
                     mode,
                     rules,
-                    (tokens, agents, concurrency, deadline_ms, cost_micros),
+                    (tokens, agents, concurrency, deadline_ms),
                 )| {
                     Mandate {
                         view: View {
@@ -132,7 +126,6 @@ pub(crate) mod tests {
                         rules,
                         budget: Budget {
                             tokens,
-                            cost_micros,
                             deadline_ms,
                             agents,
                             concurrency,
@@ -163,7 +156,6 @@ pub(crate) mod tests {
             }
             if halve {
                 c.budget.tokens /= 2;
-                c.budget.cost_micros /= 2;
                 c.budget.deadline_ms = Some(c.budget.deadline_ms.unwrap_or(3) / 2);
             }
             if label {
@@ -244,9 +236,6 @@ pub(crate) mod tests {
             late.budget.deadline_ms = later;
             assert_eq!(attenuate(&p, late), Err(Exceeds));
         }
-        let mut costly = p.clone();
-        costly.budget.cost_micros = 11;
-        assert_eq!(attenuate(&p, costly), Err(Exceeds));
         less.budget.tokens = 9;
         less.budget.deadline_ms = Some(9);
         assert_eq!(attenuate(&p, less.clone()), Ok(less));

@@ -52,6 +52,15 @@ struct Target {
     path: String,
 }
 
+/// The `Host` header: `host:port`, an IPv6 address in brackets.
+fn authority(t: &Target) -> String {
+    if t.host.contains(':') {
+        format!("[{}]:{}", t.host, t.port)
+    } else {
+        format!("{}:{}", t.host, t.port)
+    }
+}
+
 fn target(p: &Provider) -> Result<Target, Error> {
     let (tls, rest) = if let Some(r) = p.base_url.strip_prefix("https://") {
         (true, r)
@@ -61,18 +70,33 @@ fn target(p: &Provider) -> Result<Target, Error> {
         return Err(fatal("base_url must start with http:// or https://"));
     };
     let (auth, prefix) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = match auth.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse().map_err(|_| fatal("bad port in base_url"))?),
-        None => (auth, if tls { 443 } else { 80 }),
+    // An IPv6 address is bracketed (`[::1]:8080`): its own colons are not the port's.
+    let (host, port) = match auth.strip_prefix('[').map(|r| r.split_once(']')) {
+        Some(Some((h, after))) => (h, after),
+        Some(None) => return Err(fatal("unclosed [ in base_url")),
+        None => match auth.rsplit_once(':') {
+            Some((h, p)) => (h, p),
+            None => (auth, ""),
+        },
+    };
+    let port = match port.strip_prefix(':').unwrap_or(port) {
+        "" if !auth.ends_with(':') => {
+            if tls {
+                443
+            } else {
+                80
+            }
+        }
+        p => p.parse().map_err(|_| fatal("bad port in base_url"))?,
     };
     // The key goes in a header: in clear text only to this machine.
-    let loopback = host == "localhost"
+    let loopback = host.eq_ignore_ascii_case("localhost")
         || host
-            .parse::<std::net::Ipv4Addr>()
+            .parse::<std::net::IpAddr>()
             .is_ok_and(|a| a.is_loopback());
     if !tls && !loopback {
         return Err(fatal(
-            "base_url must use https:// (http:// only for localhost or 127.x.x.x)",
+            "base_url must use https:// (http:// only for localhost, 127.x.x.x or [::1])",
         ));
     }
     let endpoint = match p.format {
@@ -178,7 +202,7 @@ fn request(
     let mut b = http::Request::builder()
         .method("POST")
         .uri(t.path.as_str())
-        .header(HOST, format!("{}:{}", t.host, t.port))
+        .header(HOST, authority(t))
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, "text/event-stream")
         .header(USER_AGENT, "log10");
@@ -412,5 +436,63 @@ mod tests {
                 assert_eq!(head(u, n, Some("s1")), None, "{u} {n}");
             }
         }
+    }
+
+    #[test]
+    fn base_urls_with_ipv6_ports_and_defaults_parse() {
+        let t = |u: &str| target(&Provider::new(Format::Chat, u, "k", "m"));
+        let ok = |u: &str| {
+            let x = t(u).unwrap();
+            (x.host, x.port, x.path, x.tls)
+        };
+        assert_eq!(
+            ok("http://[::1]:8080/v1"),
+            ("::1".into(), 8080, "/v1/chat/completions".into(), false)
+        );
+        assert_eq!(ok("https://[2001:db8::1]/v1").1, 443);
+        assert_eq!(ok("http://LOCALHOST:11434").0, "LOCALHOST");
+        assert_eq!(ok("http://127.0.0.1").1, 80);
+        assert_eq!(ok("https://api.x.com:8443/v1/").2, "/v1/chat/completions");
+        // Clear text leaves this machine for no address but a loopback one.
+        for bad in [
+            "http://[2001:db8::1]:80/v1",
+            "http://[::1",
+            "http://[::1]x/v1",
+            "http://h:/v1",
+            "http://h:99999",
+            "http://10.0.0.1",
+        ] {
+            assert!(t(bad).is_err(), "{bad}");
+        }
+        let p = Provider::new(Format::Chat, "http://[::1]:8080/v1", "", "m");
+        let r = request(&p, &target(&p).unwrap(), Vec::new(), None).unwrap();
+        assert_eq!(r.headers().get(HOST).unwrap(), "[::1]:8080");
+    }
+
+    /// A provider on the IPv6 loopback answers (skipped where the machine has no IPv6).
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_ipv6_loopback_provider_is_reached() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(l) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            assert!(s.read(&mut buf).await.unwrap() > 0, "the request arrived");
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"v6\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let p = Provider::new(Format::Chat, &format!("http://[::1]:{port}/v1"), "", "m");
+        let tls = client_config().unwrap();
+        let cache = Arc::new(Mutex::new(None));
+        let mut rx = open(&p, &tls, b"{}".to_vec(), None, &cache).await.unwrap();
+        let first = rx.recv().await.unwrap().unwrap();
+        assert_eq!(first, super::super::Event::Text("v6".into()));
     }
 }

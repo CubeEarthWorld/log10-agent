@@ -54,13 +54,22 @@ const AUTORUN: &[&str] = &[
 ];
 
 pub(crate) fn autorun(path: &str) -> bool {
-    let p = path.replace('\\', "/");
-    let p = p.trim_start_matches("./");
+    let norm: std::borrow::Cow<'_, str> = if path.contains('\\') {
+        std::borrow::Cow::Owned(path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    let p = norm.trim_start_matches("./");
     AUTORUN.iter().any(|a| {
         if a.ends_with('/') {
-            p.starts_with(a) || p.contains(&format!("/{a}"))
+            p.starts_with(a)
+                || p.match_indices(a)
+                    .any(|(i, _)| i > 0 && p.as_bytes().get(i - 1) == Some(&b'/'))
         } else {
-            p == *a || p.ends_with(&format!("/{a}"))
+            p == *a
+                || (p.len() > a.len()
+                    && p.ends_with(a)
+                    && p.as_bytes().get(p.len() - a.len() - 1) == Some(&b'/'))
         }
     })
 }
@@ -69,8 +78,10 @@ fn cut(s: &str, n: usize) -> String {
     crate::text::cut(s.lines().next().unwrap_or(""), n)
 }
 
-fn call_view(c: &log10_proto::Call) -> CallView {
-    let v: Value = serde_json::from_str(&c.args.0).unwrap_or(Value::Null);
+/// One call's line: `what` is the path or command; `args` stays raw JSON (only the result
+/// viewer shows it, pretty-printed on open), so a session view never pays for formatting.
+/// `v` is the already-parsed arguments.
+fn call_view_of(c: &log10_proto::Call, v: &Value) -> CallView {
     let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     let what = field("path")
         .or_else(|| field("command"))
@@ -79,14 +90,13 @@ fn call_view(c: &log10_proto::Call) -> CallView {
         id: c.id.clone(),
         tool: c.tool.clone(),
         what: cut(&what, 80),
-        args: serde_json::to_string_pretty(&v).unwrap_or_else(|_| c.args.0.clone()),
+        args: c.args.0.clone(),
         status: None,
     }
 }
 
 /// The change an `edit` or `write` call makes, from its arguments.
-fn change(c: &log10_proto::Call) -> Option<FileChange> {
-    let v: Value = serde_json::from_str(&c.args.0).ok()?;
+fn change_of(v: &Value, c: &log10_proto::Call) -> Option<FileChange> {
     let path = v.get("path")?.as_str()?.to_owned();
     let hunks: Vec<(String, String)> = match c.tool.as_str() {
         "edit" => v
@@ -146,11 +156,22 @@ pub(crate) fn rows(items: &[Item], done: bool) -> Vec<Row> {
             Entry::Turn { calls, .. } => {
                 out.push(Row::Item(Box::new(it.clone())));
                 if !calls.is_empty() {
+                    // One parse of each call's arguments serves both views and the change.
+                    let mut views = Vec::new();
+                    let mut files = Vec::new();
+                    for c in calls {
+                        let v =
+                            serde_json::from_str::<Value>(&c.args.0).unwrap_or(Value::Null);
+                        views.push(call_view_of(c, &v));
+                        if let Some(f) = change_of(&v, c) {
+                            files.push(f);
+                        }
+                    }
                     out.push(Row::Tools {
                         seq: it.seq,
-                        calls: calls.iter().map(call_view).collect(),
+                        calls: views,
                     });
-                    for f in calls.iter().filter_map(change) {
+                    for f in files {
                         merge(&mut changes, f);
                     }
                 }
@@ -338,5 +359,71 @@ mod tests {
         for p in ["src/main.rs", "docs/Makefile.md", "builder.rs"] {
             assert!(!autorun(p), "{p}");
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench() {
+        use log10_proto::{Call, Json, OperatorId, Part, RoleName};
+        use std::hint::black_box;
+        use std::io::Write;
+        use std::time::Instant;
+        let mut items = Vec::new();
+        let mut seq = 0u64;
+        for i in 0..125 {
+            items.push(Item {
+                seq: Seq(seq),
+                entry: Entry::Said {
+                    speaker: Speaker::Operator {
+                        id: OperatorId("o".into()),
+                        role: RoleName("owner".into()),
+                    },
+                    parts: vec![Part::Text(format!("msg {i}"))],
+                    labels: Default::default(),
+                },
+            });
+            seq += 1;
+            let cid = CallId(format!("c{i}"));
+            items.push(Item {
+                seq: Seq(seq),
+                entry: Entry::Turn {
+                    text: "ok".into(),
+                    reasoning: Vec::new(),
+                    calls: vec![Call {
+                        id: cid.clone(),
+                        tool: "edit".into(),
+                        args: Json(r#"{"path":"src/a.rs","edits":[{"old_string":"a\nb","new_string":"c\nd"}]}"#.into()),
+                    }],
+                    usage: Default::default(),
+                    model: "m".into(),
+                },
+            });
+            seq += 1;
+            items.push(Item {
+                seq: Seq(seq),
+                entry: Entry::Result {
+                    call: cid,
+                    status: Outcome::Ok,
+                    body: log10_proto::Blob([0; 32]),
+                    display: None,
+                    labels: Default::default(),
+                    rules: Vec::new(),
+                },
+            });
+            seq += 1;
+        }
+        let t0 = Instant::now();
+        for _ in 0..30 {
+            black_box(rows(&items, true).len());
+        }
+        let rows_us = t0.elapsed().as_micros();
+        let t1 = Instant::now();
+        for _ in 0..10_000 {
+            black_box(autorun("crates/foo/src/main.rs"));
+        }
+        let autorun_us = t1.elapsed().as_micros();
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "ui_log_rows_375_items (30x)        {rows_us:>8} us").ok();
+        writeln!(out, "ui_autorun (10k)                   {autorun_us:>8} us").ok();
     }
 }

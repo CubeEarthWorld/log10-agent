@@ -21,6 +21,8 @@ pub struct FakeCell {
     pub files: HashMap<String, String>,
     pub reads: RefCell<Vec<String>>,
     pub commands: RefCell<Vec<String>>,
+    /// Files written with `write`: (path, content).
+    pub written: RefCell<Vec<(String, String)>>,
     /// Files kept with `put`: (name, bytes).
     pub kept: RefCell<Vec<(String, Vec<u8>)>>,
     /// `put` fails, as in a session with no cell.
@@ -57,6 +59,7 @@ impl Cell for FakeCell {
                 model,
                 display: None,
                 exit: Some(exit),
+                attachments: Vec::new(),
             };
             match tool {
                 "read" => {
@@ -83,6 +86,12 @@ impl Cell for FakeCell {
                         out(format!("argv ran: {a}"), 0)
                     }
                 },
+                "write" => {
+                    let p = args["path"].as_str().unwrap_or_default().to_owned();
+                    let c = args["content"].as_str().unwrap_or_default().to_owned();
+                    self.written.borrow_mut().push((p.clone(), c));
+                    out(format!("wrote {p}"), 0)
+                }
                 other => out(format!("error: unknown tool {other}"), 1),
             }
         })

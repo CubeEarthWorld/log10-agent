@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 mod entry;
+pub mod rank;
 mod wire;
+#[cfg(test)]
+mod edge_tests;
 
 pub use entry::*;
 pub use wire::*;
@@ -328,7 +331,6 @@ pub struct View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Budget {
     pub tokens: u64,
-    pub cost_micros: u64,
     /// Host clock, milliseconds since the Unix epoch; `None` = no deadline.
     pub deadline_ms: Option<u64>,
     /// Agents started in all.

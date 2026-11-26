@@ -58,7 +58,7 @@ impl Output {
             display: o.display,
             labels: Labels::default(),
             end_turn: false,
-            attachments: Vec::new(),
+            attachments: o.attachments,
         }
     }
 }
@@ -84,6 +84,16 @@ pub trait Home {
     }
 }
 
+/// A home file as text: UTF-8 without the byte-order mark Windows editors (Notepad) put first.
+/// Every read of a person-written home file (settings, roles, models, providers, skills,
+/// instructions, commands) goes through here, so none of them sees the mark.
+pub fn read_text(path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    let body = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(&bytes);
+    String::from_utf8(body.to_vec())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// [`Home`] on the file system.
 pub struct FsHome(pub std::path::PathBuf);
 
@@ -98,7 +108,7 @@ impl FsHome {
 
 impl Home for FsHome {
     fn read(&self, rel: &str) -> Option<String> {
-        std::fs::read_to_string(self.path(rel)?).ok()
+        read_text(&self.path(rel)?).ok()
     }
 
     fn write(&self, rel: &str, text: &str) -> Result<(), String> {
@@ -193,6 +203,19 @@ pub trait Control {
     ) -> LocalBoxFuture<'_, Result<(), Error>> {
         Box::pin(async { Ok(()) })
     }
+    /// The session's goal (`/goal`), if one is set.
+    fn goal(&self, _id: &SessionId) -> LocalBoxFuture<'_, Result<Option<String>, Error>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Sets the session's goal; `None` clears it.
+    fn set_goal(
+        &self,
+        _op: &Operator,
+        _id: &SessionId,
+        _goal: Option<&str>,
+    ) -> LocalBoxFuture<'_, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
     /// A new session whose log is this one's before `at` (the whole log when `None`).
     fn branch(
         &self,
@@ -234,6 +257,11 @@ pub trait Tool {
     /// its extension's id.
     fn group(&self) -> Option<&str> {
         None
+    }
+    /// Its result is instructions for the model (a skill): a person's bare `/name` puts the result
+    /// in the log and the model's turn goes on, instead of ending at the result.
+    fn prompts(&self) -> bool {
+        false
     }
     /// The Host's backstop: a call still running after this ends as an error, even when the tool
     /// ignores `Cx::cancel`. `None` for tools that wait on people or child sessions.
@@ -324,5 +352,35 @@ impl Registry {
 
     pub fn extensions(&self) -> &[Rc<dyn Extension>] {
         &self.extensions
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod bom_tests {
+    use super::*;
+
+    /// Notepad saves UTF-8 with a byte-order mark: every home file still reads as written.
+    #[test]
+    fn home_files_saved_with_a_bom_read_as_written() {
+        let home = crate::testutil::tmp("bom");
+        let bom = |rel: &str, text: &str| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("\u{feff}{text}")).unwrap();
+        };
+        bom("skills/a/SKILL.md", "---\r\nname: a\r\n---\r\n");
+        let read = FsHome(home.clone()).read("skills/a/SKILL.md").unwrap();
+        assert!(read.starts_with("---"), "{read:?}");
+        bom(crate::settings::HOME_FILE, "{}");
+        assert!(crate::settings::load_home(&home).is_ok());
+        bom("config.json", "{}");
+        assert!(crate::config::load(&home).is_ok());
+        bom("models.toml", "[models.m]\nwindow = 1000\n");
+        let t = crate::model::Table::load(&home).unwrap();
+        assert_eq!(t.info("m").window, 1000);
+        // Not UTF-8 at all is an error, not a lossy guess.
+        std::fs::write(home.join("bad"), [0xff, 0xfe, 0x00]).unwrap();
+        assert!(read_text(&home.join("bad")).is_err());
     }
 }

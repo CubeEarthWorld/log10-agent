@@ -74,8 +74,22 @@ pub(crate) async fn read_line<R: AsyncBufRead + Unpin>(
     }
 }
 
-fn reply(id: u64, o: &Output) -> String {
-    json!({"id": id, "model": o.model, "display": o.display, "exit": o.exit}).to_string()
+pub(crate) fn reply(id: u64, o: &Output) -> String {
+    let files: Vec<Value> = o
+        .attachments
+        .iter()
+        .map(|(m, b)| json!([m, crate::b64::encode(b)]))
+        .collect();
+    let line = json!({"id": id, "model": o.model, "display": o.display, "exit": o.exit,
+        "attachments": files})
+    .to_string();
+    if line.len() <= MAX_LINE {
+        return line;
+    }
+    // The client drops the whole stream on a longer line: drop the files and the screen part
+    // and cut the model part (JSON escaping grows text at most 6x).
+    let model = crate::files::clip(&o.model, MAX_LINE / 8);
+    json!({"id": id, "model": model, "display": null, "exit": o.exit}).to_string()
 }
 
 type Cancels = Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>;
@@ -133,7 +147,7 @@ where
     while let Some(line) = read_line(&mut r, MAX_LINE).await? {
         // Reap finished calls so the set does not grow with the session.
         while calls.try_join_next().is_some() {}
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         if let Some(k) = v.get("answer").and_then(Value::as_u64) {
@@ -167,7 +181,10 @@ where
                 .ok();
             continue;
         };
-        let args = v.get("args").cloned().unwrap_or_else(|| json!({}));
+        let args = v
+            .get_mut("args")
+            .map(Value::take)
+            .unwrap_or_else(|| json!({}));
         let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
             let e = format!("error: too many calls in flight (max {max})");
             tx.send(reply(id, &Output::text(e))).await.ok();
@@ -354,9 +371,14 @@ impl Client {
                     ex.send_modify(|n| *n += 1);
                     continue;
                 }
-                if let Some(call) = parse_call(&line) {
+                let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
+                    break;
+                };
+                if v.get("call").is_some() {
                     // Anything but a well-formed call is a lying executor.
-                    let Ok(c) = call else { break };
+                    let Some(c) = parse_call_val(&mut v, line.len()) else {
+                        break;
+                    };
                     let k = c.0;
                     if ctx.try_send(c).is_err() {
                         let e = "error: too many tool calls waiting for the session";
@@ -364,7 +386,7 @@ impl Client {
                     }
                     continue;
                 }
-                let Some((id, o)) = parse_reply(&line) else {
+                let Some((id, o)) = parse_reply_val(&mut v) else {
                     break;
                 };
                 let waiter = p
@@ -505,41 +527,53 @@ fn answer_line(k: u64, model: &str, error: bool) -> String {
     json!({"answer": k, "model": model, "error": error}).to_string()
 }
 
-/// `None` when `line` is not a call; `Some(Err)` when it is one but malformed or too big.
-fn parse_call(line: &str) -> Option<Result<Nested, ()>> {
-    if !line.contains("\"call\"") {
-        return None;
-    }
-    let v: Value = serde_json::from_str(line).ok()?;
-    v.get("call")?;
-    let one = || {
-        let k = v.get("call")?.as_u64()?;
-        let tool = v.get("tool")?.as_str().filter(|t| t.len() <= 64)?;
-        let args = v.get("args").filter(|a| a.is_object())?;
-        // The executor caps a request at `nested::MAX`; the rest of the line is its framing.
-        (line.len() <= nested::MAX + 1024).then(|| (k, tool.to_owned(), args.clone()))
-    };
-    Some(one().ok_or(()))
+/// `None` when malformed or too big.
+fn parse_call_val(v: &mut Value, line_len: usize) -> Option<Nested> {
+    let k = v.get("call")?.as_u64()?;
+    let tool = v
+        .get("tool")?
+        .as_str()
+        .filter(|t| t.len() <= 64)?
+        .to_owned();
+    let args = v.get_mut("args").filter(|a| a.is_object())?.take();
+    // The executor caps a request at `nested::MAX`; the rest of the line is its framing.
+    (line_len <= nested::MAX + 1024).then_some((k, tool, args))
 }
 
-fn parse_reply(line: &str) -> Option<(u64, Output)> {
-    let v: Value = serde_json::from_str(line).ok()?;
+pub(crate) fn parse_reply_val(v: &mut Value) -> Option<(u64, Output)> {
     let id = v.get("id")?.as_u64()?;
-    let model = v.get("model")?.as_str()?.to_owned();
-    let display = match v.get("display") {
-        None | Some(Value::Null) => None,
-        Some(d) => Some(d.as_str()?.to_owned()),
+    let Value::String(model) = v.get_mut("model")?.take() else {
+        return None;
+    };
+    let display = match v.get_mut("display") {
+        None => None,
+        Some(d) => match d.take() {
+            Value::Null => None,
+            Value::String(s) => Some(s),
+            _ => return None,
+        },
     };
     let exit = match v.get("exit") {
         None | Some(Value::Null) => None,
         Some(e) => Some(i32::try_from(e.as_i64()?).ok()?),
     };
+    let mut attachments = Vec::new();
+    for f in v
+        .get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (m, d) = (f.get(0)?.as_str()?, f.get(1)?.as_str()?);
+        attachments.push((m.to_owned(), crate::b64::decode(d)?));
+    }
     Some((
         id,
         Output {
             model,
             display,
             exit,
+            attachments,
         },
     ))
 }
@@ -549,6 +583,17 @@ mod tests {
     use super::*;
     use crate::testutil::tools;
     use std::time::{Duration, Instant};
+
+    fn parse_call(line: &str) -> Option<Result<Nested, ()>> {
+        let mut v: Value = serde_json::from_str(line).ok()?;
+        v.get("call")?;
+        Some(parse_call_val(&mut v, line.len()).ok_or(()))
+    }
+
+    fn parse_reply(line: &str) -> Option<(u64, Output)> {
+        let mut v: Value = serde_json::from_str(line).ok()?;
+        parse_reply_val(&mut v)
+    }
 
     /// A client wired to a real executor over in-memory pipes.
     fn pair(t: Tools) -> Client {

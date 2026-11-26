@@ -18,7 +18,7 @@ use log10_host::tool::{Extension, FsHome};
 use log10_kernel::seal::Seal;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
 use std::rc::Rc;
 
 /// Provider settings: environment variables over `home/config.json`. The key itself is read at
@@ -257,9 +257,8 @@ fn provider_from_gui_db(
     }))
 }
 
-/// `--home`, else `%LOCALAPPDATA%\log10-agent` / `$XDG_DATA_HOME/log10-agent`; never the old
-/// app's `log10` folder. One process holds a home's writer lock, so concurrent runs (e.g. an
-/// embedded host) need different homes.
+/// `--home`, else `%LOCALAPPDATA%\log10` / `$XDG_DATA_HOME/log10`. One process holds a home's
+/// writer lock, so concurrent runs (e.g. an embedded host) need different homes.
 fn home(flag: Option<&Path>) -> Result<PathBuf, String> {
     match flag {
         Some(h) => Ok(h.into()),
@@ -276,7 +275,7 @@ fn default_home(windows: bool, env: &dyn Fn(&str) -> Option<String>) -> Option<P
             .map(PathBuf::from)
             .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".local/share")))
     };
-    base.map(|b| b.join("log10-agent"))
+    base.map(|b| b.join("log10"))
 }
 
 /// The session logs live under `home/store`; the home itself holds the settings files.
@@ -424,12 +423,21 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
     b.enable_all().build().map_err(|e| e.to_string())
 }
 
+struct CachedModel {
+    db_stamp: u128,
+    toml_stamp: u128,
+    cfg_stamp: u128,
+    req_provider: Option<String>,
+    eff_provider: Option<String>,
+    model: Rc<ConfiguredModel>,
+}
+
 /// Model wrapper for `log10 serve` so the resident Host starts even before `config.json` is
 /// configured, and picks up provider/key changes saved from the GUI Settings without a restart.
 struct ServeModel {
     home: PathBuf,
     model_flag: Option<String>,
-    cached: std::cell::RefCell<Option<(String, Rc<ConfiguredModel>)>>,
+    cached: std::cell::RefCell<Option<CachedModel>>,
 }
 
 const BUILTIN_ENV_PROVIDERS: &[(&str, &str, &str, &str)] = &[
@@ -461,6 +469,12 @@ const BUILTIN_ENV_PROVIDERS: &[(&str, &str, &str, &str)] = &[
         "opencode",
         "chat",
         "https://opencode.ai/zen/v1",
+        "OPENCODE_API_KEY",
+    ),
+    (
+        "opencode-go",
+        "chat",
+        "https://opencode.ai/zen/go/v1",
         "OPENCODE_API_KEY",
     ),
     (
@@ -598,46 +612,58 @@ impl log10_host::model::Model for ServeModel {
         resolve: log10_host::model::Resolve<'_>,
     ) -> Result<tokio::sync::mpsc::Receiver<log10_host::model::Item>, log10_host::error::Error>
     {
+        let stamp = |name: &str| {
+            std::fs::metadata(self.home.join(name))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos())
+        };
+        let db_stamp = stamp(log10_host::db::FILE);
+        let toml_stamp = stamp("providers.toml");
+        let cfg_stamp = stamp("config.json");
         let mut eff_settings = settings.clone();
-        let p = match provider(self.model_flag.as_deref(), Some(&self.home)) {
-            Ok(p) => {
-                if let Some(req_name) = settings.provider.as_deref()
-                    && !config::load_providers(&self.home).is_ok_and(|m| m.contains_key(req_name))
-                    && let Ok(fb) = fallback_gui_provider(&self.home, settings)
-                {
+        let hit = self.cached.borrow().as_ref().and_then(|c| {
+            (c.db_stamp == db_stamp
+                && c.toml_stamp == toml_stamp
+                && c.cfg_stamp == cfg_stamp
+                && c.req_provider == settings.provider)
+                .then(|| (c.eff_provider.clone(), Rc::clone(&c.model)))
+        });
+        let m = if let Some((eff_p, cached_m)) = hit {
+            eff_settings.provider = eff_p;
+            cached_m
+        } else {
+            let p = match provider(self.model_flag.as_deref(), Some(&self.home)) {
+                Ok(p) => {
+                    if let Some(req_name) = settings.provider.as_deref()
+                        && !config::load_providers(&self.home)
+                            .is_ok_and(|m| m.contains_key(req_name))
+                        && let Ok(fb) = fallback_gui_provider(&self.home, settings)
+                    {
+                        eff_settings.provider = None;
+                        fb
+                    } else {
+                        p
+                    }
+                }
+                Err(_) => {
+                    let fb = fallback_gui_provider(&self.home, settings)
+                        .map_err(log10_host::error::Error::Config)?;
                     eff_settings.provider = None;
                     fb
-                } else {
-                    p
                 }
-            }
-            Err(_) => {
-                let fb = fallback_gui_provider(&self.home, settings)
-                    .map_err(log10_host::error::Error::Config)?;
-                eff_settings.provider = None;
-                fb
-            }
-        };
-        let db_stamp = std::fs::metadata(self.home.join(log10_host::db::FILE))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        let sig = format!(
-            "{}|{}|{}|{}|{:?}|{}",
-            p.cfg.format, p.cfg.base_url, p.cfg.model, p.cfg.api_key_env, p.key, db_stamp
-        );
-        let m = {
-            let mut slot = self.cached.borrow_mut();
-            if let Some((prev, m)) = slot.as_ref()
-                && *prev == sig
-            {
-                Rc::clone(m)
-            } else {
-                let m = Rc::new(p.model().map_err(log10_host::error::Error::Config)?);
-                *slot = Some((sig, Rc::clone(&m)));
-                m
-            }
+            };
+            let built = Rc::new(p.model().map_err(log10_host::error::Error::Config)?);
+            *self.cached.borrow_mut() = Some(CachedModel {
+                db_stamp,
+                toml_stamp,
+                cfg_stamp,
+                req_provider: settings.provider.clone(),
+                eff_provider: eff_settings.provider.clone(),
+                model: Rc::clone(&built),
+            });
+            built
         };
         m.send(req, &eff_settings, resolve).await
     }
@@ -751,8 +777,9 @@ async fn serve_a2a<S: Store + 'static, M: log10_host::model::Model + 'static>(
         log10_proto::OperatorId("owner".into()),
         log10_proto::RoleName("owner".into()),
     );
+    let home_dir = home.to_path_buf();
     let cells: log10_ext::a2a::Cells =
-        Rc::new(|ws: &Path| exec::launch_executor(ws).map(|l| l.cell));
+        Rc::new(move |ws: &Path| exec::launch_executor(&home_dir, ws).map(|l| l.cell));
     let (addr, jobs) = log10_ext::a2a::serve(Rc::clone(host), op, cfg, token, cells)
         .await
         .map_err(|e| e.to_string())?;
@@ -1048,6 +1075,36 @@ fn say(out: &mut impl Write, s: String) -> Result<i32, String> {
     writeln!(out, "{s}").map(|()| 0).map_err(|e| e.to_string())
 }
 
+/// A double-click of `log10.exe` (no arguments, no console) opens the window when the GUI sits
+/// beside it; from a terminal the same program is the TUI.
+fn open_gui_if_no_console() -> bool {
+    use std::io::IsTerminal;
+    if std::env::args_os().len() > 1 || std::io::stdout().is_terminal() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let name = if cfg!(windows) {
+        "log10-gui.exe"
+    } else {
+        "log10-gui"
+    };
+    let gui = dir.join(name);
+    // Null stdio: a double-click has no handles worth forwarding, and an inherited pipe (a test
+    // harness, a caller reading our stdout) would keep that caller waiting on the GUI forever.
+    gui.is_file()
+        && std::process::Command::new(gui)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+}
+
 fn main() -> ExitCode {
     // Run as `tool` (a link to this program, see scripts/package.ps1): the in-cell command that
     // calls the session's tools. Before anything else: no runtime, no home, no parsing.
@@ -1059,6 +1116,9 @@ fn main() -> ExitCode {
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
         std::process::exit(log10_cell::nested::client_main(&args));
+    }
+    if open_gui_if_no_console() {
+        return ExitCode::SUCCESS;
     }
     // The stdout lock is taken per command, never held across a runtime: the executor's tokio
     // writes stdout from blocking threads, which need that lock.
@@ -1126,31 +1186,31 @@ mod tests {
     }
 
     #[test]
-    fn default_home_is_not_the_old_apps_folder() {
+    fn default_home_is_the_log10_folder() {
         let w = default_home(true, &env(&[("LOCALAPPDATA", "/L")])).unwrap();
-        assert_eq!(w, Path::new("/L").join("log10-agent"));
+        assert_eq!(w, Path::new("/L").join("log10"));
         let x = default_home(false, &env(&[("XDG_DATA_HOME", "/X"), ("HOME", "/h")])).unwrap();
-        assert_eq!(x, Path::new("/X").join("log10-agent"));
+        assert_eq!(x, Path::new("/X").join("log10"));
         let h = default_home(false, &env(&[("HOME", "/h")])).unwrap();
-        assert_eq!(h, Path::new("/h/.local/share/log10-agent"));
+        assert_eq!(h, Path::new("/h/.local/share/log10"));
         assert!(default_home(true, &env(&[])).is_none());
     }
 
     #[test]
-    fn writing_a_home_and_key_never_touches_the_old_folder() {
+    fn writing_a_home_and_key_stays_inside_the_log10_folder() {
         let base = scratch("old");
         let b = base.display().to_string();
         let h = default_home(true, &env(&[("LOCALAPPDATA", &b)])).unwrap();
         FsStore::open(h.join("store")).unwrap();
         config::write_key(&h, "main", "sk-test").unwrap();
         std::fs::write(h.join("config.json"), "{}").unwrap();
-        assert!(!base.join("log10").exists(), "old app folder was created");
         let names: Vec<_> = std::fs::read_dir(&base)
             .unwrap()
             .flatten()
             .map(|e| e.file_name())
             .collect();
-        assert_eq!(names, ["log10-agent"]);
+        assert_eq!(names, ["log10"]);
+        assert!(h.join("config.json").is_file() && h.join("keys").is_dir());
         std::fs::remove_dir_all(&base).ok();
     }
 

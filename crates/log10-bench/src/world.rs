@@ -298,7 +298,7 @@ mod tests {
                     index.contains(&format!("{g} ({count})")) || w.tier == Tier::Full,
                     "{g}"
                 );
-                let page = catalog::search_call(&w.catalog, &json!({"group": g}), 0);
+                let (page, _) = catalog::search_call(&w.catalog, &json!({"group": g}), 0);
                 assert!(
                     page.contains("\"list\"") && !page.contains("unknown group"),
                     "{page}"

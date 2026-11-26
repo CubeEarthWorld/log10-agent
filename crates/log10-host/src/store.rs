@@ -64,7 +64,7 @@ impl Header {
                 }
                 self.title = t;
             }
-            Entry::Turn { usage, .. } | Entry::Admin(Admin::Charge { usage, .. }) => {
+            Entry::Turn { usage, .. } => {
                 let u = &mut self.usage;
                 u.input += usage.input;
                 u.output += usage.output;
@@ -73,17 +73,31 @@ impl Header {
                 u.reasoning += usage.reasoning;
                 u.cost_micros += usage.cost_micros;
             }
-            Entry::Admin(Admin::End { status, .. }) => self.state = *status,
-            Entry::Admin(Admin::Fork { parent, .. }) => self.parent = Some(parent.clone()),
+            Entry::Admin(a) => match a.as_ref() {
+                Admin::Charge { usage, .. } => {
+                    let u = &mut self.usage;
+                    u.input += usage.input;
+                    u.output += usage.output;
+                    u.cache_read += usage.cache_read;
+                    u.cache_write += usage.cache_write;
+                    u.reasoning += usage.reasoning;
+                    u.cost_micros += usage.cost_micros;
+                }
+                Admin::End { status, .. } => self.state = *status,
+                Admin::Fork { parent, .. } => self.parent = Some(parent.clone()),
+                _ => {}
+            },
             _ => {}
         }
     }
 }
 
 /// Contract:
-/// - `append` is durable when it returns; it returns the entry's 0-based position. Each session
-///   has one writer: a session another store (or process) writes is `Error::Locked`. Appends to
-///   different sessions never wait for each other.
+/// - `append` writes the entry to the journal and flushes it; one `sync` per turn makes the
+///   batch durable (a group commit). A `sync` is also taken before a front command's reply when
+///   that command depends on the entries. Each session has one writer: a session another store
+///   (or process) writes is `Error::Locked`. Appends to different sessions never wait for each
+///   other.
 /// - `read` returns the entries at positions `>= from`, checking the chain from `from` on. A log
 ///   cut mid-write reads up to its last complete entry. An unknown session reads as empty.
 /// - `header` and `list` read only the headers. A header may lag its log after a crash; the next
@@ -96,6 +110,8 @@ impl Header {
 )]
 pub trait Store {
     async fn append(&self, session: &SessionId, entry: &Entry) -> Result<Seq, Error>;
+    /// Flushes and fsyncs the session's journal: everything appended so far is durable after.
+    async fn sync(&self, session: &SessionId) -> Result<(), Error>;
     async fn read(&self, session: &SessionId, from: Seq) -> Result<Vec<Entry>, Error>;
     async fn header(&self, session: &SessionId) -> Result<Option<Header>, Error>;
     async fn list(&self) -> Result<Vec<Header>, Error>;

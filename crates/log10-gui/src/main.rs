@@ -75,7 +75,7 @@ fn args(a: &[String]) -> Result<Args, String> {
     }
 }
 
-/// `%LOCALAPPDATA%\log10-agent` / `$XDG_DATA_HOME/log10-agent`, the same home as `log10`.
+/// `%LOCALAPPDATA%\log10` / `$XDG_DATA_HOME/log10`, the same home as `log10`.
 fn default_home() -> Result<PathBuf, String> {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -83,7 +83,7 @@ fn default_home() -> Result<PathBuf, String> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-    base.map(|b| b.join("log10-agent"))
+    base.map(|b| b.join("log10"))
         .ok_or_else(|| "no data folder (LOCALAPPDATA / XDG_DATA_HOME / HOME)".into())
 }
 
@@ -157,7 +157,7 @@ mod tests {
         assert!(args(&["--home".into()]).is_err());
         assert!(args(&["--workspace".into(), "x".into()]).is_err());
         if let Ok(dir) = default_home() {
-            assert!(dir.ends_with("log10-agent"));
+            assert!(dir.ends_with("log10"));
         }
     }
 }

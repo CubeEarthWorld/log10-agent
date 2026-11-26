@@ -154,6 +154,8 @@ impl CellPlatform {
             workspace: self.workspace.clone(),
             env: vars,
             proxy: false,
+            memory_bytes: log10_host::settings::cell_memory(&self.home)
+                .map_err(io::Error::other)?,
             argv: std::iter::once(program.into())
                 .chain(args.iter().map(Into::into))
                 .collect(),

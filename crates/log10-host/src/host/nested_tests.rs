@@ -120,6 +120,7 @@ impl Cell for Fake {
                 model: "[exit 0]\nout".into(),
                 display: None,
                 exit: Some(0),
+                attachments: Vec::new(),
             }
         })
     }

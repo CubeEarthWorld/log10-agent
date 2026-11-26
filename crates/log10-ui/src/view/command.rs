@@ -91,18 +91,14 @@ pub(super) fn CommandWindow() -> Element {
                         {tf("承認待ち {}", &[&waiting_cards])}
                     }
                 }
-                div { class: "segmented-tabs", role: "tablist",
-                    button {
-                        class: "segmented-tab",
-                        role: "tab",
-                        aria_selected: tab() == CmdTab::Overview,
+                crate::ui::Tabs {
+                    crate::ui::TabTrigger {
+                        selected: tab() == CmdTab::Overview,
                         onclick: move |_| tab.set(CmdTab::Overview),
                         {t("概要")}
                     }
-                    button {
-                        class: "segmented-tab",
-                        role: "tab",
-                        aria_selected: tab() == CmdTab::Lead,
+                    crate::ui::TabTrigger {
+                        selected: tab() == CmdTab::Lead,
                         onclick: move |_| tab.set(CmdTab::Lead),
                         {t("リーダー")}
                     }
@@ -112,7 +108,7 @@ pub(super) fn CommandWindow() -> Element {
                 CmdTab::Overview => rsx! {
                     div { class: "g-side",
                         if is_empty {
-                            div { class: "command-empty-card",
+                            crate::ui::Card { class: "command-empty-card",
                                 p { class: "empty-hint", {t("承認待ちや進行中の作戦はありません。")} }
                             }
                         } else {
@@ -120,7 +116,7 @@ pub(super) fn CommandWindow() -> Element {
                                 Waiting { cards }
                             }
                             if !runs.is_empty() {
-                                h3 { class: "group-title", {tf("作戦 {}", &[&runs.len()])} }
+                                h3 { class: "group-title tnum", {tf("作戦 {}", &[&runs.len()])} }
                                 for r in runs {
                                     RunRow { key: "{r.run.0}", run: r, waiting: waiting_roots.clone() }
                                 }
@@ -131,7 +127,7 @@ pub(super) fn CommandWindow() -> Element {
                                     for (name , ms) in recent {
                                         div { class: "row",
                                             span { class: "row-title", "{cut(&name, 40)}" }
-                                            span { class: "meta", "{clock(ms)}" }
+                                            span { class: "meta tnum", "{clock(ms)}" }
                                         }
                                     }
                                 }
@@ -144,11 +140,10 @@ pub(super) fn CommandWindow() -> Element {
                         match lead {
                             Some(id) => rsx! { SessionWindow { key: "{id}", id } },
                             None => rsx! {
-                                div { class: "command-empty-card",
+                                crate::ui::Card { class: "command-empty-card",
                                     p { class: "hint", {t("リーダーとの会話はまだありません。")} }
-                                    button {
-                                        class: "btn",
-                                        "data-kind": "primary",
+                                    crate::ui::Button {
+                                        variant: crate::ui::ButtonVariant::Primary,
                                         disabled: !ctx.up(),
                                         onclick: move |_| ctx.new_lead(),
                                         {t("リーダーと話し始める")}
@@ -228,8 +223,8 @@ fn RunRow(run: Run, waiting: Vec<SessionId>) -> Element {
                 span { class: "row-meta", {tf("{} 体 · 待 {} · 走 {} · 済 {} · {} · {}", &[&n, &w, &r, &d, &clock(elapsed), &yen(cost)])} }
             }
             div { class: "row-actions",
-                button { class: "btn", disabled: true, title: t("Host に一時停止の操作がまだありません"), {t("一時停止")} }
-                button { class: "btn", disabled: true, title: t("Host に停止の操作がまだありません"), {t("止める")} }
+                crate::ui::Button { disabled: true, title: t("Host に一時停止の操作がまだありません"), onclick: move |_| {}, {t("一時停止")} }
+                crate::ui::Button { disabled: true, title: t("Host に停止の操作がまだありません"), onclick: move |_| {}, {t("止める")} }
             }
         }
         if open() {
@@ -261,7 +256,7 @@ fn AgentList(run: Run) -> Element {
                 let Some(task) = tasks.get(i).cloned() else { return rsx! {} };
                 rsx! {
                     button {
-                        class: "row-button",
+                        class: "row-button tnum",
                         onclick: move |_| ctx.open_session(&task.session),
                         "{cut(&task.name, 40)} · 段 {task.phase} · {tier_label(task.tier)} {cut(&task.model, 30)} · {task_status_label(task.status)} · {task.tokens} tok · {clock(task.elapsed_ms)}"
                     }
@@ -287,21 +282,32 @@ fn StageRow(run: String, stage: Stage) -> Element {
     let dots: Vec<Dot> = stage.dots.iter().map(|(d, _)| *d).collect();
     let has_running = dots.contains(&Dot::Running);
     let mut pulse = use_signal(|| false);
-    use_hook(move || {
+    let interval_handle = use_hook(|| {
+        use std::cell::RefCell;
+        use std::rc::Rc;
         use wasm_bindgen::JsCast;
         use wasm_bindgen::closure::Closure;
-        let Some(win) = web_sys::window() else { return };
-        let cb = Closure::<dyn FnMut()>::new(move || {
-            pulse.toggle();
-        });
-        let id = win
-            .set_interval_with_callback_and_timeout_and_arguments_0(
+        type IntervalHandle = Rc<RefCell<Option<(i32, Closure<dyn FnMut()>)>>>;
+        let holder: IntervalHandle = Rc::new(RefCell::new(None));
+        if let Some(win) = web_sys::window() {
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                pulse.toggle();
+            });
+            if let Ok(timer_id) = win.set_interval_with_callback_and_timeout_and_arguments_0(
                 cb.as_ref().unchecked_ref(),
                 650,
-            )
-            .ok();
-        cb.forget();
-        let _ = id;
+            ) {
+                *holder.borrow_mut() = Some((timer_id, cb));
+            }
+        }
+        holder
+    });
+    use_drop(move || {
+        if let Some((timer_id, _cb)) = interval_handle.borrow_mut().take()
+            && let Some(win) = web_sys::window()
+        {
+            win.clear_interval_with_handle(timer_id);
+        }
     });
     let folded = stage.folded;
     let (canvas_id, dots2) = (id.clone(), dots.clone());
@@ -316,7 +322,7 @@ fn StageRow(run: String, stage: Stage) -> Element {
         .collect();
     rsx! {
         div { class: "group",
-            p { class: "meta",
+            p { class: "meta tnum",
                 {tf("段 {} · 待 {} · 失 {} · 走 {} · 済 {}", &[&stage.phase, &stage.waiting, &stage.failed, &stage.running, &stage.done])}
             }
             // The legend also gives the canvas its colours: they are read from these elements, so

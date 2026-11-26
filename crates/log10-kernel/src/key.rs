@@ -59,13 +59,21 @@ fn web(rest: &str) -> Option<String> {
 /// `/`-separated, without empty and `.` segments; `..` is kept (the Host resolves links on the
 /// filesystem, a lexical fold would merge `a/link/..` with `a`). Case-folded on Windows.
 fn cell(rest: &str) -> String {
-    let p = rest.replace('\\', "/");
-    let p: Vec<&str> = p
-        .split('/')
+    let mut out = String::new();
+    for s in rest
+        .split(['/', '\\'])
         .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    let p = p.join("/");
-    if cfg!(windows) { p.to_lowercase() } else { p }
+    {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(s);
+    }
+    if cfg!(windows) {
+        out.to_lowercase()
+    } else {
+        out
+    }
 }
 
 /// The canonical name of a target: the namespace lowercased; `cell:`, `net:` and `web:` names
@@ -86,7 +94,43 @@ pub fn canonical_target(t: &str) -> Option<String> {
 
 /// A rule's name in the same form: canonical when it parses, else only the namespace folded
 /// (`net:`, `web:` and `*.` patterns).
-pub(crate) fn canonical_pattern(p: &str) -> String {
+///
+/// Memoized per thread by the pattern text: the result is a pure function of that text, so a
+/// changed rule set can never be served an old answer (a new text is a new key).
+pub(crate) fn canonical_pattern(p: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        // `None` value means the canonical form equals the key, avoiding a String clone on hit.
+        static MEMO: RefCell<HashMap<String, Option<String>>> = RefCell::new(HashMap::new());
+    }
+    /// shortcut: a full memo is dropped whole; one pattern per distinct rule text stays small.
+    const MEMO_MAX: usize = 4096;
+    let cached = MEMO.with(|m| m.borrow().get(p).cloned());
+    if let Some(opt) = cached {
+        return match opt {
+            None => Cow::Borrowed(p),
+            Some(c) => Cow::Owned(c),
+        };
+    }
+    let c = canonical_pattern_uncached(p);
+    let same = c == p;
+    MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= MEMO_MAX {
+            m.clear();
+        }
+        m.insert(p.to_owned(), (!same).then(|| c.clone()));
+    });
+    if same {
+        Cow::Borrowed(p)
+    } else {
+        Cow::Owned(c)
+    }
+}
+
+fn canonical_pattern_uncached(p: &str) -> String {
     if p.contains("*.") {
         return p.to_ascii_lowercase();
     }
@@ -99,18 +143,25 @@ pub(crate) fn canonical_pattern(p: &str) -> String {
 /// The names a deny or ask also applies to: the host without its port, and a web origin's host
 /// as a `net:` name (`net:evil.org` covers `web:https://evil.org:8443/x`).
 pub(crate) fn host_forms(s: &str) -> Vec<String> {
-    let strip = |hp: &str| match hp.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h.to_owned(),
-        _ => hp.to_owned(),
-    };
+    fn strip_port(hp: &str) -> &str {
+        match hp.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => hp,
+        }
+    }
     if let Some(rest) = s.strip_prefix("net:") {
-        return vec![format!("net:{}", strip(rest))];
+        let h = strip_port(rest);
+        return if h.len() == rest.len() {
+            Vec::new()
+        } else {
+            vec![format!("net:{h}")]
+        };
     }
     let Some((scheme, rest)) = s.strip_prefix("web:").and_then(|r| r.split_once("://")) else {
         return Vec::new();
     };
     let (hp, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let h = strip(hp);
+    let h = strip_port(hp);
     vec![format!("web:{scheme}://{h}/{path}"), format!("net:{h}")]
 }
 
@@ -215,13 +266,12 @@ pub fn covers(p: &str, s: &str) -> bool {
 /// `/`-separated, without empty and `.` segments; `..` is kept as a segment (no lexical fold:
 /// the Host canonicalises on the filesystem). An absolute path keeps a leading `/` marker.
 fn segments(p: &str) -> Vec<String> {
-    let p = p.replace('\\', "/");
     let mut out: Vec<String> = Vec::new();
-    if p.starts_with('/') {
+    if p.starts_with('/') || p.starts_with('\\') {
         out.push("/".to_owned());
     }
     out.extend(
-        p.split('/')
+        p.split(['/', '\\'])
             .filter(|s| !s.is_empty() && *s != ".")
             .map(str::to_owned),
     );
@@ -269,16 +319,33 @@ impl Subject {
         };
         let parsed: Option<Value> = serde_json::from_str::<Strict>(&args.0).ok().map(|s| s.0);
         let mut h = blake3::Hasher::new();
-        let mut keyed = parsed.clone();
-        if let Some(Value::Object(m)) = &mut keyed {
-            for f in paths {
-                if let Some(Value::String(s)) = m.get_mut(f) {
-                    *s = relative(s, root);
+        // A normalised copy is only needed when a path field is actually rewritten; the common
+        // call has no path fields (or none present), so the arguments are hashed by reference.
+        let keyed = parsed
+            .as_ref()
+            .filter(|v| {
+                let Value::Object(m) = v else { return false };
+                paths
+                    .iter()
+                    .any(|f| matches!(m.get(f), Some(Value::String(_))))
+            })
+            .map(|v| {
+                let mut keyed = v.clone();
+                if let Value::Object(m) = &mut keyed {
+                    for f in paths {
+                        if let Some(Value::String(s)) = m.get_mut(f) {
+                            *s = relative(s, root);
+                        }
+                    }
                 }
-            }
-        }
+                keyed
+            });
         let mut bytes = Vec::new();
-        match keyed.map(|v| canonical(&v, &mut bytes)) {
+        match keyed
+            .as_ref()
+            .or(parsed.as_ref())
+            .map(|v| canonical(v, &mut bytes))
+        {
             Some(Ok(())) => h.update(b"j").update(&bytes),
             _ => h.update(b"r").update(args.0.as_bytes()),
         };
@@ -338,6 +405,24 @@ impl Subject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_memo_never_changes_a_canonical_pattern() {
+        for p in [
+            "net:A.ORG",
+            "net:evíl.org:80",
+            "web:HTTPS://X.org:443/a/../b",
+            "*.Evil.org",
+            "cell:./a//B",
+            "plain",
+            "net:a@b",
+            "NET:a.org",
+        ] {
+            let want = canonical_pattern_uncached(p);
+            assert_eq!(canonical_pattern(p), want, "first {p}");
+            assert_eq!(canonical_pattern(p), want, "memoized {p}");
+        }
+    }
     use log10_proto::Class;
 
     fn subject(tool: &str, target: &str, class: Class, args: &str, root: &str) -> Subject {

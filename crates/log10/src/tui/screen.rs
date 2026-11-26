@@ -68,15 +68,19 @@ impl Palette {
 
 fn row(o: &mut impl Write, cells: &[Cell], pal: &Palette) -> io::Result<()> {
     let mut i = 0;
+    let mut run = String::new();
     while let Some(&(_, st)) = cells.get(i) {
-        let run: String = cells
-            .get(i..)
-            .unwrap_or_default()
-            .iter()
-            .take_while(|c| c.1 == st)
-            .map(|c| c.0)
-            .collect();
-        i += run.chars().count();
+        run.clear();
+        let tail = cells.get(i..).unwrap_or_default();
+        let mut count = 0;
+        for c in tail {
+            if c.1 != st {
+                break;
+            }
+            run.push(c.0);
+            count += 1;
+        }
+        i += count;
         if st != Sty::default() {
             if let Some(c) = pal.color(st.ink) {
                 queue!(o, SetForegroundColor(c))?;
@@ -88,7 +92,7 @@ fn row(o: &mut impl Write, cells: &[Cell], pal: &Palette) -> io::Result<()> {
                 queue!(o, SetAttribute(Attribute::SlowBlink))?;
             }
         }
-        queue!(o, Print(run))?;
+        queue!(o, Print(&run))?;
         if st != Sty::default() {
             queue!(o, SetAttribute(Attribute::Reset))?;
         }
@@ -203,20 +207,23 @@ impl Screen {
     }
 }
 
-/// The pager's page: rows `top..top+h-1` of `text` at width `w`, and a key line.
-pub fn page(text: &str, w: usize, h: usize, top: usize) -> (Vec<Vec<Cell>>, usize) {
-    let all: Vec<Vec<Cell>> = text
-        .split('\n')
+/// Pre-wraps `text` into display rows at width `w` so scrolling only slices.
+pub fn wrap_page(text: &str, w: usize) -> Vec<Vec<Cell>> {
+    text.split('\n')
         .flat_map(|l| {
             let mut line = Line::new().push(l, Sty::default());
             line.hard = true;
             layout(&line, w)
         })
-        .collect();
+        .collect()
+}
+
+/// Slices `rows[top..top+h-1]` of pre-wrapped `all` and appends the key footer.
+pub fn page_from(all: &[Vec<Cell>], h: usize, top: usize) -> (Vec<Vec<Cell>>, usize) {
     let body = h.saturating_sub(1).max(1);
     let max_top = all.len().saturating_sub(body);
     let top = top.min(max_top);
-    let mut rows: Vec<Vec<Cell>> = all.into_iter().skip(top).take(body).collect();
+    let mut rows: Vec<Vec<Cell>> = all.iter().skip(top).take(body).cloned().collect();
     let keys = format!(
         "↑↓ PgUp PgDn Home End · q か Esc で閉じる   {}/{}",
         top + 1,

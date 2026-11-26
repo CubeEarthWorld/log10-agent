@@ -1,0 +1,385 @@
+(* The scheduler of one run: crates/log10-kernel/src/sched.rs.
+   Port of spec/lean/Log10/Model/Sched.lean. Task names are `int` ids; the tier is dropped
+   (it decides nothing); a slot holds its task's fields flat. *)
+
+module Sched
+
+  use int.Int
+  use int.MinMax
+  use int.EuclideanDivision
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.Map
+  use list.FoldLeft
+  use list.Nth
+  use option.Option
+  use core.Core
+  use project.Project
+
+  (* mirrors crates/log10-proto/src/lib.rs:Status *)
+  type status = Pending | Running | Done | Failed | CancelledS
+
+  (* mirrors crates/log10-kernel/src/sched.rs:Task *)
+  type task = { t_name: int; t_after: list int; t_tokens: int; t_write: bool }
+
+  (* mirrors crates/log10-kernel/src/sched.rs:Slot (`after`: indices of the
+     dependencies) *)
+  type slot = {
+    s_name: int;
+    s_after: list int;
+    s_tokens: int;
+    s_write: bool;
+    s_phase: int;
+    s_status: status;
+  }
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State (no derivable counter) *)
+  type st = {
+    st_budget: budget;
+    tasks: list slot;
+    limit: int;
+    spent: int;
+    streak: int;
+    paused: bool;
+    replaying: bool;
+    stopped: bool;
+    human: bool;
+    warned: bool;
+    starved: bool;
+  }
+
+  (* mirrors crates/log10-kernel/src/sched.rs:Event (no Started) *)
+  type event =
+    | PlanAdded (list task)
+    | Finished (int) (bool) (int)
+    | Charged (int)
+    | Replayed
+    | Clock (int)
+    | RateLimited
+    | Succeeded
+    | Paused
+    | Resumed
+    | StoppedEv
+    | HumanActive (bool)
+
+  (* mirrors crates/log10-kernel/src/sched.rs:Wake *)
+  type wake = WakeFinished | WakeFailed | WakeBudget | WakeDeadline | WakeNoCapacity
+
+  (* mirrors crates/log10-kernel/src/sched.rs:Refusal *)
+  type refusal =
+    | RefDuplicate (int)
+    | RefUnknown (int)
+    | RefCycle
+    | RefStopped
+    | RefNotRunning (int)
+
+  (* mirrors crates/log10-kernel/src/sched.rs:Action *)
+  type action = ActStart (int) | ActWake (wake) | ActRefuse (refusal)
+
+  function is_pending (st: status) : bool = match st with
+    | Pending -> true | _ -> false end
+
+  function is_running (st: status) : bool = match st with
+    | Running -> true | _ -> false end
+
+  (* the result of one round of adding a plan (Lean: `Except Refusal (List Slot)`) *)
+  type round_result = AddOk (list slot) | AddErr (refusal)
+
+  (* the result of adding a plan (Lean: `Except Refusal State`) *)
+  type state_result = SAddOk (st) | SAddErr (refusal)
+
+  (* mirrors crates/log10-kernel/src/sched.rs:terminal *)
+  function terminal (st: status) : bool = match st with
+    | Done -> true | Failed -> true | CancelledS -> true | _ -> false end
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::new *)
+  function st_new (b: budget) : st =
+    { st_budget = b; tasks = Nil; limit = b.concurrency; spent = 0; streak = 0;
+      paused = false; replaying = false; stopped = false; human = false; warned = false;
+      starved = false }
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::resuming *)
+  function st_resuming (b: budget) : st = { (st_new b) with replaying = true }
+
+  function running_slots (s: st) : list slot =
+    filter (fun t -> is_running t.s_status) s.tasks
+
+  (* the running tokens of a slot list (a `loop`, so that the list lemmas hold) *)
+  let rec function reserved_go (l: list slot) : int
+    variant { l }
+  = match l with
+    | Nil -> 0
+    | Cons t r -> (match t.s_status with Running -> t.s_tokens | _ -> 0 end)
+      + reserved_go r
+    end
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::reserved (derived) *)
+  function reserved (s: st) : int = reserved_go s.tasks
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::running_count (derived) *)
+  function running_count (s: st) : int = length (running_slots s)
+
+  let rec function writers_go (l: list slot) : int
+    variant { l }
+  = match l with
+    | Nil -> 0
+    | Cons t r -> (match t.s_status with
+      | Running -> if t.s_write then 1 else 0 | _ -> 0 end) + writers_go r
+    end
+
+  function writers_running (s: st) : int = writers_go s.tasks
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::started (derived) *)
+  function started (s: st) : int =
+    count_gen (fun t -> is_running t.s_status || t.s_status = Done || t.s_status = Failed)
+      s.tasks
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::capacity *)
+  function capacity (s: st) : int =
+    if s.human then max 0 (s.limit - 1) else s.limit
+
+  function status_at (s: st) (i: int) : option status =
+    match nth i s.tasks with
+    | None -> None
+    | Some t -> Some t.s_status
+    end
+
+  function find_slot (s: st) (n: int) : option int =
+    find_index (fun t -> t.s_name = n) s.tasks 0
+
+  function deps_done (s: st) (t: slot) : bool =
+    forall j. mem j t.s_after -> status_at s j = Some Done
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::affordable *)
+  function affordable (s: st) (t: slot) : bool =
+    s.spent + reserved s + t.s_tokens <= s.st_budget.tokens
+    && s.started < s.st_budget.agents
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::ready *)
+  function ready (s: st) (t: slot) : bool =
+    is_pending t.s_status && deps_done s t && affordable s t
+    && running_count s < capacity s
+    && (not t.s_write || writers_running s < s.st_budget.writers)
+
+  (* a pending slot becomes cancelled *)
+  function cancel_if_pending (t: slot) : slot =
+    if is_pending t.s_status then { t with s_status = CancelledS } else t
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::stop *)
+  function stop_state (s: st) : st =
+    { s with stopped = true; tasks = map cancel_if_pending s.tasks }
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::add (`index`: name ↦ (position,
+     phase)) *)
+  function lookup (index: list (int, int, int)) (n: int) : option (int, int) =
+    match find_first (fun it -> (match it with (k, _, _) -> k = n end)) index with
+    | None -> None
+    | Some it -> Some (match it with (_, p, ph) -> (p, ph) end)
+    end
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::add (the duplicate check) *)
+  function first_dup (index: list (int, int, int)) (ts: list task) (seen: list int) :
+    option int =
+    match ts with
+    | Nil -> None
+    | Cons t rest ->
+      if lookup index t.t_name <> None || mem t.t_name seen then Some t.t_name
+      else first_dup index rest (Cons t.t_name seen)
+      end
+
+  (* one slot of `place_all` (`step`) *)
+  function place_step (base: int) (acc: (list (int, int, int), list slot)) (t: task) :
+    (list (int, int, int), list slot) =
+    let (index, new) = acc in
+    let deps = filter_map (lookup index) t.t_after in
+    let phase = fold_left (fun (m: int) (d: (int, int)) ->
+      max m (match d with (_, ph) -> ph end)) 0 deps in
+    (Cons (t.t_name, base + length new, phase) index,
+     new ++ Cons { s_name = t.t_name;
+                   s_after = map (fun d -> match d with (pos, _) -> pos end) deps;
+                   s_tokens = t.t_tokens; s_write = t.t_write; s_phase = phase;
+                   s_status = Pending } Nil)
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::add (`for task in now`) *)
+  function place_all (base: int) (acc: (list (int, int, int), list slot))
+    (ts: list task) : (list (int, int, int), list slot) =
+    match ts with
+    | Nil -> acc
+    | Cons t rest -> place_all base (place_step base acc t) rest
+    end
+
+  function known (index: list (int, int, int)) (n: int) : bool =
+    lookup index n <> None
+
+  (* every dependency of `t` is already placed *)
+  function deps_known (index: list (int, int, int)) (t: task) : bool =
+    forall a. mem a t.t_after -> lookup index a <> None
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::add (the rounds). `fuel` is
+     `range tasks.length` (the Lean measure); a round that starts nothing is a cycle. *)
+  function add_rounds (base: int) (fuel: list int) (index: list (int, int, int))
+    (new: list slot) (rest: list task) : round_result =
+    match rest with
+    | Nil -> AddOk new
+    | Cons _ _ -> match fuel with
+      | Nil -> AddErr RefCycle
+      | Cons _ f ->
+        let now = filter (deps_known index) rest in
+        let later = filter (fun t -> not (deps_known index t)) rest in
+        if now = Nil then AddErr RefCycle
+        else
+          let (index', new') = place_all base (index, new) now in
+          add_rounds base f index' new' later
+        end
+      end
+
+  (* a pending slot that depends on a failed or cancelled slot *)
+  function is_dead (ts: list slot) (t: slot) : bool =
+    is_pending t.s_status && exists j. mem j t.s_after &&
+      (match nth j ts with
+       | Some u -> u.s_status = Failed || u.s_status = CancelledS
+       | None -> false
+       end)
+
+  (* one ascending pass step of `cancel_orphans` *)
+  function cancel_step (ts: list slot) (i: int) : list slot =
+    match nth i ts with
+    | None -> ts
+    | Some t ->
+      if is_dead ts t then set_at ts i { t with s_status = CancelledS } else ts
+      end
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::cancel_orphans (in place,
+     ascending) *)
+  function cancel_orphans (ts: list slot) : list slot =
+    fold_left cancel_step ts (range (length ts))
+
+  (* mirrors crates/log10-kernel/src/sched.rs:State::add *)
+  function add_state (s: st) (ts: list task) : state_result =
+    if s.stopped then SAddErr RefStopped
+    else
+      let index = map (fun (it: (int, slot)) ->
+        match it with (i, t) -> (t.s_name, i, t.s_phase) end) (indexed s.tasks 0) in
+      match first_dup index ts Nil with
+      | Some n -> SAddErr (RefDuplicate n)
+      | None ->
+        match find_first (fun a ->
+            not (known index a) && not (mem a (map (fun t -> t.t_name) ts)))
+            (flat_map (fun t -> t.t_after) ts) with
+        | Some a -> SAddErr (RefUnknown a)
+        | None -> match add_rounds 0 (range (length ts)) index Nil ts with
+          | AddErr r -> SAddErr r
+          | AddOk new -> SAddOk { s with tasks = cancel_orphans (s.tasks ++ new) }
+          end
+        end
+      end
+
+  function count_cancelled (ts: list slot) : int =
+    count_gen (fun t -> t.s_status = CancelledS) ts
+
+  (* the state after a slot finishes *)
+  function finish_state (s: st) (i: int) (t: slot) (ok: bool) (tokens: int) : st =
+    { s with spent = s.spent + tokens;
+             tasks = cancel_orphans (set_at s.tasks i
+               { t with s_status = if ok then Done else Failed }) }
+
+  (* mirrors crates/log10-kernel/src/sched.rs:step (the Finished arm: the spend is
+     recorded as it was; a replay also takes a Pending task's finish as a fact) *)
+  function finish_slot (s: st) (i: int) (t: slot) (ok: bool) (tokens: int) :
+    (st, list action) =
+    let s1 = finish_state s i t ok tokens in
+    (s1, (if ok then Nil else Cons (ActWake WakeFailed) Nil)
+      ++ (if forall t. mem t s1.tasks -> terminal t.s_status
+          then Cons (ActWake WakeFinished) Nil else Nil))
+
+  (* mirrors crates/log10-kernel/src/sched.rs:step (the `match ev`) *)
+  function step_event (s: st) (ev: event) : (st, list action) =
+    match ev with
+    | PlanAdded ts -> match add_state s ts with
+      | SAddOk s' -> (s', if count_cancelled s'.tasks > count_cancelled s.tasks
+          then Cons (ActWake WakeFailed) Nil else Nil)
+      | SAddErr r -> (s, Cons (ActRefuse r) Nil)
+      end
+    | Finished n ok tokens -> match find_slot s n with
+      | None -> (s, Cons (ActRefuse (RefUnknown n)) Nil)
+      | Some i -> match nth i s.tasks with
+        | Some t ->
+          if is_running t.s_status || (s.replaying && is_pending t.s_status)
+          then finish_slot s i t ok tokens
+          else (s, Cons (ActRefuse (RefNotRunning n)) Nil)
+        | None -> (s, Cons (ActRefuse (RefNotRunning n)) Nil)
+        end
+      end
+    | Charged tokens -> ({ s with spent = s.spent + tokens }, Nil)
+    | Replayed -> ({ s with replaying = false }, Nil)
+    | Clock now ->
+      if not s.stopped && (match s.st_budget.deadline with
+          | Some d -> d <= now | None -> false end)
+      then (stop_state s, Cons (ActWake WakeDeadline) Nil) else (s, Nil)
+    | RateLimited ->
+      ({ s with limit = min (max (div s.limit 2) 1) s.st_budget.concurrency;
+                streak = 0 }, Nil)
+    | Succeeded ->
+      let st1 = s.streak + 1 in
+      if st1 >= max s.limit 1
+      then ({ s with limit = min (s.limit + 1) s.st_budget.concurrency; streak = 0 }, Nil)
+      else ({ s with streak = st1 }, Nil)
+    | Paused -> ({ s with paused = true }, Nil)
+    | Resumed -> ({ s with paused = false }, Nil)
+    | StoppedEv -> (stop_state s, Nil)
+    | HumanActive on -> ({ s with human = on }, Nil)
+    end
+
+  (* one ascending pass step of `start_loop` *)
+  function start_step (sa: (st, list action)) (i: int) : (st, list action) =
+    let (s1, out) = sa in
+    match nth i s1.tasks with
+    | Some t ->
+      if ready s1 t then
+        ({ s1 with tasks = set_at s1.tasks i { t with s_status = Running } },
+         out ++ Cons (ActStart t.s_name) Nil)
+      else sa
+    | None -> sa
+    end
+
+  (* mirrors crates/log10-kernel/src/sched.rs:step (the start loop, ascending) *)
+  function start_loop (s: st) : (st, list action) =
+    fold_left start_step (s, Nil) (range (length s.tasks))
+
+  (* mirrors crates/log10-kernel/src/sched.rs:step *)
+  function step (s0: st) (ev: event) : (st, list action) =
+    let (s1, out0) = step_event s0 ev in
+    (* a true spend beyond the budget stops the run *)
+    let over1 = not s1.stopped && s1.spent > s1.st_budget.tokens in
+    let (s2, out1) = if over1 then (stop_state s1, out0 ++ Cons (ActWake WakeBudget) Nil)
+      else (s1, out0) in
+    let live = not s2.paused && not s2.replaying && not s2.stopped in
+    let (s3, out2) = if live then
+        let (s', a) = start_loop s2 in
+        (s', out1 ++ a)
+      else (s2, out1) in
+    let over2 = s3.spent > 0 && s3.st_budget.tokens * 4 <= s3.spent * 5 in
+    let runnable = fun (t: slot) -> is_pending t.s_status && deps_done s3 t in
+    let idle = live && running_count s3 = 0 in
+    let stalled = idle && exists t. mem t s3.tasks && runnable t && not (affordable s3 t) in
+    let starved = idle && capacity s3 = 0
+      && exists t. mem t s3.tasks && runnable t && affordable s3 t in
+    let (s4, out3) =
+      if live && not s3.warned && (over2 || stalled)
+      then ({ s3 with warned = true }, out2 ++ Cons (ActWake WakeBudget) Nil)
+      else (s3, out2) in
+    let out4 = if starved && not s3.starved then out3 ++ Cons (ActWake WakeNoCapacity) Nil
+      else out3 in
+    ({ s4 with starved = starved }, out4)
+
+  (* the two halves of a `(state, actions)` result *)
+  function out_state (p: (st, list action)) : st = match p with (s, _) -> s end
+  function out_actions (p: (st, list action)) : list action = match p with (_, a) -> a end
+
+  (* The state after a sequence of events (the Host's fold). *)
+  function run (s: st) (evs: list event) : st =
+    fold_left (fun (s: st) (e: event) -> match step s e with (s', _) -> s' end) s evs
+
+end

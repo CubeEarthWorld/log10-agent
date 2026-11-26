@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// The wire protocol's version. `Hello` carries it and the Host refuses another; raise it on every
 /// incompatible change of these types (crate versions are not the protocol).
-pub const PROTOCOL: &str = "2";
+pub const PROTOCOL: &str = "3";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +23,8 @@ pub enum Topic {
     /// The tool list as a session sees it (`/` filtering).
     Tools(SessionId),
     Settings,
+    /// What the session spent: tokens, cost, rounds, its children (a whole value per change).
+    Stats(SessionId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +119,11 @@ pub enum Event {
         session: SessionId,
         text: String,
     },
+    /// The text streamed so far is void: the answer broke off and is asked again from the
+    /// start. Screens drop what `Partial` showed of it.
+    PartialReset {
+        session: SessionId,
+    },
     TurnDone {
         session: SessionId,
         outcome: TurnEnd,
@@ -152,6 +159,8 @@ pub enum State {
     Attention(Vec<CardView>),
     Tools(Vec<ToolInfo>),
     Settings(SettingsView),
+    /// Boxed: it lists every child.
+    Stats(Box<Stats>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +178,8 @@ pub enum Change {
     /// Upsert keyed by name.
     Tool(ToolInfo),
     Settings(SettingsView),
+    /// Boxed: it lists every child.
+    Stats(Box<Stats>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +201,52 @@ pub struct Task {
     pub tokens: u64,
     pub cost_micros: u64,
     pub elapsed_ms: u64,
+}
+
+/// What one session spent, from its log: every Turn's usage and every Charge (reviewer rounds,
+/// compaction summaries). `cost_micros` is `None` when some of it has no known price (no price
+/// in `models.toml` and none reported by the provider): never a guessed 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spent {
+    pub session: SessionId,
+    /// The task's name for a child; empty for the session itself.
+    #[serde(default)]
+    pub name: String,
+    /// The model of its last round; empty before the first.
+    pub model: String,
+    /// Model rounds (Turns a model answered).
+    pub rounds: u64,
+    pub usage: crate::Usage,
+    pub cost_micros: Option<u64>,
+    /// Time spent waiting on the model, since this Host opened the session; `None` unknown.
+    pub model_ms: Option<u64>,
+    /// Wall time of a child task since it started; `None` for a root or unknown.
+    pub elapsed_ms: Option<u64>,
+}
+
+/// The `Stats` topic: the session, each child it spawned, and the sum of all of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stats {
+    pub own: Spent,
+    pub children: Vec<Spent>,
+    /// `own` plus every child (and theirs); its cost is `None` when any part's is.
+    pub total: Spent,
+}
+
+impl Spent {
+    /// Nothing spent yet, at a known cost of 0.
+    pub fn new(session: SessionId) -> Self {
+        Self {
+            session,
+            name: String::new(),
+            model: String::new(),
+            rounds: 0,
+            usage: crate::Usage::default(),
+            cost_micros: Some(0),
+            model_ms: None,
+            elapsed_ms: None,
+        }
+    }
 }
 
 /// One card: one scope key under one set of labels in one run. Different contents are listed as
@@ -241,11 +298,12 @@ pub struct Question {
 
 /// The one message that answers every question in order (the TUI and the GUI send this).
 pub fn answers(questions: &[Question], answers: &[String]) -> String {
+    use std::fmt::Write;
     let mut s = String::from("Answers:");
     for (i, q) in questions.iter().enumerate() {
         let a = answers.get(i).map_or("", |a| a.trim());
         let a = if a.is_empty() { "(no answer)" } else { a };
-        s.push_str(&format!("\n{}. {} → {a}", i + 1, q.question.trim()));
+        write!(s, "\n{}. {} → {a}", i + 1, q.question.trim()).ok();
     }
     s
 }
@@ -274,6 +332,12 @@ pub struct ToolInfo {
     pub exposure: Exposure,
     /// Callable in the session now.
     pub loaded: bool,
+    /// Its catalog group (`skills` for a skill, the extension otherwise): the `/` list's kind.
+    #[serde(default)]
+    pub group: String,
+    /// Calling it may ask for a confirmation under the session's mode and rules ("確認あり").
+    #[serde(default)]
+    pub asks: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,6 +503,8 @@ mod tests {
             summary: "Read a file".into(),
             exposure: Exposure::Direct,
             loaded: true,
+            group: "files".into(),
+            asks: false,
         };
         let states = [
             State::Session(vec![item.clone()]),
@@ -474,6 +540,7 @@ mod tests {
                 session: sid(),
                 text: "p".into(),
             },
+            Event::PartialReset { session: sid() },
             Event::TurnDone {
                 session: sid(),
                 outcome: TurnEnd::Failed {

@@ -161,7 +161,7 @@ impl Extension for Browser {
 
     fn on_entry(&self, session: &SessionId, entry: &Entry) {
         // A session that ended takes its engine (and its throwaway profile) with it.
-        if matches!(entry, Entry::Admin(log10_proto::Admin::End { .. })) {
+        if matches!(entry.admin(), Some(log10_proto::Admin::End { .. })) {
             self.tool.engines.borrow_mut().remove(session);
         }
     }

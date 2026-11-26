@@ -61,6 +61,12 @@ const BUILTIN_PROVIDERS: &[(&str, &str, &str, &str)] = &[
         "OPENCODE_API_KEY",
     ),
     (
+        "opencode-go",
+        "chat",
+        "https://opencode.ai/zen/go/v1",
+        "OPENCODE_API_KEY",
+    ),
+    (
         "deepseek",
         "chat",
         "https://api.deepseek.com/v1",
@@ -102,6 +108,10 @@ const BUILTIN_PROVIDERS: &[(&str, &str, &str, &str)] = &[
 ];
 
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static TLS: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    if let Some(cfg) = TLS.get() {
+        return Ok(Arc::clone(cfg));
+    }
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -110,7 +120,7 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
         .map_err(|e| format!("tls: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    Ok(Arc::new(cfg))
+    Ok(Arc::clone(TLS.get_or_init(|| Arc::new(cfg))))
 }
 
 /// Spawns the background model catalog worker thread.
@@ -123,13 +133,12 @@ pub(crate) fn start(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let tls = tls_config()?;
     let sink: Arc<dyn Fn(ToPage) + Send + Sync> = Arc::new(sink);
     std::thread::Builder::new()
         .name("log10-models".into())
         .spawn(move || {
             let local = tokio::task::LocalSet::new();
-            rt.block_on(local.run_until(run(home, rx, tls, sink)));
+            rt.block_on(local.run_until(run(home, rx, sink)));
         })
         .map_err(|e| e.to_string())?;
     Ok(tx)
@@ -138,7 +147,6 @@ pub(crate) fn start(
 async fn run(
     home: PathBuf,
     mut rx: UnboundedReceiver<FetchReq>,
-    tls: Arc<rustls::ClientConfig>,
     sink: Arc<dyn Fn(ToPage) + Send + Sync>,
 ) {
     while let Some(first) = rx.recv().await {
@@ -159,6 +167,9 @@ async fn run(
                 }
             }
         }
+        let Ok(tls) = tls_config() else {
+            continue;
+        };
         if all {
             fetch_all(&home, &tls, &sink).await;
         } else {

@@ -9,6 +9,7 @@ use log10_kernel::project::{Part, Request};
 use log10_proto::{Call, CallId, Json, Usage};
 use serde_json::{Value, json};
 use std::cell::Cell;
+use std::rc::Rc;
 use tokio::sync::mpsc::{Receiver, channel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,14 +81,23 @@ pub struct Scripted {
     plan: Vec<(String, Value)>,
     provider: Provider,
     prev_total: Cell<u64>,
+    /// The wire length of the last send, shared with the wrapping `Shared` harness so the
+    /// token estimate reuses it instead of encoding the request a second time.
+    total_of: Option<Rc<Cell<u64>>>,
 }
 
 impl Scripted {
-    pub fn new(plan: Vec<(String, Value)>, provider: Provider) -> Self {
+    /// `total_of`: the `Shared` harness's wire-length cell, when one wraps this model.
+    pub fn with_total(
+        plan: Vec<(String, Value)>,
+        provider: Provider,
+        total_of: Option<Rc<Cell<u64>>>,
+    ) -> Self {
         Self {
             plan,
             provider,
             prev_total: Cell::new(0),
+            total_of,
         }
     }
 }
@@ -106,7 +116,10 @@ impl Model for Scripted {
             .filter(|p| matches!(p, Part::Call(_)))
             .count();
         // Tokens ~ bytes / 4; everything the previous request sent is a cache hit.
-        let total = (encode(req, settings, &self.provider, resolve).len() / 4) as u64;
+        let total = match &self.total_of {
+            Some(c) => c.replace(0) / 4,
+            None => (encode(req, settings, &self.provider, resolve).len() / 4) as u64,
+        };
         let cached = self.prev_total.replace(total).min(total);
         let mut usage = Usage {
             input: total - cached,

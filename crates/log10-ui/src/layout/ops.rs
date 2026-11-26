@@ -418,7 +418,7 @@ pub(crate) fn resize(d: &Desktop, bounds: Size, scale: f64) -> Desktop {
     let reg = crate::contrib::view_decls();
     let (_, nav0, command0) = crate::theme::dock_widths(d.bounds.w, d.scale);
     let width = |id: &str| {
-        geometry::rects(d, &reg)
+        geometry::rects(d, reg)
             .panes
             .iter()
             .find(|p| p.tabs.len() == 1 && p.tabs.first().is_some_and(|t| t.contrib.0 == id))
@@ -524,7 +524,7 @@ pub(crate) fn resize(d: &Desktop, bounds: Size, scale: f64) -> Desktop {
         nav,
         command,
         has_session,
-        &reg,
+        reg,
         next.scale,
     );
     next
@@ -1115,7 +1115,7 @@ mod tests {
         let reg = crate::contrib::view_decls();
         let d = crate::layout::product_default(Size { w: 1440., h: 900. });
         let project = |d: &Desktop| {
-            rects(d, &reg)
+            rects(d, reg)
                 .panes
                 .iter()
                 .find(|p| p.tabs[0].contrib.0 == "gui.project")
@@ -1125,7 +1125,7 @@ mod tests {
         };
         let fluid = project(&resize(&d, Size { w: 2560., h: 1080. }, 1.));
         assert!(fluid > project(&d), "the default dock follows the window");
-        let wide = set_split(&d, &reg, &SplitPath(vec![]), 420.).unwrap();
+        let wide = set_split(&d, reg, &SplitPath(vec![]), 420.).unwrap();
         let w = project(&wide);
         assert!(w > project(&d) + 100.);
         for size in [

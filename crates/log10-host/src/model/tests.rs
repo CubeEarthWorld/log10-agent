@@ -55,8 +55,10 @@ fn reasoning_json(f: Format) -> String {
 
 type Blobs = std::collections::HashMap<Blob, Vec<u8>>;
 
-fn res(blobs: &Blobs) -> impl Fn(&Blob) -> Option<Vec<u8>> + '_ {
-    move |b| blobs.get(b).cloned()
+macro_rules! res {
+    ($blobs:expr) => {
+        |b: &Blob| $blobs.get(b).map(Vec::as_slice)
+    };
 }
 
 fn put(blobs: &mut Blobs, s: &str) -> Blob {
@@ -158,8 +160,8 @@ fn request_n_is_a_byte_prefix_of_request_n_plus_1() {
         let (r1, r2) = (request(f, 1, &mut blobs), request(f, 2, &mut blobs));
         let p = provider(f);
         let (a, b) = (
-            encode(&r1, &settings(f), &p, &res(&blobs)),
-            encode(&r2, &settings(f), &p, &res(&blobs)),
+            encode(&r1, &settings(f), &p, &res!(&blobs)),
+            encode(&r2, &settings(f), &p, &res!(&blobs)),
         );
         // system, tools and every parameter come before the message array: identical bytes.
         let pos = find(&a, marker(f));
@@ -181,7 +183,7 @@ fn anthropic_marks_system_and_last_two_message_boundaries() {
         &r,
         &settings(Format::Anthropic),
         &provider(Format::Anthropic),
-        &res(&blobs),
+        &res!(&blobs),
     );
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
@@ -212,7 +214,7 @@ fn chat_marks_the_same_breakpoints_for_a_cache_control_model() {
     let r = request(Format::Chat, 2, &mut blobs);
     let mut s = settings(Format::Chat);
     s.model = "anthropic/claude-haiku-5.5".into();
-    let body = encode(&r, &s, &provider(Format::Chat), &res(&blobs));
+    let body = encode(&r, &s, &provider(Format::Chat), &res!(&blobs));
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&body)
@@ -234,7 +236,7 @@ fn chat_marks_the_same_breakpoints_for_a_cache_control_model() {
         &r,
         &settings(Format::Chat),
         &provider(Format::Chat),
-        &res(&blobs),
+        &res!(&blobs),
     );
     assert!(!String::from_utf8_lossy(&plain).contains("cache_control"));
 }
@@ -250,8 +252,8 @@ fn compaction_uses_the_same_encoder_and_prefix() {
             .push(msg(Role::User, vec![Part::Text("summarise".into())]));
         let p = provider(f);
         let (a, b) = (
-            encode(&normal, &settings(f), &p, &res(&blobs)),
-            encode(&compact, &settings(f), &p, &res(&blobs)),
+            encode(&normal, &settings(f), &p, &res!(&blobs)),
+            encode(&compact, &settings(f), &p, &res!(&blobs)),
         );
         assert!(b.starts_with(&a[..a.len() - 2]));
     }
@@ -263,7 +265,7 @@ fn prompt_cache_key_follows_system_and_tools_only() {
     let mut blobs = Blobs::new();
     let (r1, r2) = (request(f, 1, &mut blobs), request(f, 2, &mut blobs));
     let key = |r: &Request| {
-        let b = encode(r, &settings(f), &provider(f), &res(&blobs));
+        let b = encode(r, &settings(f), &provider(f), &res!(&blobs));
         serde_json::from_slice::<Value>(&b).unwrap()["prompt_cache_key"].clone()
     };
     assert!(key(&r1).is_string());
@@ -569,7 +571,8 @@ fn reasoning_round_trips_into_the_next_request() {
                 ),
             ],
         };
-        let body = String::from_utf8(encode(&r, &settings(f), &provider(f), &res(&blobs))).unwrap();
+        let body =
+            String::from_utf8(encode(&r, &settings(f), &provider(f), &res!(&blobs))).unwrap();
         let needle = match f {
             Format::Anthropic => r#""signature":"sig""#,
             Format::Chat => r#""reasoning_content":"think""#,
@@ -581,7 +584,7 @@ fn reasoning_round_trips_into_the_next_request() {
             let mut r2 = r.clone();
             r2.messages[1].parts[0] = Part::Reasoning(put(&mut blobs, &reasoning_json(other)));
             let b2 =
-                String::from_utf8(encode(&r2, &settings(f), &provider(f), &res(&blobs))).unwrap();
+                String::from_utf8(encode(&r2, &settings(f), &provider(f), &res!(&blobs))).unwrap();
             assert!(!b2.contains(needle), "{f:?} kept {other:?} reasoning");
         }
     }
@@ -593,7 +596,7 @@ fn reasoning_round_trips_into_the_next_request() {
         &r,
         &settings(Format::Chat),
         &provider(Format::Chat),
-        &res(&blobs),
+        &res!(&blobs),
     ))
     .unwrap();
     assert!(b.contains(r#""reasoning_content":"""#));
@@ -613,7 +616,7 @@ fn caps_table_keeps_forbidden_fields_off_the_wire() {
             provider: None,
             session: None,
         };
-        String::from_utf8(encode(&r, &s, &p, &res(&blobs))).unwrap()
+        String::from_utf8(encode(&r, &s, &p, &res!(&blobs))).unwrap()
     };
     for m in ["claude-opus-5-5", "claude-fable-5-2"] {
         let b = body(Format::Anthropic, m, "off", ToolChoice::Any);
@@ -665,9 +668,9 @@ fn caps_table_keeps_forbidden_fields_off_the_wire() {
 fn missing_blobs_are_reported() {
     let mut blobs = Blobs::new();
     let r = request(Format::Chat, 1, &mut blobs);
-    assert!(missing(&r, &res(&blobs)).is_empty());
+    assert!(missing(&r, &res!(&blobs)).is_empty());
     blobs.clear();
-    assert_eq!(missing(&r, &res(&blobs)).len(), 2);
+    assert_eq!(missing(&r, &res!(&blobs)).len(), 2);
 }
 
 #[test]
@@ -984,7 +987,7 @@ mod deferred {
 
     fn base(c: &Catalog, messages: Vec<Message>) -> Request {
         let mut tools = log10_cell::definitions().as_array().cloned().unwrap();
-        tools.extend(c.declared());
+        tools.extend(c.declared().iter().cloned());
         Request {
             system: "sys".into(),
             tools,
@@ -1031,7 +1034,7 @@ mod deferred {
         );
         let f = Format::Anthropic;
         let v: Value =
-            serde_json::from_slice(&encode(&r, &settings(f), &provider(f), &res(&blobs))).unwrap();
+            serde_json::from_slice(&encode(&r, &settings(f), &provider(f), &res!(&blobs))).unwrap();
         let content = &v["messages"][2]["content"][0]["content"];
         assert_eq!(content[0]["type"], "tool_reference", "{content}");
         assert!(
@@ -1091,8 +1094,8 @@ mod deferred {
             );
             let p = provider(f);
             let (a, b) = (
-                encode(&r1, &settings(f), &p, &res(&blobs)),
-                encode(&r2, &settings(f), &p, &res(&blobs)),
+                encode(&r1, &settings(f), &p, &res!(&blobs)),
+                encode(&r2, &settings(f), &p, &res!(&blobs)),
             );
             let (ta, tb) = (wire_tools(&a), wire_tools(&b));
             assert_eq!(

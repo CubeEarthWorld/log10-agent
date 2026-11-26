@@ -36,11 +36,16 @@ pub(super) enum Review {
 pub(super) fn parse(text: &str) -> Review {
     let t = text.trim();
     let lower = t.to_ascii_lowercase();
-    if lower.starts_with("allow") {
+    let word = |prefix: &str| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    };
+    if word("allow") {
         Review::Allow
-    } else if lower.starts_with("escalate") {
+    } else if word("escalate") {
         Review::Escalate
-    } else if lower.starts_with("deny") {
+    } else if word("deny") {
         let why: String = t
             .get(4..)
             .unwrap_or_default()
@@ -170,6 +175,9 @@ impl<S: Store, M: Model> Host<S, M> {
             return (String::new(), Review::Deny("no config".into()));
         };
         let model_id = self.role_data(&c.role).models.reviewer.unwrap_or(c.model);
+        if self.check_model_labels(&root, &model_id).is_err() {
+            return (String::new(), Review::Escalate);
+        }
         let req = request(
             &said(&root.entries.borrow()),
             &live.effective.borrow().system,
@@ -210,10 +218,11 @@ impl<S: Store, M: Model> Host<S, M> {
             Review::Deny("the reviewer did not answer".into())
         };
         // Its cost is the run's: logged in the root, where the run's charges are summed.
-        let charge = Entry::Admin(Admin::Charge {
+        let charge = Entry::Admin(Box::new(Admin::Charge {
             by: format!("reviewer {model_id}"),
             usage,
-        });
+            model: model_id.clone(),
+        }));
         self.push(&root, charge).await.ok();
         let mut d = self.denials.borrow_mut();
         let e = d.entry(live.id.clone()).or_default();
@@ -242,6 +251,7 @@ mod tests {
         );
         assert_eq!(parse("deny"), Review::Deny("no reason given".into()));
         assert!(matches!(parse("sure, go ahead"), Review::Deny(_)));
+        assert!(matches!(parse("allowing this is unsafe"), Review::Deny(_)));
         assert!(matches!(parse(""), Review::Deny(_)));
     }
 

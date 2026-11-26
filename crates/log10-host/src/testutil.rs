@@ -76,6 +76,10 @@ pub struct Scripted {
     pub bodies: RefCell<Vec<Vec<String>>>,
     /// The next this-many sends are refused as too long for the model's window.
     pub too_long: std::cell::Cell<u32>,
+    /// The next this-many streams break midway (a retryable error after some text).
+    pub broken: std::cell::Cell<u32>,
+    /// The `effort` each request was sent with.
+    pub efforts: RefCell<Vec<Option<String>>>,
 }
 
 impl Scripted {
@@ -106,12 +110,21 @@ impl Model for Scripted {
     async fn send(
         &self,
         req: &Request,
-        _: &Settings,
+        settings: &Settings,
         resolve: Resolve<'_>,
     ) -> Result<tokio::sync::mpsc::Receiver<Item>, Error> {
         if self.too_long.get() > 0 {
             self.too_long.set(self.too_long.get() - 1);
             return Err(Error::Model(ModelError::ContextLength("too long".into())));
+        }
+        if self.broken.get() > 0 {
+            self.broken.set(self.broken.get() - 1);
+            let (tx, rx) = channel(2);
+            tx.send(Ok(Event::Text("half".into()))).await.unwrap();
+            tx.send(Err(ModelError::Retryable("stream idle timeout".into())))
+                .await
+                .unwrap();
+            return Ok(rx);
         }
         let missing = crate::model::missing(req, resolve);
         if !missing.is_empty() {
@@ -123,13 +136,14 @@ impl Model for Scripted {
             .flat_map(|m| &m.parts)
             .filter_map(|p| match p {
                 log10_kernel::project::Part::Result { body, .. } => {
-                    resolve(body).map(|b| String::from_utf8_lossy(&b).into_owned())
+                    resolve(body).map(|b| String::from_utf8_lossy(b).into_owned())
                 }
                 _ => None,
             })
             .collect();
         self.bodies.borrow_mut().push(bodies);
         self.requests.borrow_mut().push(req.clone());
+        self.efforts.borrow_mut().push(settings.effort.clone());
         let events = self
             .rounds
             .borrow_mut()
@@ -165,6 +179,7 @@ impl Cell for MemCell {
                 model: format!("{tool} {args}"),
                 display: None,
                 exit: Some(0),
+                attachments: Vec::new(),
             }
         })
     }
