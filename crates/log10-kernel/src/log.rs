@@ -24,65 +24,77 @@ pub struct Log {
     links: Vec<Link>,
 }
 
-/// Compact JSON with every object's keys sorted; the map is a `BTreeMap` (no `preserve_order`
-/// in the build), so iterating it is already the sorted order (enabling that feature anywhere
-/// would change the hash).
-pub(crate) fn canonical(v: &serde_json::Value, out: &mut Vec<u8>) -> serde_json::Result<()> {
+/// Compact JSON with every object's keys sorted here: any crate in the build (genai does) can
+/// turn on serde_json's `preserve_order`, and the hashes must not depend on it.
+pub(crate) fn canonical<W: std::io::Write>(
+    v: &serde_json::Value,
+    out: &mut W,
+) -> serde_json::Result<()> {
     use serde_json::Value;
+    let write_byte = |out: &mut W, b: u8| out.write_all(&[b]).map_err(serde_json::Error::io);
     match v {
-        // No `preserve_order` anywhere in the build, so the map is a `BTreeMap`: already sorted.
         Value::Object(m) => {
-            out.push(b'{');
-            for (i, (k, v)) in m.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
+            write_byte(out, b'{')?;
+            let sorted = m.len() <= 1 || {
+                let mut prev: Option<&str> = None;
+                m.keys().all(|k| {
+                    let ok = prev.is_none_or(|p| p <= k.as_str());
+                    prev = Some(k.as_str());
+                    ok
+                })
+            };
+            if sorted {
+                for (i, (k, v)) in m.iter().enumerate() {
+                    if i > 0 {
+                        write_byte(out, b',')?;
+                    }
+                    serde_json::to_writer(&mut *out, k)?;
+                    write_byte(out, b':')?;
+                    canonical(v, out)?;
                 }
-                serde_json::to_writer(&mut *out, k)?;
-                out.push(b':');
-                canonical(v, out)?;
+            } else {
+                let mut pairs: Vec<_> = m.iter().collect();
+                pairs.sort_unstable_by_key(|(k, _)| *k);
+                for (i, (k, v)) in pairs.into_iter().enumerate() {
+                    if i > 0 {
+                        write_byte(out, b',')?;
+                    }
+                    serde_json::to_writer(&mut *out, k)?;
+                    write_byte(out, b':')?;
+                    canonical(v, out)?;
+                }
             }
-            out.push(b'}');
+            write_byte(out, b'}')?;
         }
         Value::Array(a) => {
-            out.push(b'[');
+            write_byte(out, b'[')?;
             for (i, x) in a.iter().enumerate() {
                 if i > 0 {
-                    out.push(b',');
+                    write_byte(out, b',')?;
                 }
                 canonical(x, out)?;
             }
-            out.push(b']');
+            write_byte(out, b']')?;
         }
         _ => serde_json::to_writer(&mut *out, v)?,
     }
     Ok(())
 }
 
-fn next_link_into(prev: &Link, e: &Entry, buf: &mut Vec<u8>) -> Result<Link, LogError> {
-    let encode = |err: serde_json::Error| LogError::Encode(err.to_string());
-    buf.clear();
-    canonical(&serde_json::to_value(e).map_err(encode)?, buf).map_err(encode)?;
-    let mut h = blake3::Hasher::new();
-    h.update(prev);
-    h.update(buf);
-    Ok(*h.finalize().as_bytes())
-}
-
 /// The next chain link over an entry as stored (its JSON value), not as today's `Entry` would
 /// encode it: an older writer's entry that lacks a field added since (with a serde default)
 /// still verifies. For any `Entry` `e`, `link_of(p, &to_value(e)) == next_link(p, e)`.
 pub fn link_of(prev: &Link, v: &serde_json::Value) -> Result<Link, LogError> {
-    let mut buf = Vec::new();
-    canonical(v, &mut buf).map_err(|e| LogError::Encode(e.to_string()))?;
     let mut h = blake3::Hasher::new();
     h.update(prev);
-    h.update(&buf);
+    canonical(v, &mut h).map_err(|e| LogError::Encode(e.to_string()))?;
     Ok(*h.finalize().as_bytes())
 }
 
 /// Computes the next chain link without allocating a temporary `Log` or cloning `Entry`.
 pub fn next_link(prev: &Link, e: &Entry) -> Result<Link, LogError> {
-    next_link_into(prev, e, &mut Vec::new())
+    let v = serde_json::to_value(e).map_err(|err| LogError::Encode(err.to_string()))?;
+    link_of(prev, &v)
 }
 
 impl Log {
@@ -109,9 +121,8 @@ impl Log {
 
     pub fn verify(&self) -> Result<(), LogError> {
         let mut prev = [0; 32];
-        let mut buf = Vec::new();
         for (i, (e, stored)) in self.entries.iter().zip(&self.links).enumerate() {
-            prev = next_link_into(&prev, e, &mut buf)?;
+            prev = next_link(&prev, e)?;
             if prev != *stored {
                 return Err(LogError::Corrupt(Seq(i as u64)));
             }
@@ -150,6 +161,11 @@ mod tests {
         assert_eq!(
             bytes(r#"{"a":1,"b":{"x":[1,{"p":1,"q":2}],"y":2}}"#),
             bytes(r#"{"b":{"y":2,"x":[1,{"q":2,"p":1}]},"a":1}"#),
+        );
+        // The exact bytes, with and without serde_json's `preserve_order` (CI runs both).
+        assert_eq!(
+            bytes(r#"{"b":{}, "é":[], "a\"":null, "B":{"z":{}, "a":[{}]}}"#),
+            r#"{"B":{"a":[{}],"z":{}},"a\"":null,"b":{},"é":[]}"#.as_bytes()
         );
     }
 

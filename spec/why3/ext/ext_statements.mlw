@@ -1,0 +1,428 @@
+(* ROUND 2: statements S1..S12 about ext_model.mlw (the new text of extensions.md §2.2-§2.4).
+   Statements that need an operation sequence are in ext_witnesses.mlw (generated); statements that are
+   "preserved by every operation" are in ext_lemmas.mlw (generated, one goal per operation).
+   Only `goal`s here (a goal is never assumed by another). No axiom, no assume.
+   Goals named `hole_*` are EXPECTED NOT TO PROVE: they state the property the design would need, and
+   ext_witnesses.mlw proves the counter-sequence. *)
+
+module StmInit
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+
+  (* the invariants hold in the initial state (no helper facts in the context: the provers are faster without them) *)
+  lemma init_fl_empty: forall cw u h. (init_st cw).fl[u][h] = no_ver
+  lemma init_sess_empty: forall cw i. (init_st cw).sess[i] = no_sess
+  lemma no_sess_arr: forall u n. no_sess.sarr[u][n] = None
+  lemma init_tbl: forall cw. inv_tbl (init_st cw)
+  lemma init_vote: forall cw. inv_vote (init_st cw)
+  lemma init_en: forall cw. inv_en (init_st cw)
+  lemma init_apr: forall cw. inv_apr (init_st cw)
+  lemma init_decl: forall cw. inv_decl (init_st cw)
+  lemma init_uniq_t: forall cw. inv_uniq_t (init_st cw)
+  lemma init_uniq_r: forall cw. inv_uniq_r (init_st cw)
+  lemma init_off: forall cw. inv_off (init_st cw)
+  lemma init_sess: forall cw. inv_sess (init_st cw)
+  lemma init_arr: forall cw. inv_arr (init_st cw)
+  lemma init_clock: forall cw. inv_clock (init_st cw)
+  lemma init_vneeds: forall cw. inv_vneeds (init_st cw)
+  lemma init_uniq_srv: forall cw. inv_uniq_srv (init_st cw)
+  lemma init_fresh: forall cw. inv_fresh (init_st cw)
+  lemma init_dropped: forall cw. inv_dropped (init_st cw)
+  lemma init_gone: forall cw. inv_gone (init_st cw)
+  lemma init_bnone: forall cw. inv_bnone (init_st cw)
+  lemma init_absent: forall cw. inv_absent (init_st cw)
+  goal init_all: forall cw. inv_all (init_st cw)
+end
+
+module Stm0
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+  use ext_facts_b.ExtFactsB
+
+  (* ---- the invariants hold in the initial state, and the build's built-ins keep them *)
+  (* a built-in added by the build keeps each invariant (premises: its names do not clash, dup-free) *)
+  goal build_tbl: forall s u d v. inv_tbl s -> inv_tbl (with_builtin s u d v)
+  goal build_vote: forall s u d v. inv_vote s -> inv_vote (with_builtin s u d v)
+  goal build_en: forall s u d v. inv_en s -> inv_en (with_builtin s u d v)
+  goal build_off: forall s u d v. inv_off s -> inv_off (with_builtin s u d v)
+  goal build_sess: forall s u d v. inv_sess s -> (forall i. (s.sess[i]).sapr[u] = None) -> inv_sess (with_builtin s u d v)
+  goal build_arr: forall s u d v. inv_arr s -> inv_arr (with_builtin s u d v)
+  goal build_decl: forall s u d v. inv_decl s -> decl_ok d -> inv_decl (with_builtin s u d v)
+  goal build_apr: forall s u d v. inv_apr s -> inv_apr (with_builtin s u d v)
+  lemma wb_ot: forall s u d v w. not (s.units[u]).present -> (other_t (with_builtin s u d v) w <-> (other_t s w \/ w = u))
+  lemma wb_or: forall s u d v w. not (s.units[u]).present -> (other_r (with_builtin s u d v) w <-> (other_r s w \/ w = u))
+  lemma wb_adecl: forall s u d v w. adecl (with_builtin s u d v) w = (if w = u then d else adecl s w)
+  lemma wb_uniq_t: forall s u d v. not (s.units[u]).present -> inv_uniq_t s -> not (tclash s u d) -> inv_uniq_t (with_builtin s u d v)
+  lemma wb_uniq_r: forall s u d v. not (s.units[u]).present -> inv_uniq_r s -> not (rclash_u s u d) -> inv_uniq_r (with_builtin s u d v)
+  goal build_vneeds: forall s u d v. inv_vneeds s -> (v -> d.d_needs = Nil) -> inv_vneeds (with_builtin s u d v)
+  goal build_uniq_t:forall s u d v. inv_uniq_t s -> inv_decl s -> not (s.units[u]).present -> not (tclash s u d) -> inv_uniq_t (with_builtin s u d v)
+  goal build_uniq_r: forall s u d v. inv_uniq_r s -> not (s.units[u]).present -> not (rclash_u s u d) -> inv_uniq_r (with_builtin s u d v)
+
+
+end
+
+module Stm1
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+  use ext_facts_b.ExtFactsB
+
+  (* ============================================================ S1: approved bytes = read bytes *)
+  goal s1_read_means_table_matches: forall s i u s'. inv_tbl s -> op_read s i u = Done s' ->
+    exists h. (s.sess[i]).sapr[u] = Some h /\ (s.fl[u][h]).vtbl = Some h /\ (s.fl[u][h]).vdisk = h
+  goal s1_approve_records_shown: forall s id h s'. step s Person (Approve id h) = Done s' ->
+    h = (s.units[id]).newest /\ (s.fl[id][h]).vdisk = h /\ (s'.units[id]).approved = Some h /\
+    ((s'.fl[id])[h]).vtbl = Some h
+  (* tampering touches one version only, and no approval record *)
+  goal s1_tamper_isolated: forall s a u h c s' u2 h2. step s a (DiskEdit u h c) = Done s' ->
+    (u2 <> u \/ h2 <> h) -> s'.fl[u2][h2] = s.fl[u2][h2] /\ s'.units = s.units
+  goal s1_tamper_needs_person_or_cell_write: forall s a u h c s'. step s a (DiskEdit u h c) = Done s' ->
+    a = Person \/ s.cell_wr
+  goal s1_os_cell_cannot_edit: forall s a u h c. not s.cell_wr -> a <> Person -> step s a (DiskEdit u h c) = Refused Tab
+
+
+end
+
+module Stm2
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+  use ext_facts_b.ExtFactsB
+
+  (* ============================================================ S2 / S11: the array and the generation are fixed *)
+  (* (the per-operation statement is s2_s11_generation_frozen in ext_lemmas.mlw) *)
+  goal s11_old_version_readable: forall s i u h. inv_sess s -> (s.sess[i]).live -> (s.sess[i]).sapr[u] = Some h ->
+    (s.units[u]).present -> (s.units[u]).epoch = (s.sess[i]).sep[u] -> (s.sess[i]).sfz[u] -> ver_ok s u h ->
+    op_read s i u = Done s
+  (* H5: a resumed session keeps its recorded array and role, and uses the CURRENT generation for the rest;
+     so the folder of its old version is not needed (w_s11_resume_uses_current_generation) *)
+  goal s11_resume_uses_current_generation: forall s a i s' u. step s a (Resume i) = Done s' ->
+    (s'.sess[i]).sapr[u] = (s.units[u]).approved /\ (s'.sess[i]).sep[u] = (s.units[u]).epoch /\
+    (s'.sess[i]).sarr = (s.sess[i]).sarr /\ (s'.sess[i]).srole = (s.sess[i]).srole
+  goal s11_resume_sees_folder: forall s a i s' u h. inv_apr s -> step s a (Resume i) = Done s' ->
+    (s.units[u]).present -> not (s.units[u]).builtin -> (s'.sess[i]).sapr[u] = Some h -> (s'.fl[u][h]).vin
+  goal s11_remove_unreadable_at_once: forall s a id s' i. step s a (Remove id) = Done s' ->
+    forall s2. op_read s' i id <> Done s2
+  goal s11_remove_keeps_array: forall s a id s' i. step s a (Remove id) = Done s' -> (s'.sess[i]).sarr = (s.sess[i]).sarr
+
+
+end
+
+module Stm3
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+  use ext_facts_b.ExtFactsB
+
+  (* ============================================================ S3 *)
+  goal s3a_direct_only_from_named: forall s i u n t. inv_arr s -> (s.sess[i]).sarr[u][n] = Some t ->
+    t.texpo = Direct -> mem u (s.sess[i]).srole.rexts
+  goal s3b_star_always_has_bridge: forall s rl p. rl.rstar -> (mk_sess s rl p).sbridge
+  goal s3b_bridge_only_from_named: forall s rl p. not rl.rstar -> (mk_sess s rl p).sbridge -> named_search s rl.rexts
+  goal s3b_named_search_depends_on_named_only: forall s1 s2 l.
+    (forall u. mem u l -> (active s1 u <-> active s2 u) /\ (s1.units[u]).mflag = (s2.units[u]).mflag /\ utools s1 u = utools s2 u) ->
+    (named_search s1 l <-> named_search s2 l)
+  goal s3c_model_false_contributes_nothing: forall s rl u n. not (s.units[u]).mflag -> arr_at s rl u n = None
+  goal s3_naming_wins: forall s rl u n t. mem u rl.rexts -> arr_at s rl u n = Some t -> t.texpo = (tool_of (find (utools s u) n)).texpo
+  goal s3_star_forces_deferred: forall s rl u n t. not (mem u rl.rexts) -> arr_at s rl u n = Some t -> t.texpo = Search
+  (* S3d / H6: model=false hides everything the unit shows to the model (tools, text). `text_in` is defined in the
+     model as: the unit was active and shown (model flag) when the session started. *)
+  goal s3d_model_false_text_not_in_context: forall s i u. not (s.sess[i]).smf[u] -> not (text_in s i u)
+  goal s3d_start_records_model_flag: forall s rl p u. ((mk_sess s rl p).smf[u] = (s.units[u]).mflag)
+  lemma sm_base: forall s id b u. base_active (res_set_model s id b) u <-> base_active s u
+  lemma sm_adecl: forall s id b u. adecl (res_set_model s id b) u = adecl s u
+  let rec lemma act_sm (s: st) (id: int) (b: bool) (f: list int) : unit
+    ensures { forall u. act (res_set_model s id b) f u <-> act s f u }
+    variant { f }
+  = match f with Nil -> () | Cons _ g -> act_sm s id b g end
+  let lemma act_sm_active (s: st) (id: int) (b: bool) (u: int) : unit
+    ensures { active (res_set_model s id b) u <-> active s u }
+  = act_sm s id b fuel4
+  goal s3d_set_model_keeps_activity: forall s id b u. active (res_set_model s id b) u <-> active s u
+  goal s3d_set_model_keeps_votes: forall s id b u. ((res_set_model s id b).units[u]).vote = (s.units[u]).vote /\
+    ((res_set_model s id b).units[u]).enabled = (s.units[u]).enabled /\ ((res_set_model s id b).units[u]).present = (s.units[u]).present
+  goal s3d_person_call_ignores_model_flag: forall s i u n. (s.sess[i]).live -> (s.units[u]).present ->
+    (s.units[u]).epoch = (s.sess[i]).sep[u] -> (s.units[u]).builtin -> (s.sess[i]).sfz[u] ->
+    ((s.units[u]).builtin \/ ver_ok s u (aid (s.sess[i]).sapr[u])) -> find (stools s (s.sess[i]) u) n <> None ->
+    op_call s Person i u n = Done s
+
+
+end
+
+module Stm4
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+  use ext_facts_b.ExtFactsB
+
+  (* ============================================================ S4 *)
+  goal s4_model_false_not_callable: forall s a i u n. a <> Person -> (s.sess[i]).sarr[u][n] = None ->
+    forall s2. op_call s a i u n <> Done s2
+  goal s4b_person_can_call: forall s i u n. (s.sess[i]).live -> (s.units[u]).present ->
+    (s.units[u]).epoch = (s.sess[i]).sep[u] -> (s.sess[i]).sfz[u] ->
+    ((s.units[u]).builtin \/ ver_ok s u (aid (s.sess[i]).sapr[u])) -> find (stools s (s.sess[i]) u) n <> None ->
+    op_call s Person i u n = Done s
+  (* H2: an MCP tool name has its server in it, so names of two servers differ, and an MCP name is never a declared one *)
+  goal h2_mcp_names_differ_between_servers: forall sv1 sv2 n1 n2. 0 <= n1 < 1000000 -> 0 <= n2 < 1000000 -> sv1 <> sv2 ->
+    1000000 * (sv1 + 1) + n1 <> 1000000 * (sv2 + 1) + n2
+  goal h2_mcp_name_never_declared_name: forall sv n1 n2. sv >= 0 -> 0 <= n1 < 1000000 -> 0 <= n2 < 1000000 ->
+    1000000 * (sv + 1) + n1 <> n2
+  goal h2_install_refuses_reserved_prefix: forall s a id d h t. t.tname >= 1000000 -> mem t d.d_tools -> step s a (Install id d h) = Refused Tab
+  goal h2_update_refuses_reserved_prefix: forall s a id d h t. t.tname >= 1000000 -> mem t d.d_tools -> step s a (Update id d h) = Refused Tab
+  goal h2_server_name_clash_refused_at_approve: forall s id h v. (s.units[id]).present -> not (s.units[id]).builtin ->
+    h = (s.units[id]).newest -> (s.fl[id][h]).vin -> (s.fl[id][h]).vdisk = h -> v <> id -> other_t s v ->
+    (s.fl[id][h]).vdecl.d_srv >= 0 -> (adecl s v).d_srv = (s.fl[id][h]).vdecl.d_srv -> step s Person (Approve id h) = Refused Tab
+  goal h2_server_name_clash_refused_at_enable: forall s a id v. (s.units[id]).present -> ((s.units[id]).builtin \/ (s.units[id]).approved <> None) ->
+    v <> id -> other_t s v -> (adecl s id).d_srv >= 0 -> (adecl s v).d_srv = (adecl s id).d_srv -> step s a (Enable id) = Refused Tab
+  goal h2_announced_names_stay_in_the_servers_namespace: forall s u h ts s' t. op_mcp s u h ts = Done s' ->
+    mem t s'.mcp_live[u][h] -> exists n. 0 <= n < 1000000 /\ t.tname = 1000000 * ((decl_v s u h).d_srv + 1) + n
+  (* H9: servers belong to (unit, version); a generation sees only the servers of the approved versions it started with *)
+  let rec lemma find_mem (l: list tool) (n: int) : unit
+    ensures { forall t. find l n = Some t -> mem t l /\ t.tname = n }
+    variant { l }
+  = match l with Nil -> () | Cons _ r -> find_mem r n end
+  lemma arr_info: forall s rl u n t. arr_at s rl u n = Some t -> active s u /\ (exists t0. mem t0 (utools s u) /\ t0.tname = n)
+  lemma act_other: forall s u. active s u -> other_t s u
+  lemma tools_split: forall s u t0. mem t0 (utools s u) -> mem t0 (adecl s u).d_tools \/ mem t0 s.mcp_live[u][aid (s.units[u]).approved]
+  lemma decl_small_b: forall s u t0. inv_decl s -> (s.units[u]).builtin -> mem t0 (s.units[u]).bdecl.d_tools -> 0 <= t0.tname < 1000000
+  lemma decl_small_i: forall s u h t0. inv_decl s -> (s.fl[u][h]).vin -> mem t0 (s.fl[u][h]).vdecl.d_tools -> 0 <= t0.tname < 1000000
+  lemma other_t_approved_vin: forall s u. inv_apr s -> other_t s u -> not (s.units[u]).builtin -> (s.fl[u][aid (s.units[u]).approved]).vin
+  lemma decl_small: forall s u t0. inv_decl s -> inv_apr s -> other_t s u -> mem t0 (adecl s u).d_tools -> 0 <= t0.tname < 1000000
+  lemma mcp_big: forall s u t0. inv_fresh s -> mem t0 s.mcp_live[u][aid (s.units[u]).approved] ->
+    (adecl s u).d_srv >= 0 /\ 1000000 * ((adecl s u).d_srv + 1) <= t0.tname < 1000000 * ((adecl s u).d_srv + 2)
+  goal h9_array_names_unique_within_a_generation: forall s rl u v n t t2. inv_all s -> arr_at s rl u n = Some t -> arr_at s rl v n = Some t2 -> u = v
+  goal h9_call_uses_own_generation: forall s a i u n s'. step s a (Call i u n) = Done s' ->
+    ((s.units[u]).builtin \/ ver_ok s u (aid (s.sess[i]).sapr[u])) /\
+    (a <> Person -> find (utools_v s u (aid (s.sess[i]).sapr[u])) n <> None /\ (s.sess[i]).sarr[u][n] <> None)
+  goal h9_approve_does_not_stop_running_servers: forall s id h u g. (s.fl[u][g]).vin -> used s u g ->
+    (res_approve s id h).mcp_live[u][g] = s.mcp_live[u][g]
+  goal h9_remove_stops_its_servers: forall s id g. (res_remove s id).mcp_live[id][g] = Nil
+  goal h9_disable_keeps_servers: forall s id. (res_disable s id).mcp_live = s.mcp_live
+  (* H10: the recorded source of a tool is the unit it was recorded under; a call dispatched to another unit is refused *)
+  (* H10, doc §2.3: the source of a recorded tool is (unit id, install id) [+ server name]; update and approve keep the
+     install id, remove deletes it, a reinstall gets a new one. ASSUMPTION (a modelling choice, not an axiom): the install
+     id of a unit is `clock` at its installation and `clock` only grows (inv_clock), i.e. install ids are never reused. *)
+  goal h10_call_needs_recorded_source_and_install: forall s a i u n s2. a <> Person -> op_call s a i u n = Done s2 ->
+    (s.sess[i]).sarr[u][n] <> None /\ (s.units[u]).epoch = (s.sess[i]).saep[u]
+  goal h10_update_keeps_install_id: forall s id d h u. ((res_update s id d h).units[u]).epoch = (s.units[u]).epoch
+  goal h10_approve_keeps_install_id: forall s id h u. ((res_approve s id h).units[u]).epoch = (s.units[u]).epoch
+  goal h10_reinstall_gets_a_new_install_id: forall s id d h. inv_clock s ->
+    ((res_install (res_remove s id) id d h).units[id]).epoch <> (s.units[id]).epoch
+  goal h10_resume_keeps_recorded_install_ids: forall s a i s'. step s a (Resume i) = Done s' -> (s'.sess[i]).saep = (s.sess[i]).saep
+  goal h10_foreign_source_refused: forall s a i u n. a <> Person -> (s.sess[i]).sarr[u][n] = None -> forall s2. op_call s a i u n <> Done s2
+  goal h10_old_rule_allows_what_new_rule_refuses: forall s a i u u0 n. (s.sess[i]).sarr[u][n] = None -> (s.sess[i]).sarr[u0][n] <> None ->
+    (s.sess[i]).live -> (s.units[u]).present -> (s.units[u]).epoch = (s.sess[i]).sep[u] ->
+    ((s.units[u]).builtin \/ ver_ok s u (aid (s.sess[i]).sapr[u])) ->
+    find (utools_v s u (aid (s.sess[i]).sapr[u])) n <> None ->
+    (tool_of (find (utools_v s u (aid (s.sess[i]).sapr[u])) n)).tdef = (tool_of (s.sess[i]).sarr[u0][n]).tdef ->
+    a <> Person -> op_call_old s a i u n = Done s /\ op_call s a i u n = Refused Tab
+  (* ... but it holds for declared tools *)
+  goal s4_declared_names_unique: forall s u v n t t2. inv_all s -> active s u -> active s v ->
+    mem t (adecl s u).d_tools -> mem t2 (adecl s v).d_tools -> t.tname = n -> t2.tname = n -> u = v
+
+
+end
+
+module Stm5
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+  use ext_facts_b.ExtFactsB
+
+  (* ============================================================ S5 *)
+  goal s5_installed_never_votes: forall s u. inv_vote s -> (s.units[u]).vote -> (s.units[u]).builtin
+  goal s5_project_write_changes_nothing_else: forall s a v s'. step s a (WriteProject v) = Done s' ->
+    s'.units = s.units /\ s'.fl = s.fl /\ s'.sess = s.sess /\ s'.bases = s.bases
+  goal s5_install_refuses_vote: forall s a id d h. d.d_vote -> step s a (Install id d h) = Refused Tab
+  goal s5_update_refuses_vote: forall s a id d h. d.d_vote -> step s a (Update id d h) = Refused Tab
+  (* H1: a voting unit has no needs; its activity is its own `enabled`. The per-operation statement
+     s5_vote_stays_active is in ext_lemmas.mlw; here: a voting unit's activity is just enabled/present/builtin *)
+  goal h1_vote_activity_is_enabled: forall s u. inv_vneeds s -> (s.units[u]).vote -> (s.units[u]).builtin -> (s.units[u]).present ->
+    (s.units[u]).enabled -> active s u
+  goal h1_build_refuses_vote_with_needs: forall s u d v. (v -> d.d_needs = Nil) -> inv_vneeds s -> inv_vneeds (with_builtin s u d v)
+
+  (* H4: needs cycles are refused at approve, on the approved versions including the one being approved *)
+  goal h4_approve_cycle_refused: forall s id h. (s.units[id]).present -> not (s.units[id]).builtin -> h = (s.units[id]).newest ->
+    (s.fl[id][h]).vin -> (s.fl[id][h]).vdisk = h -> not (clash_apr s id (s.fl[id][h]).vdecl) ->
+    reach s fuel4 (s.fl[id][h]).vdecl.d_needs id -> step s Person (Approve id h) = Refused Tab
+  goal h4_install_and_update_do_not_check_cycles: forall s id d h. not (s.units[id]).present -> not d.d_front -> not d.d_vote -> decl_ok d ->
+    step s Person (Install id d h) = Done (res_install s id d h)
+
+  (* H3: the whole version is compared with its table before a tool call (command tool, bin/, MCP start) *)
+  goal h3_call_needs_table: forall s a i u n. (s.sess[i]).live -> (s.units[u]).present -> (s.units[u]).epoch = (s.sess[i]).sep[u] ->
+    not (s.units[u]).builtin -> not (ver_ok s u (aid (s.sess[i]).sapr[u])) -> step s a (Call i u n) = Refused Tab
+
+
+end
+
+module Stm6
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+  use ext_facts_b.ExtFactsB
+
+  (* ============================================================ S6 *)
+  (* S6a (the per-operation statements s6_* are in ext_lemmas.mlw) *)
+  goal s6_front_cannot_install: forall s id d h. step s Front (Install id d h) = Refused Tab
+  goal s6_front_cannot_approve: forall s id h. step s Front (Approve id h) = Refused Tab
+  goal s6_front_cannot_update: forall s id d h. step s Front (Update id d h) = Refused Tab
+  goal s6_field_cannot_do_any_trust_op: forall s id h d. step s Field (Approve id h) = Refused Tab /\
+    step s Field (Install id d h) = Refused Tab /\ step s Field (Update id d h) = Refused Tab
+  goal s6_approve_refuses_stale_hash: forall s id h. (s.units[id]).present -> not (s.units[id]).builtin -> h <> (s.units[id]).newest -> step s Person (Approve id h) = Refused Tab
+
+
+end
+
+module Stm7
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+  use ext_facts_b.ExtFactsB
+
+  (* ============================================================ S8 *)
+  function listed_mark (s: st) (u: int) : bool = (s.fl[u][aid (s.units[u]).approved]).voff
+  goal s8_mark_follows_hash: forall s u h. inv_off s -> (s.fl[u][h]).vin -> (s.fl[u][h]).voff = s.idx[h]
+  lemma lm_vin: forall s id h. inv_apr s -> h >= 0 -> (s.units[id]).present -> not (s.units[id]).builtin ->
+    aid (s.units[id]).approved = h -> (s.fl[id][h]).vin
+  lemma lm_update: forall s id d h. inv_apr s -> h >= 0 -> (s.units[id]).present -> not (s.units[id]).builtin ->
+    ((res_update s id d h).fl[id][aid (s.units[id]).approved]).voff = (s.fl[id][aid (s.units[id]).approved]).voff
+  goal s8c_update_keeps_listed_mark: forall s id d h s'. inv_apr s -> h >= 0 -> step s Person (Update id d h) = Done s' ->
+    listed_mark s' id = listed_mark s id
+  goal s8_install_marks_by_hash: forall s id d h s'. step s Person (Install id d h) = Done s' ->
+    ((s'.fl[id])[h]).voff = s.idx[h]
+
+
+end
+
+module Stm8
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+  use ext_facts_b.ExtFactsB
+
+  (* ============================================================ S9 *)
+  goal s9a_home_role_wins: forall s a i n u r p s'. s.bases[n] <> None -> step s a (Start i n u r p) = Done s' ->
+    (s'.sess[i]).srole = role_of s.bases[n]
+  lemma active_base_s9: forall s u. active s u -> base_active s u
+  lemma active_or: forall s u. active s u -> other_r s u
+  goal s9b_one_provider: forall s u v n r1 r2. inv_all s -> provides s u n r1 -> provides s v n r2 -> u = v
+  goal s9c_unit_role_loses_privileges: forall s a i n u r p s'. s.bases[n] = None -> step s a (Start i n u r p) = Done s' ->
+    (s'.sess[i]).srole = strip r /\ not (s'.sess[i]).srole.rcell /\ not (s'.sess[i]).srole.rstop /\ not (s'.sess[i]).srole.rmodels
+
+
+end
+
+module Stm9
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+  use ext_facts_b.ExtFactsB
+
+  (* ============================================================ S12 *)
+  goal s12_total: forall s a o. match step s a o with Refused w -> (w = Tab \/ w = Imp) | Done s2 -> s2 = s2 end
+  goal s12_active_means_base_active: forall s u. active s u -> base_active s u
+  goal s12_active_needs_hold: forall s u n. active s u -> mem n (adecl s u).d_needs -> base_active s n
+  goal s12_install_not_enabled: forall s id d h s'. step s Person (Install id d h) = Done s' -> not (s'.units[id]).enabled /\ not (active s' id)
+  goal s12_approve_enables: forall s id h s'. step s Person (Approve id h) = Done s' -> (s'.units[id]).enabled
+  goal s12_install_over_present_id: forall s a id d h. (s.units[id]).present -> a = Person -> step s a (Install id d h) = Refused Tab
+  goal s12_update_builtin_refused: forall s a id d h. (s.units[id]).present -> (s.units[id]).builtin -> a = Person -> step s a (Update id d h) = Refused Tab
+  goal s12_remove_builtin_refused: forall s a id. (s.units[id]).present -> (s.units[id]).builtin -> step s a (Remove id) = Refused Tab
+  goal s12_over_budget_refused: forall s a i n u r p. not (s.sess[i]).sact -> s.over[n] -> s.bases[n] <> None -> step s a (Start i n u r p) = Refused Tab
+  goal s12_removed_provider_fails_next_call: forall s i. (s.sess[i]).live -> (s.sess[i]).sprov >= 0 ->
+    not (s.units[(s.sess[i]).sprov]).present -> op_model_call s i = Refused Tab
+  goal s12_resume_keeps_recorded_role: forall s a i s'. step s a (Resume i) = Done s' -> (s'.sess[i]).srole = (s.sess[i]).srole /\ (s'.sess[i]).sarr = (s.sess[i]).sarr
+  goal s12_name_clash_refused_at_approve: forall s id h. (s.units[id]).present -> not (s.units[id]).builtin ->
+    h = (s.units[id]).newest -> (s.fl[id][h]).vin -> (s.fl[id][h]).vdisk = h -> clash_apr s id (s.fl[id][h]).vdecl ->
+    step s Person (Approve id h) = Refused Tab
+  goal s12_name_clash_refused_at_enable: forall s a id. (s.units[id]).present -> ((s.units[id]).builtin \/ (s.units[id]).approved <> None) ->
+    clash_en s id (adecl s id) -> step s a (Enable id) = Refused Tab
+
+  (* The places where the table is silent and the model chose "refused" (Imp). Each is provable; each is a
+     decision the design owner should confirm or write into §2.4. *)
+  goal gap_approve_absent: forall s id h. not (s.units[id]).present -> step s Person (Approve id h) = Refused Imp
+  goal gap_remove_absent: forall s a id. not (s.units[id]).present -> step s a (Remove id) = Refused Imp
+  goal gap_enable_absent: forall s a id. not (s.units[id]).present -> step s a (Enable id) = Refused Imp
+  goal gap_disable_absent: forall s a id. not (s.units[id]).present -> step s a (Disable id) = Refused Imp
+  goal gap_set_model_absent: forall s a id b. not (s.units[id]).present -> step s a (SetModel id b) = Refused Imp
+  goal gap_approve_builtin: forall s id h. (s.units[id]).present -> (s.units[id]).builtin -> step s Person (Approve id h) = Refused Imp
+  goal gap_start_existing_id: forall s a i n u r p. (s.sess[i]).sact -> step s a (Start i n u r p) = Refused Imp
+  goal gap_disk_edit_missing_folder: forall s u h c. not (s.fl[u][h]).vin -> step s Person (DiskEdit u h c) = Refused Imp
+  goal gap_add_base_by_front: forall s n r. step s Front (AddBase n r) = Refused Imp
+
+
+end
+
+module Stm10
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+  use ext_facts_b.ExtFactsB
+
+  (* ============================================================ negative checks *)
+  goal neg_false_in_same_context: forall s: st, a: actor, o: op. false
+  goal neg_never_refused: forall s: st, a: actor, o: op, w: why. step s a o <> Refused w
+  goal neg_always_done: forall s: st, a: actor, o: op, s': st. step s a o = Done s'
+
+end

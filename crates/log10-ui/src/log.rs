@@ -160,8 +160,7 @@ pub(crate) fn rows(items: &[Item], done: bool) -> Vec<Row> {
                     let mut views = Vec::new();
                     let mut files = Vec::new();
                     for c in calls {
-                        let v =
-                            serde_json::from_str::<Value>(&c.args.0).unwrap_or(Value::Null);
+                        let v = serde_json::from_str::<Value>(&c.args.0).unwrap_or(Value::Null);
                         views.push(call_view_of(c, &v));
                         if let Some(f) = change_of(&v, c) {
                             files.push(f);

@@ -1,0 +1,244 @@
+(* Name canonicalisation: crates/log10-kernel/src/key.rs (host, net, web, cell,
+   canonical_target, canonical_wildcard, canonical_pattern).
+
+   The parsers and std functions the code calls are declared here WITHOUT a definition, and
+   no axiom is stated about them: every goal that needs a property of one takes it as an
+   explicit hypothesis. They are
+     host_parse   url::Host::parse (IDNA, percent-decoding, IP parsing)
+     url_*        url::Url::parse and its accessors
+     parse_u16    str::parse::<u16> on a string of ASCII digits
+     port_str     u16::to_string
+     lw           str::to_lowercase (only `cell` on Windows uses it)
+   A string is a `list int` of bytes (see name.mlw). `win` is `cfg!(windows)`. *)
+
+module Canon
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use name.Name
+
+  type hres = HDomain (list int) | HIp (list int) | HFail
+
+  function host_parse (h: list int) : hres
+
+  type urlv
+
+  function url_parse (s: list int) : option urlv
+
+  (* `!u.username().is_empty() || u.password().is_some() || u.query().is_some()
+      || u.fragment().is_some()` *)
+  predicate url_refused (u: urlv)
+
+  function url_host_str (u: urlv) : option (list int)
+
+  function url_port (u: urlv) : option int
+
+  function url_scheme (u: urlv) : list int
+
+  function url_path (u: urlv) : list int
+
+  function parse_u16 (p: list int) : option int
+
+  function port_str (n: int) : list int
+
+  function lw (x: list int) : list int
+
+  (* `to_ascii_lowercase` *)
+  function lc (c: int) : int = if 65 <= c /\ c <= 90 then c + 32 else c
+
+  function lower (x: list int) : list int =
+    match x with Nil -> Nil | Cons c r -> Cons (lc c) (lower r) end
+
+  (* `d.strip_suffix('.').unwrap_or(&d)`: one root dot only *)
+  function strip_dot1 (d: list int) : list int =
+    match strip_suffix (Cons dot Nil) d with Some x -> x | None -> d end
+
+  (* mirrors crates/log10-kernel/src/key.rs:host *)
+  function host (h: list int) : option (list int) =
+    match host_parse h with
+    | HFail -> None
+    | HIp s -> Some s
+    | HDomain d -> let d' = strip_dot1 d in if labels_ok d' then Some d' else None
+    end
+
+  (* mirrors crates/log10-kernel/src/key.rs:net *)
+  function net (rest: list int) : option (list int) =
+    if mem slash rest \/ mem 64 rest \/ mem 63 rest \/ mem 35 rest then None
+    else if port_suffix rest then
+      (match parse_u16 (after_last_colon rest) with
+       | None -> None
+       | Some pv -> (match host (before_last_colon rest) with
+         | None -> None
+         | Some h -> Some (h ++ Cons colon (port_str pv))
+         end)
+       end)
+    else host rest
+
+  function port_part (p: option int) : list int =
+    match p with Some n -> Cons colon (port_str n) | None -> Nil end
+
+  (* the string `web` builds from a parsed url and a normalised host *)
+  function web_render (u: urlv) (h: list int) : list int =
+    url_scheme u ++ (sep3 ++ (h ++ (port_part (url_port u) ++ url_path u)))
+
+  (* mirrors crates/log10-kernel/src/key.rs:web *)
+  function web (rest: list int) : option (list int) =
+    match url_parse rest with
+    | None -> None
+    | Some u -> if url_refused u then None
+      else match url_host_str u with
+        | None -> None
+        | Some hs -> (match host hs with
+          | None -> None
+          | Some h -> Some (web_render u h)
+          end)
+        end
+    end
+
+  (* ---- cell ---- *)
+
+  predicate is_sep (c: int) = c = slash \/ c = 92
+
+  (* `rest.split(['/', '\\'])` *)
+  function segs_go (cur x: list int) : list (list int) =
+    match x with
+    | Nil -> Cons cur Nil
+    | Cons c r -> if is_sep c then Cons cur (segs_go Nil r)
+      else segs_go (cur ++ Cons c Nil) r
+    end
+
+  (* `.filter(|s| !s.is_empty() && *s != ".")` *)
+  predicate keep (s: list int) = s <> Nil /\ s <> Cons dot Nil
+
+  function keep_segs (l: list (list int)) : list (list int) =
+    match l with
+    | Nil -> Nil
+    | Cons s r -> if keep s then Cons s (keep_segs r) else keep_segs r
+    end
+
+  (* the segments joined by '/' (the `out.push('/')` before every segment but the first) *)
+  function join_slash (l: list (list int)) : list int =
+    match l with
+    | Nil -> Nil
+    | Cons s Nil -> s
+    | Cons s r -> s ++ Cons slash (join_slash r)
+    end
+
+  function cell_core (x: list int) : list int = join_slash (keep_segs (segs_go Nil x))
+
+  (* mirrors crates/log10-kernel/src/key.rs:cell *)
+  function cell (win: bool) (x: list int) : list int =
+    if win then lw (cell_core x) else cell_core x
+
+  (* ---- canonical_target ---- *)
+
+  constant ns_cell : list int = Cons 99 (Cons 101 (Cons 108 (Cons 108 Nil)))
+  constant ns_net : list int = Cons 110 (Cons 101 (Cons 116 Nil))
+  constant ns_web : list int = Cons 119 (Cons 101 (Cons 98 Nil))
+
+  (* `t.split_once(':')` *)
+  function before_colon (t: list int) : list int =
+    match t with
+    | Nil -> Nil
+    | Cons x r -> if x = colon then Nil else Cons x (before_colon r)
+    end
+
+  function after_colon (t: list int) : list int =
+    match t with
+    | Nil -> Nil
+    | Cons x r -> if x = colon then r else after_colon r
+    end
+
+  (* mirrors crates/log10-kernel/src/key.rs:canonical_target *)
+  function canonical_target (win: bool) (t: list int) : option (list int) =
+    if not (mem colon t) then Some t
+    else
+      let ns = lower (before_colon t) in
+      let rest = after_colon t in
+      if ns = ns_cell then Some (ns ++ Cons colon (cell win rest))
+      else if ns = ns_net then
+        (match net rest with None -> None | Some x -> Some (ns ++ Cons colon x) end)
+      else if ns = ns_web then
+        (match web rest with None -> None | Some x -> Some (ns ++ Cons colon x) end)
+      else Some (ns ++ Cons colon rest)
+
+  (* ---- canonical_wildcard and canonical_pattern ---- *)
+
+  (* `c.matches(&mark).count()` (positions; the marks have no self-overlap, see below) *)
+  function count_sub (m x: list int) : int =
+    match x with
+    | Nil -> 0
+    | Cons _ r -> (match strip_prefix m x with Some _ -> 1 | None -> 0 end) + count_sub m r
+    end
+
+  (* `c.replacen(&mark, rep, 1)` *)
+  function replace_first (m x rep: list int) : list int =
+    match x with
+    | Nil -> Nil
+    | Cons a r -> (match strip_prefix m x with
+      | Some t -> rep ++ t
+      | None -> Cons a (replace_first m r rep)
+      end)
+    end
+
+  (* "wildcard" followed by n zeros: the mark `starred(n)` writes in place of the `*` *)
+  constant wildcard : list int =
+    Cons 119 (Cons 105 (Cons 108 (Cons 100 (Cons 99 (Cons 97 (Cons 114 (Cons 100 Nil)))))))
+
+  let rec function zeros_k (k: int) : list int variant { k } =
+    if k <= 0 then Nil else Cons 48 (zeros_k (k - 1))
+
+  function mark_k (k: int) : list int = wildcard ++ zeros_k k
+
+  (* `starred(n)` of crates/log10-kernel/src/key.rs:canonical_wildcard: the pattern folded
+     with the mark in place of `*`, accepted when the mark occurs exactly once, and the mark
+     put back as `*` *)
+  function starred (win: bool) (p: list int) (n: int) : option (list int) =
+    match canonical_target win (star_head p ++ (mark_k n ++ Cons dot (star_dom p))) with
+    | None -> None
+    | Some c -> if count_sub (mark_k n) c = 1
+      then Some (replace_first (mark_k n) c (Cons star Nil)) else None
+    end
+
+  let rec function nums (n m: int) : list int variant { m + 1 - n } =
+    if n > m then Nil else Cons n (nums (n + 1) m)
+
+  (* `find_map` over the candidate sizes, in order *)
+  function cw_list (win: bool) (p: list int) (ns: list int) : option (list int) =
+    match ns with
+    | Nil -> None
+    | Cons n r -> (match starred win p n with
+      | Some c -> if starred win p (n + 1) = Some c then Some c else cw_list win p r
+      | None -> cw_list win p r
+      end)
+    end
+
+  (* mirrors crates/log10-kernel/src/key.rs:canonical_wildcard *)
+  function canonical_wildcard (win: bool) (p: list int) : option (list int) =
+    if has_star p then cw_list win p (nums 0 (length p)) else None
+
+  (* mirrors crates/log10-kernel/src/key.rs:open_prefix: `net:<host>:` (any port) keeps the
+     host's canonical form; everything else is lowercased as ASCII *)
+  function open_prefix (p: list int) : list int =
+    if mem colon p /\ lower (before_colon p) = ns_net then
+      (match strip_suffix (Cons colon Nil) (after_colon p) with
+       | None -> lower p
+       | Some r -> (match host r with
+         | Some h -> net_pre ++ (h ++ Cons colon Nil)
+         | None -> lower p
+         end)
+       end)
+    else lower p
+
+  (* mirrors crates/log10-kernel/src/key.rs:canonical_pattern_uncached *)
+  function canonical_pattern (win: bool) (p: list int) : list int =
+    match (if has_star p then canonical_wildcard win p else canonical_target win p) with
+    | Some c -> c
+    | None -> open_prefix p
+    end
+
+end

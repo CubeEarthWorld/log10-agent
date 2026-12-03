@@ -5,23 +5,28 @@ The formal model of `spec/v2/design.md` §3 and §6 was written in Lean 4
 `scripts/lean-prove.sh` were then removed, so this Why3 tree is the only formal model.
 This file is the mapping: every Lean definition and every Lean statement has a Why3
 counterpart with the same meaning. `model/statements.sha256` freezes the model
-definition modules (`core`, `batch`, `brief`, `grant`, `mandate`, `project`, `sched`)
-and the two statements files; the `lemmas_*.mlw` files are proof scaffolding, are not
-frozen, and can only add facts (never weaken a statement). Editing a frozen file makes
-`scripts/why3-prove.sh` refuse to run until the hash list is regenerated on purpose:
+definition modules and the statements files. For `statements_kernel.mlw` it also
+freezes `lemmas_k_*.mlw` and `witnesses_kernel.mlw`: predicates its goals use as premises
+or conclusions (`host_idem`, `shape_ok`, `wild_with`, `enc_first_ok`, `nodup`, …) are
+defined there. The other `lemmas_*.mlw` files are proof scaffolding, are not frozen, and
+can only add facts (never weaken a statement). Editing a frozen file makes
+`scripts/why3-prove.sh` refuse to run until the hash list is regenerated on purpose. Hash
+LF files only, as `.gitattributes` stores them: hashes of CRLF copies fail in CI.
 
 ```
-cd spec/why3 && sha256sum model/core.mlw model/batch.mlw model/brief.mlw \
-  model/grant.mlw model/mandate.mlw model/project.mlw model/sched.mlw \
-  model/statements_*.mlw > model/statements.sha256
+cd spec/why3 && sha256sum \
+  model/{core,batch,brief,grant,mandate,project,sched}.mlw \
+  model/{attention,canon,chain,cond,name,pin,recover,recover_bridge,seal,verdict,wire}.mlw \
+  model/memory.mlw model/lemmas_k_*.mlw model/statements_*.mlw model/witnesses_kernel.mlw \
+  > model/statements.sha256
 ```
 
 Run the whole loop (Docker image `log10-why3`: Why3 1.8, cvc5, z3):
 
 ```
 docker build -t log10-why3 spec/why3
-scripts/why3-prove.sh            # inventory
-scripts/why3-prove.sh --strict   # exit 1 while any goal is unproved
+bash scripts/why3-prove.sh            # inventory
+bash scripts/why3-prove.sh --strict   # exit 1 while any goal is unproved
 ```
 
 ## Model definitions (131 in Lean)
@@ -56,18 +61,18 @@ Invariants (`Statements/Invariants.lean` → `statements_invariants.mlw`):
 | `authorize_only_on_allow` | same | proved |
 | `answer_grants_only_on_allow` | same | proved |
 | `nested_only_outside_allow` | same | proved |
-| `nested_labels_tighten_next` | same | unproved (the helper with the same name in `lemmas_grant` times out) |
+| `nested_labels_tighten_next` | same | proved |
 | `reviewer_answer_is_once` | same | proved |
 | `tightening_never_loosens` | same | proved |
 | `developer_deny_final` | same | proved |
 | `more_labels_never_loosen` | same | proved |
 | `project_prefix` | same | proved |
 | `lineage_le_root` | same | proved |
-| `budget_never_exceeded` | same (+ nonnegative budget) | unproved (needs the scheduler step invariants) |
-| `starts_within_budget` | same | unproved (needs the start-loop bound) |
+| `budget_never_exceeded` | same (+ nonnegative budget) | proved |
+| `starts_within_budget` | same | proved |
 | `labels_monotone` | same | proved |
 | `child_labels_inherited` | same | proved |
-| `outside_allow_needs_rule` | same | unproved (helper `decide_loose_allow_rule` times out) |
+| `outside_allow_needs_rule` | same | proved |
 | `restricted_needs_human` | same | proved |
 | `plan_partitions_in_order` | same | proved |
 | `plan_no_clash_in_group` | same | proved |
@@ -82,24 +87,61 @@ Optimizations (`Statements/Optimizations.lean` → `statements_optimizations.mlw
 |---|---|---|
 | `decide_unjudged_noop_when_ask` | same | proved |
 | `decide_restricted_noop_when_askHuman` | same | proved |
-| `layer_single_pass_equiv` | same | unproved (single-pass vs multi-pass fold) |
+| `layer_single_pass_equiv` | same | proved |
 | `insertLabels_mem_equiv` | same | proved |
-| `sched_complete_no_new_orphans` | same | unproved (needs an invariant over `cancel_orphans`) |
-| `project_resultsFor_equiv` | same | unproved (needs an induction over the tail) |
+| `sched_complete_no_new_orphans` | same | proved |
+| `project_resultsFor_equiv` | same | proved |
 
 ## Proof scaffolding (`lemmas_*.mlw`)
 
 `lemmas_core` / `lemmas_project` / `lemmas_grant` / `lemmas_mandate` / `lemmas_batch`
-/ `lemmas_brief` / `lemmas_sched` carry the list, fold, projection, mandate, planner,
-brief and scheduler lemmas; `lemmas_decide` carries the layer and `decide` lemmas.
-Scaffolding facts that are not yet proved are written as `goal`, never as `lemma` and
-never as an `axiom`: Why3 would otherwise let later goals assume them.
+/ `lemmas_brief` / `lemmas_sched` / `lemmas_budget` carry the list, fold, projection,
+mandate, planner, brief and scheduler lemmas; `lemmas_decide`, `lemmas_roles`,
+`lemmas_hits`, `lemmas_lay`, `lemmas_mono` and `lemmas_unfold` carry the layer and
+`decide` lemmas; `lemmas_layer` carries the single-pass fold. Scaffolding facts that are
+not yet proved are written as `goal`, never as `lemma` and never as an `axiom`: Why3
+would otherwise let later goals assume them.
 
-`scripts/why3-prove.sh` prints the live inventory. Measured status (cvc5, z3 as the
-fallback, `split_vc`, 45 s per goal): 23 of the 30 statements are proved. Unproved:
-`nested_labels_tighten_next`, `outside_allow_needs_rule` (the `decide` monotonicity
-lemmas in `lemmas_decide` time out), `budget_never_exceeded` and `starts_within_budget`
-(the scheduler step invariants are not ported yet), `layer_single_pass_equiv`,
-`sched_complete_no_new_orphans` and `project_resultsFor_equiv` (they need the single-pass
-fold, the `cancel_orphans` and the `find_result` inductions). Their `goal` text is the
-frozen statement, so they are obligations, not gaps in the model.
+The modules are small on purpose: a lemma in a goal's context can make it time out. Run
+the whole loop, not one file, after adding a lemma or a `use`.
+
+`scripts/why3-prove.sh` prints the live inventory. Measured status (2026-12-01; cvc5,
+then z3 for 10 s, then cvc5 with `inline_goal`; `split_vc`, 30 s per goal): all 30
+statements and every lemma are proved (311 goals, 0 unproved), with no `axiom`, `assume`
+or `admit`.
+
+That run was before the kernel parts below were added. With them, frozen (27 files), one
+`--strict` run on 2026-12-02 proved all 675 goals with 0 unproved and exit code 0. Some proofs
+take more than 30 s on a busy machine (`go_bridge` 33 s), so the script tries a goal that is
+still open with cvc5 at four times the limit last. With `pin.mlw` and its goals added (P1),
+one `--strict` run on 2026-12-02 proved all 694 goals with 0 unproved. `wire.mlw` (P2) makes
+30 frozen files; the `--strict` run with it proved all 698 goals with 0 unproved.
+
+## Kernel parts beyond the Lean model (`statements_kernel.mlw`)
+
+| Goals | Rust | Model |
+|---|---|---|
+| `n1`–`n7` | `key.rs`: `under`, `covers`, `host_forms`, the canonical names, the instance-key preimage | `name.mlw`, `canon.mlw` |
+| `c1`–`c3` | `decide.rs`: argument conditions, the early returns without digests | `cond.mlw` |
+| `a1`–`a8` | `attention.rs`: `ask`, `answer`, `withdraw`, the verdict join | `attention.mlw`, `verdict.mlw` |
+| `s1`–`s3` | `seal.rs`: `take`, the answers, `restore` | `seal.mlw` |
+| `l1`–`l5` | `log.rs`: the chain, `canonical` JSON | `chain.mlw` |
+| `r1`–`r4` | `recover.rs` | `recover.mlw`, `recover_bridge.mlw` |
+| `p1`–`p4` | host `open`/`record`/`refresh`/`prepare`, `catalog.rs`, the `tools` and `role_data` of `Admin::Config` | `pin.mlw` |
+| `w1`–`w2` | `wire.rs` `SetSecret`/`Models`, their dispatch in `transport.rs` | `wire.mlw` |
+
+What these do not prove:
+
+- The parsers and std (`url`, IDNA, `u16`, `to_lowercase`) are abstract. N2, N3 and N7 take
+  what they need of them as premises, and Why3 has no witness that those premises can hold
+  together. Rust tests sample them: `any_canonical_name_is_stable` (N2), `the_star_never_moves`
+  and `a_wildcard_pattern_is_canonical_like_a_target` (N3, N7). N3 also leaves out the empty
+  domain (`net:*.`), which matches nothing.
+- blake3 is injective by premise (L3), and the JSON scalars' encoding is self-delimiting by
+  premise (L5). `Encode` errors are left out.
+- R2 ties `recover.mlw` to `project.mlw`. That `project.rs` pairs the same way is by reading.
+  Repeated and empty ids are inside R1–R3, but have no concrete witness.
+- The models mirror the Rust code by reading, not by extraction.
+- Not modelled: the details on a card, `Verdict::used`, the `holds` comparisons, strict JSON,
+  `relative`, the argument hash of `Subject::new`, `labels.rs`, what the Host does with answered
+  rules, and concurrency other than `Seal::take` as an atomic swap.

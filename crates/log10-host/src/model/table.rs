@@ -75,18 +75,37 @@ impl Info {
     }
 }
 
+/// An embedding model's facts (extensions §5.2), by model id: `[embed."<id>"]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Embedding {
+    /// Length of the vectors kept.
+    pub dimension: usize,
+    /// What the model returns when longer than `dimension`: the vector is cut to `dimension` and
+    /// normalised again here. Only for models trained for it (Matryoshka); unset is `dimension`.
+    pub native: Option<usize>,
+    /// The vectors are scaled to length 1.
+    pub normalize: bool,
+    /// Put before every query text, and before every document text.
+    pub query_prefix: String,
+    pub document_prefix: String,
+    pub max_tokens: Option<u32>,
+    /// Restricted labels the model may be shown, as for chat models.
+    pub labels: Vec<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     #[serde(default)]
     models: BTreeMap<String, Info>,
+    #[serde(default)]
+    embed: BTreeMap<String, Embedding>,
 }
 
-fn parse(text: &str, what: &str) -> Result<BTreeMap<String, Info>, String> {
+fn parse(text: &str, what: &str) -> Result<File, String> {
     // The message names the file and the position, never the text (it may hold a key by mistake).
-    toml::from_str::<File>(text)
-        .map(|f| f.models)
-        .map_err(|e| format!("{what}: invalid ({})", e.message()))
+    toml::from_str::<File>(text).map_err(|e| format!("{what}: invalid ({})", e.message()))
 }
 
 /// The part after the last `/`, nothing from `:` on, `.` as `-`.
@@ -96,7 +115,7 @@ fn normalise(model: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Table(BTreeMap<String, Info>);
+pub struct Table(BTreeMap<String, Info>, BTreeMap<String, Embedding>);
 
 impl Table {
     /// The shipped table.
@@ -104,7 +123,10 @@ impl Table {
         // The shipped file is checked by a test; a broken one would only leave the table empty.
         static CACHE: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
         CACHE
-            .get_or_init(|| Self(parse(BUILTIN, "builtin models.toml").unwrap_or_default()))
+            .get_or_init(|| match parse(BUILTIN, "builtin models.toml") {
+                Ok(f) => Self(f.models, f.embed),
+                Err(_) => Self(BTreeMap::new(), BTreeMap::new()),
+            })
             .clone()
     }
 
@@ -134,11 +156,16 @@ impl Table {
                 );
             }
         }
-        map.extend(Self::builtin().0);
-        let mut t = Self(map);
+        let builtin = Self::builtin();
+        map.extend(builtin.0);
+        let mut t = Self(map, builtin.1);
         let path = home.join(FILE);
         match crate::tool::read_text(&path) {
-            Ok(s) => t.0.extend(parse(&s, &path.display().to_string())?),
+            Ok(s) => {
+                let f = parse(&s, &path.display().to_string())?;
+                t.0.extend(f.models);
+                t.1.extend(f.embed);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {}", path.display(), e.kind())),
         }
@@ -158,6 +185,11 @@ impl Table {
 
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.0.keys().map(String::as_str)
+    }
+
+    /// An embedding model's row, by its exact id: no guessing for vector spaces.
+    pub fn embedding(&self, model: &str) -> Option<&Embedding> {
+        self.1.get(model)
     }
 }
 

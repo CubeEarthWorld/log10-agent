@@ -63,11 +63,22 @@ impl Output {
     }
 }
 
-/// What a running call may use: its session's cell and the session's cancel signal.
+/// What a running call may use: its session's cell and the session's cancel signal, and the
+/// rules its gate reads (to compute labels that hold under them, as long-term memory does).
 pub struct Cx<'a> {
     pub session: &'a SessionId,
     pub cell: &'a dyn Cell,
     pub cancel: watch::Receiver<bool>,
+    /// The session's rules: settings, role, and its and its root's answers. Extension votes are
+    /// cast per touch and name no labels, so they are not here.
+    pub rules: &'a log10_kernel::decide::Rules,
+    /// The session's mandate's rules (a child's tightening rules; a root has none).
+    pub mandate: &'a [log10_proto::Rule],
+    /// The session's labels at this call (its log's and what is in flight), from the Host: an
+    /// extension keeps no copy of its own, which a resumed session would not refill.
+    pub labels: Labels,
+    /// The session's role, as its config records it.
+    pub role: &'a str,
 }
 
 /// Files under the user's home directory, the one place besides the cell an extension reads from
@@ -75,12 +86,20 @@ pub struct Cx<'a> {
 /// not leave it.
 pub trait Home {
     fn read(&self, rel: &str) -> Option<String>;
+    /// A file's bytes as stored (an installed unit's files are checked against their hashes).
+    fn read_bytes(&self, _rel: &str) -> Option<Vec<u8>> {
+        None
+    }
     /// The names (not paths) in a directory, sorted; empty when it does not exist.
     fn list(&self, rel: &str) -> Vec<String>;
     /// Replaces a file (whole, or not at all). Only the Host's own state goes through this (an
     /// approval), never anything a model said; a read-only home refuses.
     fn write(&self, _rel: &str, _text: &str) -> Result<(), String> {
         Err("this home is read-only".into())
+    }
+    /// The folder, for a home on the file system: the state table is written under its lock.
+    fn root(&self) -> Option<&std::path::Path> {
+        None
     }
 }
 
@@ -111,6 +130,10 @@ impl Home for FsHome {
         read_text(&self.path(rel)?).ok()
     }
 
+    fn read_bytes(&self, rel: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.path(rel)?).ok()
+    }
+
     fn write(&self, rel: &str, text: &str) -> Result<(), String> {
         let p = self.path(rel).ok_or("bad path")?;
         let fail = |e: std::io::Error| format!("{rel}: {}", e.kind());
@@ -120,6 +143,10 @@ impl Home for FsHome {
         let tmp = p.with_extension("tmp");
         std::fs::write(&tmp, text).map_err(fail)?;
         std::fs::rename(&tmp, &p).map_err(fail)
+    }
+
+    fn root(&self) -> Option<&std::path::Path> {
+        Some(&self.0)
     }
 
     fn list(&self, rel: &str) -> Vec<String> {
@@ -159,6 +186,9 @@ pub struct SessionCx<'a> {
     /// Where the session runs: workspace files are read through it, never directly.
     pub cell: &'a dyn Cell,
     pub home: &'a dyn Home,
+    /// The units whose text the model is shown in this session: working, `model = true` and
+    /// the role's (named or through `"*"`). Text of any other unit stays out of the context.
+    pub shown: &'a std::collections::BTreeSet<String>,
 }
 
 /// (id, title, state) of a stored session.
@@ -297,12 +327,43 @@ pub trait Extension {
     fn session_context<'a>(&'a self, _cx: &'a SessionCx<'a>) -> LocalBoxFuture<'a, Vec<Part>> {
         Box::pin(async move { self.context() })
     }
+    /// Text for `<env>` cued by the session's first utterance `said` (long-term memory's recall,
+    /// extensions §6.2), and the labels it carries. Called once, before that utterance is
+    /// logged, for the extensions with a unit shown in the session; the Host logs it as a
+    /// System Said carrying those labels. Nothing by default.
+    fn first_said<'a>(
+        &'a self,
+        _cx: &'a Cx<'a>,
+        _said: &'a log10_proto::Entry,
+    ) -> LocalBoxFuture<'a, (Vec<Part>, Labels)> {
+        Box::pin(async { (Vec::new(), Labels::default()) })
+    }
     /// A tightening vote on one touch of a call: `Ask` or `Deny` (an `Allow` is ignored).
     fn vote(&self, _touch: &Touch, _call: &Call) -> Option<Permit> {
         None
     }
+    /// It casts votes ([`Extension::vote`]): its units are marked `votes`, so only a person
+    /// turns them off. An extension that overrides `vote` says so here.
+    fn votes(&self) -> bool {
+        false
+    }
     /// Sees every entry appended to any session (notices, checks, counts). It cannot change it.
     fn on_entry(&self, _session: &SessionId, _entry: &log10_proto::Entry) {}
+    /// The built-in units it brings (extensions.md §2.1); by default one, named by its id.
+    /// Tools of another unit say so with the group `unit:<id>`.
+    fn units(&self) -> Vec<crate::ext::Manifest> {
+        vec![crate::ext::Manifest::builtin(self.id())]
+    }
+    /// What it skipped while loading (a broken unit, a name taken): shown to the person once.
+    fn notices(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Its session text also carries installed units' text (their `AGENTS.md`), which belongs to
+    /// those units: it is asked whenever an installed unit is shown in the session, even with
+    /// its own units off, and keeps to `SessionCx::shown` itself.
+    fn carries_units(&self) -> bool {
+        false
+    }
 }
 
 fn valid_name(n: &str) -> bool {
@@ -343,6 +404,11 @@ impl Registry {
 
     pub fn get(&self, name: &str) -> Option<&Rc<dyn Tool>> {
         self.tools.get(name).map(|(t, _)| t)
+    }
+
+    /// The tool `name` with the id of the extension it came from.
+    pub fn entry(&self, name: &str) -> Option<(&Rc<dyn Tool>, &str)> {
+        self.tools.get(name).map(|(t, g)| (t, g.as_str()))
     }
 
     /// (tool, the id of the extension it came from), by name.

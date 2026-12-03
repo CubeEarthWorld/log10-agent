@@ -102,7 +102,7 @@ pub fn internal(ip: IpAddr) -> bool {
                 || (x == 198 && (y == 18 || y == 19))
         }
         IpAddr::V6(a) => {
-            let [s0, s1, s2, s3, _, _, s6, s7] = a.segments();
+            let [s0, s1, s2, _, _, _, s6, s7] = a.segments();
             let v4 = |hi: u16, lo: u16| {
                 let [a, b] = hi.to_be_bytes();
                 let [c, d] = lo.to_be_bytes();
@@ -118,7 +118,7 @@ pub fn internal(ip: IpAddr) -> bool {
                 || (s0 == 0x64 && s1 == 0xff9b && v4(s6, s7))
                 || (s0 == 0x2002 && v4(s1, s2))
                 || (s0 == 0x2001 && s1 == 0x0db8)
-                || (s0 == 0x2001 && s1 == 0 && s2 == 0 && s3 == 0)
+                || (s0 == 0x2001 && s1 == 0)
         }
     }
 }
@@ -714,5 +714,15 @@ mod tests {
                 assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
             })
             .await;
+    }
+
+    #[test]
+    fn teredo_prefix_is_internal() {
+        let teredo: IpAddr = "2001:0000:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap();
+        let teredo2: IpAddr = "2001:0000:1234::1".parse().unwrap();
+        let public_v6: IpAddr = "2001:0001::1".parse().unwrap();
+        assert!(internal(teredo));
+        assert!(internal(teredo2));
+        assert!(!internal(public_v6));
     }
 }

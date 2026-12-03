@@ -1,0 +1,89 @@
+(* The sealed authority: crates/log10-kernel/src/seal.rs.
+   `Seal::take` is the swap on the process-wide `TAKEN` flag; answers, the rule a scoped answer
+   adds (`AnswerRule::new`) and `Seal::restore` are modelled field by field. Class and
+   label ids are `int`s; a label set is a canonical (sorted, duplicate-free) list, as the
+   `BTreeSet` it mirrors. *)
+
+module Seal
+
+  use int.Int
+  use list.List
+  use option.Option
+
+  (* mirrors crates/log10-proto/src/lib.rs:Scope *)
+  type scp = Once | Session | Run | Always
+
+  (* mirrors crates/log10-proto/src/lib.rs:Choice *)
+  type choice = CAllow | CDeny
+
+  (* mirrors crates/log10-proto/src/entry.rs:By *)
+  type byk = Operator int | Reviewer
+
+  (* mirrors crates/log10-proto/src/lib.rs:ScopeKey *)
+  type scope_key = { k_tool: list int; k_target: list int; k_cls: int }
+
+  (* mirrors crates/log10-kernel/src/seal.rs:AnswerRule (the Rule it wraps) *)
+  type arule = {
+    ar_tool: list int;
+    ar_target: list int;
+    ar_cls: int;
+    ar_labels: list int;
+    ar_value: choice;
+  }
+
+  (* mirrors crates/log10-kernel/src/seal.rs:AnswerRule::new *)
+  function answer_rule (k: scope_key) (ls: list int) (c: choice) : arule =
+    { ar_tool = k.k_tool; ar_target = k.k_target; ar_cls = k.k_cls; ar_labels = ls;
+      ar_value = c }
+
+  (* mirrors crates/log10-kernel/src/seal.rs:Answer *)
+  type answer = {
+    a_by: byk;
+    a_req: int;
+    a_inst: int;
+    a_choice: choice;
+    a_scope: scp;
+  }
+
+  (* mirrors crates/log10-kernel/src/seal.rs:Operator::answer *)
+  function operator_answer (role req inst: int) (c: choice) (sc: scp) : answer =
+    { a_by = Operator role; a_req = req; a_inst = inst; a_choice = c; a_scope = sc }
+
+  (* mirrors crates/log10-kernel/src/seal.rs:Reviewer::answer *)
+  function reviewer_answer (req inst: int) (c: choice) : answer =
+    { a_by = Reviewer; a_req = req; a_inst = inst; a_choice = c; a_scope = Once }
+
+  (* the answers the module can build: only the two constructors above *)
+  predicate sealed_answer (a: answer) =
+    (exists role req inst c sc. a = operator_answer role req inst c sc)
+    \/ (exists req inst c. a = reviewer_answer req inst c)
+
+  (* mirrors crates/log10-proto/src/entry.rs:Admin::Answer *)
+  type admin = {
+    ad_req: int;
+    ad_inst: int;
+    ad_key: scope_key;
+    ad_labels: list int;
+    ad_choice: choice;
+    ad_scope: scp;
+    ad_by: byk;
+  }
+
+  (* mirrors crates/log10-kernel/src/seal.rs:Seal::restore *)
+  function restore (a: admin) : option arule =
+    match a.ad_by with
+    | Operator _ -> match a.ad_scope with
+      | Once -> None
+      | _ -> Some (answer_rule a.ad_key a.ad_labels a.ad_choice)
+      end
+    | Reviewer -> None
+    end
+
+  (* ---- Seal::take: `!TAKEN.swap(true, SeqCst)` ---- *)
+
+  (* the number of calls that return `Some` in n successive calls from flag f; each call is
+     one atomic swap, so any interleaving of threads is such a sequence *)
+  let rec function takes (f: bool) (n: int) : int variant { n } =
+    if n <= 0 then 0 else (if f then 0 else 1) + takes True (n - 1)
+
+end

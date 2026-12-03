@@ -1,9 +1,11 @@
-# Builds the Windows distribution in dist\ (design §3.2, §3.4):
-#   dist\log10.exe          the CLI (exec, serve, trust, doctor; it is also the cell executor)
-#   dist\tools\             the cell's shell: brush + uutils, coreutils also under each name
-#   dist\tools\tool.exe    a hard link to log10.exe: the `tool` command (run as `tool`, log10 is
-#                          the client that calls the session's tools from a shell command)
-#   dist\log10-gui.exe      when -Gui is given (the GUI starts the log10.exe beside it)
+﻿# Builds the Windows distribution in dist\ (design §3.2, §3.4; extensions §4, §10 P18):
+#   dist\log10.exe              the CLI (exec, serve, trust, doctor; it is also the cell executor)
+#   dist\log10-browser-cdp.exe  the browser CDP engine (runs in its own engine cell)
+#   dist\log10-local.exe        the local model engine (when -Local is given or already built)
+#   dist\tools\                 the cell's shell: brush + uutils, coreutils also under each name
+#   dist\tools\tool.exe         a hard link to log10.exe: the `tool` command (run as `tool`, log10 is
+#                               the client that calls the session's tools from a shell command)
+#   dist\log10-gui.exe          when -Gui is given (the GUI starts the log10.exe beside it)
 #
 # The shell comes from -Tools (default m0\tools\bin, built by hand in M0) until a build step
 # exists. To rebuild that folder (MIT-licensed Rust crates, versions as measured in M0):
@@ -19,6 +21,7 @@ param(
     [string]$Tools = "$PSScriptRoot\..\m0\tools\bin",
     [string]$Out = "$PSScriptRoot\..\dist",
     [switch]$Gui,
+    [switch]$Local,
     [switch]$Debug
 )
 $ErrorActionPreference = 'Stop'
@@ -33,18 +36,27 @@ foreach ($t in 'brush', 'coreutils', 'grep', 'sed', 'find', 'xargs') {
 
 Push-Location $root
 try {
-    cargo build @flag -p log10
-    if ($LASTEXITCODE -ne 0) { throw 'cargo build -p log10 failed' }
+    cargo build @flag -p log10 -p log10-browser --bin log10 --bin log10-browser-cdp
+    if ($LASTEXITCODE -ne 0) { throw 'cargo build -p log10 -p log10-browser failed' }
     if ($Gui) {
         cargo build @flag -p log10-gui
         if ($LASTEXITCODE -ne 0) { throw 'cargo build -p log10-gui failed' }
+    }
+    if ($Local) {
+        cargo build @flag --manifest-path crates\log10-local\Cargo.toml
+        if ($LASTEXITCODE -ne 0) { throw 'cargo build log10-local failed' }
     }
 } finally { Pop-Location }
 
 if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
 New-Item -ItemType Directory -Force "$Out\tools" | Out-Null
 Copy-Item "$root\target\$prof\log10.exe" "$Out\log10.exe"
+Copy-Item "$root\target\$prof\log10-browser-cdp.exe" "$Out\log10-browser-cdp.exe"
 if ($Gui) { Copy-Item "$root\target\$prof\log10-gui.exe" "$Out\log10-gui.exe" }
+$localExe = "$root\crates\log10-local\target\$prof\log10-local.exe"
+if ($Local -or (Test-Path $localExe)) {
+    Copy-Item $localExe "$Out\log10-local.exe"
+}
 
 foreach ($t in 'brush', 'coreutils', 'grep', 'sed', 'find', 'xargs') {
     Copy-Item "$Tools\$t.exe" "$Out\tools\$t.exe"

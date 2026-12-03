@@ -1,0 +1,244 @@
+(* Proof scaffolding for the monotonicity of `decide` (Inv 3 and 7): a label entering the
+   context, or a tightening rule, never loosens a decision. Not frozen.
+
+   The chain: (1) the roles of a meet fold are a pointwise membership set (`memr`), so a
+   larger rule list gives smaller roles; (2) a layer, kept across a label growth, only
+   tightens or becomes absent (`lay_le`); (3) the `top_layer` of three such layers is
+   `top_ok`: its value only grows, and its roles only shrink unless it is a deny;
+   (4) `decide_loose`, then `decide_touch` (the tight rules, then `finish`). *)
+
+module LemmasMono
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use list.FoldLeft
+  use option.Option
+  use core.Core
+  use lemmas_core.LemmasCore
+  use lemmas_decide.LemmasDecide
+  use lemmas_roles.LemmasRoles
+  use lemmas_lay.LemmasLay
+  use lemmas_hits.LemmasHits
+  use lemmas_unfold.LemmasUnfold
+
+  let ghost layer_lay_le (rules: list rule) (s: subject) (ls ls': list int)
+    requires { subset ls ls' }
+    ensures { lay_le (layer rules s ls) (layer rules s ls') }
+  = layer_labels_opt rules s ls ls';
+    match hits rules s ls with
+    | Nil ->
+      hits_nil_mono rules s ls ls';
+      assert { layer rules s ls = None /\ layer rules s ls' = None }
+    | Cons _ _ ->
+      layer_of_hits_some (hits rules s ls);
+      assert { layer_value (layer rules s ls) <> None }
+    end
+
+  (* ---------- the loose decision ---------- *)
+
+  let ghost loose_roles_def (s: subject) (rs: rules) (ls: list int) (m: mandate)
+    requires { is_floor s.st_target = False }
+    ensures { match decide_loose s rs ls m with (_, r) ->
+      r = layer_roles (top_layer (layer rs.developer s ls) (layer rs.operator s ls)
+        (layer rs.answers s ls)) end }
+  = match top_layer (layer rs.developer s ls) (layer rs.operator s ls)
+      (layer rs.answers s ls) with
+    | Some (_, w) ->
+      fold_ext (fun (a: option (list int)) (r: rule) -> meet a (roles_of r)) mf_step None w
+    | None -> ()
+    end
+
+  let ghost loose_mono_floor (s: subject) (rs: rules) (ls ls': list int) (m: mandate)
+    requires { subset ls ls' }
+    requires { is_floor s.st_target = True }
+    ensures { match decide_loose s rs ls m, decide_loose s rs ls' m with
+      | (d, r), (d', r') -> decision_le d d' /\ (d' = DenyD \/ roles_le r r') end }
+  = layer_lay_le rs.developer s ls ls';
+    let dev = layer rs.developer s ls in
+    let dev' = layer rs.developer s ls' in
+    assert { decide_loose s rs ls m
+      = ((if dev_deny_of dev then DenyD else AskHuman), None) };
+    assert { decide_loose s rs ls' m
+      = ((if dev_deny_of dev' then DenyD else AskHuman), None) };
+    if dev_deny_of dev then dev_deny_mono dev dev'
+
+  let ghost loose_mono_main (s: subject) (rs: rules) (ls ls': list int) (m: mandate)
+    requires { subset ls ls' }
+    requires { is_floor s.st_target = False }
+    ensures { match decide_loose s rs ls m, decide_loose s rs ls' m with
+      | (d, r), (d', r') -> decision_le d d' /\ (d' = DenyD \/ roles_le r r') end }
+  = layer_lay_le rs.developer s ls ls';
+    layer_lay_le rs.operator s ls ls';
+    layer_lay_le rs.answers s ls ls';
+    let top = top_layer (layer rs.developer s ls) (layer rs.operator s ls)
+      (layer rs.answers s ls) in
+    let top' = top_layer (layer rs.developer s ls') (layer rs.operator s ls')
+      (layer rs.answers s ls') in
+    top_mono (layer rs.developer s ls) (layer rs.developer s ls')
+      (layer rs.operator s ls) (layer rs.operator s ls')
+      (layer rs.answers s ls) (layer rs.answers s ls');
+    loose_roles_def s rs ls m;
+    loose_roles_def s rs ls' m;
+    let b = base m.mode s in
+    lob_mono top top' b;
+    let p = layer_or_base top b in
+    let p' = layer_or_base top' b in
+    let ro = mode_readonly m.mode && not (cls_read s.st_cls) in
+    clamp_mono p p' ro;
+    assert { m.mode = ReadOnly /\ s.st_cls <> Read <-> ro = True };
+    assert { restricted_hit rs ls s.st_target -> restricted_hit rs ls' s.st_target }
+
+  let ghost loose_mono (s: subject) (rs: rules) (ls ls': list int) (m: mandate)
+    requires { subset ls ls' }
+    ensures { match decide_loose s rs ls m, decide_loose s rs ls' m with
+      | (d, r), (d', r') -> decision_le d d' /\ (d' = DenyD \/ roles_le r r') end }
+  = if is_floor s.st_target then loose_mono_floor s rs ls ls' m
+    else loose_mono_main s rs ls ls' m
+
+  (* ---------- the touch decision ---------- *)
+
+  let ghost touch_mono_gen (s: subject) (rs rs': rules) (ls ls': list int) (m: mandate)
+    requires { decision_le (loose_dec s rs ls m) (loose_dec s rs' ls' m) }
+    requires { loose_dec s rs' ls' m = DenyD \/
+      roles_le (match decide_loose s rs ls m with (_, r) -> r end)
+               (match decide_loose s rs' ls' m with (_, r) -> r end) }
+    requires { forall r. mem r (tight s rs ls m) -> mem r (tight s rs' ls' m) }
+    ensures { decision_le (decide_touch s rs ls m).dec (decide_touch s rs' ls' m).dec }
+  = match decide_loose s rs ls m, decide_loose s rs' ls' m with
+    | (d, r), (d', r') ->
+      let ts = tight s rs ls m in
+      let ts' = tight s rs' ls' m in
+      dfold_mem_le ts ts' d;
+      dfold_mono_acc d d' ts';
+      dfold_ge_acc d' ts';
+      match d' with
+      | DenyD ->
+        assert { dfold d' ts' = DenyD };
+        finish_le_weak (dfold d ts) (dfold d' ts') (mfold r ts) (mfold r' ts')
+          (is_floor s.st_target)
+      | _ ->
+        mfold_sub r r' ts ts';
+        finish_le_weak (dfold d ts) (dfold d' ts') (mfold r ts) (mfold r' ts')
+          (is_floor s.st_target)
+      end
+    end
+
+  let ghost decide_touch_labels_mono (s: subject) (rs: rules) (ls ls': list int)
+    (m: mandate)
+    requires { subset ls ls' }
+    ensures { decision_le (decide_touch s rs ls m).dec (decide_touch s rs ls' m).dec }
+  = loose_mono s rs ls ls' m;
+    touch_mono_gen s rs rs ls ls' m
+
+  let ghost roles_refl (a: option (list int))
+    ensures { roles_le a a }
+  = match a with None -> () | Some _ -> () end
+
+  let lemma more_labels_never_loosen_p (s: subject) (rs: rules) (a b: list int)
+    (m: mandate)
+    ensures { decision_le (decide_touch s rs a m).dec (decide_touch s rs (a ++ b) m).dec }
+  = assert { forall r. mem r (tight s rs a m) -> mem r (tight s rs (a ++ b) m) };
+    decide_touch_labels_mono s rs a (a ++ b) m
+
+  let lemma tightening_never_loosens_p (s: subject) (rs: rules) (ls: list int)
+    (m: mandate) (p v l: list rule)
+    ensures { decision_le (decide_touch s rs ls m).dec
+      (decide_touch s { rs with project_rules = rs.project_rules ++ p;
+        votes = rs.votes ++ v; label_rules = rs.label_rules ++ l } ls m).dec }
+  = let rs' = { rs with project_rules = rs.project_rules ++ p; votes = rs.votes ++ v;
+      label_rules = rs.label_rules ++ l } in
+    assert { decide_loose s rs' ls m = decide_loose s rs ls m };
+    assert { forall r. mem r (tight s rs ls m) -> mem r (tight s rs' ls m) };
+    match decide_loose s rs ls m with (_, r) -> roles_refl r end;
+    touch_mono_gen s rs rs' ls ls m
+
+  (* ---------- floors, denies, restricted labels and the outside allow ---------- *)
+
+  let lemma allow_in_dev (a b c: list rule) (s: subject) (ls: list int) (w: list rule)
+    requires { layer a s ls = Some (Allow, w) }
+    ensures { exists r. mem r (a ++ b ++ c) /\ r.value = Allow /\ matches r s
+      /\ subset ls r.labels }
+  = layer_allow_rule a s ls w
+
+  let lemma allow_in_op (a b c: list rule) (s: subject) (ls: list int) (w: list rule)
+    requires { layer b s ls = Some (Allow, w) }
+    ensures { exists r. mem r (a ++ b ++ c) /\ r.value = Allow /\ matches r s
+      /\ subset ls r.labels }
+  = layer_allow_rule b s ls w
+
+  let lemma allow_in_ans (a b c: list rule) (s: subject) (ls: list int) (w: list rule)
+    requires { layer c s ls = Some (Allow, w) }
+    ensures { exists r. mem r (a ++ b ++ c) /\ r.value = Allow /\ matches r s
+      /\ subset ls r.labels }
+  = layer_allow_rule c s ls w
+
+  let ghost allow_top_some (s: subject) (rs: rules) (ls: list int) (w: list rule)
+    requires { top_layer (layer rs.developer s ls) (layer rs.operator s ls)
+      (layer rs.answers s ls) = Some (Allow, w) }
+    ensures { exists r. mem r (rs.developer ++ rs.operator ++ rs.answers)
+      /\ r.value = Allow /\ matches r s /\ subset ls r.labels }
+  = let dev = layer rs.developer s ls in
+    let op = layer rs.operator s ls in
+    let ans = layer rs.answers s ls in
+    if dev_deny_of dev then begin
+      assert { dev = Some (Allow, w) };
+      allow_in_dev rs.developer rs.operator rs.answers s ls w
+    end else begin
+      match ans with
+      | Some _ ->
+        assert { ans = Some (Allow, w) };
+        allow_in_ans rs.developer rs.operator rs.answers s ls w
+      | None ->
+        match op with
+        | Some _ ->
+          assert { op = Some (Allow, w) };
+          allow_in_op rs.developer rs.operator rs.answers s ls w
+        | None ->
+          assert { dev = Some (Allow, w) };
+          allow_in_dev rs.developer rs.operator rs.answers s ls w
+        end
+      end
+    end
+
+  let ghost loose_allow_rule (s: subject) (rs: rules) (ls: list int) (m: mandate)
+    requires { inside s.st_target = False }
+    requires { loose_dec s rs ls m = AllowD }
+    ensures { m.mode = Full \/
+      (exists r. mem r (rs.developer ++ rs.operator ++ rs.answers)
+        /\ r.value = Allow /\ matches r s /\ subset ls r.labels) }
+  = loose_allow_inv s rs ls m;
+    match top_layer (layer rs.developer s ls) (layer rs.operator s ls)
+      (layer rs.answers s ls) with
+    | None -> assert { base m.mode s = Allow }
+    | Some (v, w) ->
+      assert { v = Allow };
+      allow_top_some s rs ls w
+    end
+
+  let lemma developer_deny_final (s: subject) (rs: rules) (ls: list int) (m: mandate)
+    (w: list rule)
+    requires { layer rs.developer s ls = Some (Deny, w) }
+    ensures { (decide_touch s rs ls m).dec = DenyD }
+  = loose_dev_deny s rs ls m w;
+    touch_ge_loose s rs ls m
+
+  let lemma restricted_needs_human (s: subject) (rs: rules) (ls: list int) (m: mandate)
+    requires { restricted_hit rs ls s.st_target }
+    ensures { decision_le AskHuman (decide_touch s rs ls m).dec }
+  = loose_restricted s rs ls m;
+    touch_ge_loose s rs ls m
+
+  let lemma outside_allow_needs_rule (s: subject) (rs: rules) (ls: list int)
+    (m: mandate)
+    requires { inside s.st_target = False }
+    requires { (decide_touch s rs ls m).dec = AllowD }
+    ensures { m.mode = Full \/
+      (exists r. mem r (rs.developer ++ rs.operator ++ rs.answers)
+        /\ r.value = Allow /\ matches r s /\ subset ls r.labels) }
+  = touch_ge_loose s rs ls m;
+    assert { loose_dec s rs ls m = AllowD };
+    loose_allow_rule s rs ls m
+
+end

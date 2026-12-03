@@ -71,23 +71,15 @@ fn arguments(tool: &dyn Tool, rest: &str) -> Result<Value, String> {
 }
 
 impl<S: Store, M: crate::model::Model> Host<S, M> {
-    fn has_tool(&self, live: &Live, name: &str) -> bool {
-        let Ok(c) = live.config() else {
-            return false;
+    async fn say_front(&self, live: &Live, text: String) -> Result<(), Error> {
+        let said = Entry::Said {
+            speaker: Speaker::System {
+                from: "front".into(),
+            },
+            parts: vec![Part::Text(text)],
+            labels: log10_proto::Labels::default(),
         };
-        let mine = self.role_has(&c.role);
-        self.registry
-            .tools()
-            .any(|(t, g)| t.spec().name == name && mine(g))
-    }
-
-    fn role_has(&self, role: &log10_proto::RoleName) -> impl Fn(&str) -> bool + '_ {
-        let role = role.clone();
-        move |g: &str| {
-            self.roles
-                .get(&role)
-                .is_some_and(|r| r.extensions.iter().any(|x| x == g))
-        }
+        self.push(live, said).await
     }
 
     /// Runs a bare `/name` as the Operator; `None` when the utterance is no such command (it is
@@ -103,12 +95,19 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
         let Some((name, rest)) = bare(entry) else {
             return Ok(None);
         };
-        let Some(tool) = self.registry.get(name).cloned() else {
-            return Ok(None);
-        };
-        if tool.spec().callers == Callers::Model || !self.has_tool(live, name) {
+        // Not in the session's recorded list: an ordinary message.
+        if live.catalog.get(name).is_none() {
             return Ok(None);
         }
+        let tool = match self.check(live, name) {
+            Ok(t) if t.spec().callers == Callers::Model => return Ok(None),
+            Ok(t) => t,
+            Err(why) => {
+                self.push(live, entry.clone()).await?;
+                self.say_front(live, format!("error: {why}")).await?;
+                return Ok(Some(false));
+            }
+        };
         self.push(live, entry.clone()).await?;
         let prompts = tool.prompts();
         let args = if prompts {
@@ -149,12 +148,17 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
         let _busy = super::Busy(&live.busy);
         live.cancel.send_replace(false);
         self.check_git(id).await?;
-        let tool = self
-            .registry
-            .get(name)
-            .cloned()
-            .filter(|t| t.spec().callers != Callers::Model && self.has_tool(&live, name))
-            .ok_or_else(|| Error::Refused(format!("no tool `{name}` a person can run here")))?;
+        if live.catalog.get(name).is_none() {
+            return Err(Error::Refused(format!(
+                "no tool `{name}` a person can run here"
+            )));
+        }
+        let tool = self.check(&live, name).map_err(Error::Refused)?;
+        if tool.spec().callers == Callers::Model {
+            return Err(Error::Refused(format!(
+                "no tool `{name}` a person can run here"
+            )));
+        }
         self.clear_notices(id);
         let said = super::Input::Operator(op, vec![Part::Text(format!("/{name} {args}"))]).entry();
         self.push(&live, said).await?;
@@ -205,10 +209,19 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
                 Err(why) => return super::denied(why),
             }
         }
+        let (gate, mandate) = match self.gate_of(live) {
+            Ok(g) => g,
+            Err(why) => return super::denied(why),
+        };
+        let role = live.role_name();
         let cx = Cx {
             session: &live.id,
             cell: live.cell.as_ref(),
             cancel: live.cancel.subscribe(),
+            rules: &gate,
+            mandate: &mandate,
+            labels: live.labels(),
+            role: &role,
         };
         let ctl = Ctl(self);
         let mut out = super::run_tool(
@@ -235,10 +248,7 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
         let Entry::Said { parts, .. } = entry else {
             return Ok(());
         };
-        let Ok(c) = live.config() else {
-            return Ok(());
-        };
-        let cat = self.catalog_of(live, &c.role);
+        let cat = &live.catalog;
         let loaded = crate::catalog::loaded(&live.entries.borrow());
         let mut tools: Vec<String> = Vec::new();
         for p in parts {

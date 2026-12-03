@@ -1,0 +1,34 @@
+(* Proof scaffolding for `hits`: a label growth only removes allow hits, so no hits stays
+   no hits. Kept in a module that uses `core` alone, so that the prover works in a small
+   context. Not frozen. *)
+
+module LemmasHits
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use core.Core
+
+  let ghost hits_cons_no (r: rule) (rest: list rule) (s: subject) (ls: list int)
+    requires { not (hit s ls r) }
+    ensures { hits (Cons r rest) s ls = hits rest s ls }
+  = assert { filter (hit s ls) (Cons r rest) = filter (hit s ls) rest }
+
+  let rec ghost hits_nil_mono (rules: list rule) (s: subject) (ls ls': list int)
+    requires { subset ls ls' }
+    requires { hits rules s ls = Nil }
+    ensures { hits rules s ls' = Nil }
+    variant { rules }
+  = match rules with
+    | Nil -> ()
+    | Cons r rest ->
+      hits_cons_no r rest s ls;
+      assert { not (hit s ls r) };
+      assert { forall l: list int. subset ls' l -> subset ls l };
+      assert { not (hit s ls' r) };
+      hits_cons_no r rest s ls';
+      hits_nil_mono rest s ls ls'
+    end
+
+end

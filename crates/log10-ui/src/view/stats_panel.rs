@@ -12,7 +12,11 @@ use log10_proto::{Spent, State, Topic};
 pub(super) struct StatsOpen(pub Signal<bool>);
 
 /// The session's `Stats` topic, as the Host computed it from the logs.
+/// `None` too when the `stats` unit is off (extensions.md §6.7): the chip and the panel go.
 pub(super) fn stats_of(ctx: &Ctx, session: &str) -> Option<log10_proto::Stats> {
+    if !ctx.part_on("stats") {
+        return None;
+    }
     let slot = ctx.slot(&Topic::Stats(log10_proto::SessionId(session.to_owned())))?;
     let s = slot.read();
     match &s.state {

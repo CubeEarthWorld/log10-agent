@@ -103,6 +103,34 @@ fn devtools(profile: &Path, browser: &mut std::process::Child) -> Result<(u16, S
     Err("the browser did not open its DevTools endpoint".into())
 }
 
+/// The browser's arguments: a fresh profile, and all its traffic through the proxy on `port`.
+fn browser_args(profile: &Path, port: u16) -> Vec<String> {
+    [
+        "--headless=new",
+        // The engine's cell is the sandbox: Chrome's own cannot nest inside an AppContainer.
+        "--no-sandbox",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-features=BackForwardCache,Translate,MediaRouter",
+        "--remote-debugging-port=0",
+        &format!("--user-data-dir={}", profile.display()),
+        &format!("--proxy-server=http://127.0.0.1:{port}"),
+        // Loopback goes through the proxy too, so the egress refuses it.
+        "--proxy-bypass-list=<-loopback>",
+        // WebRTC's UDP ignores the proxy; with this, only what the proxy carries may be used.
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        &format!("--window-size={WIDTH},{HEIGHT}"),
+        "about:blank",
+    ]
+    .map(str::to_owned)
+    .into()
+}
+
 fn run() -> Result<(), String> {
     let exe = arg("--browser").ok_or("--browser EXE is required")?;
     let profile = PathBuf::from(arg("--profile").ok_or("--profile DIR is required")?);
@@ -115,26 +143,7 @@ fn run() -> Result<(), String> {
     std::fs::create_dir_all(&profile).map_err(|e| format!("profile: {e}"))?;
     std::fs::remove_file(profile.join("DevToolsActivePort")).ok();
     let mut browser = std::process::Command::new(&exe)
-        .args([
-            "--headless=new",
-            // The engine's cell is the sandbox: Chrome's own cannot nest inside an AppContainer.
-            "--no-sandbox",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-extensions",
-            "--disable-sync",
-            "--disable-background-networking",
-            "--disable-component-update",
-            "--disable-features=BackForwardCache,Translate,MediaRouter",
-            "--remote-debugging-port=0",
-            &format!("--user-data-dir={}", profile.display()),
-            &format!("--proxy-server=http://127.0.0.1:{port}"),
-            // Loopback goes through the proxy too, so the egress refuses it.
-            "--proxy-bypass-list=<-loopback>",
-            &format!("--window-size={WIDTH},{HEIGHT}"),
-            "about:blank",
-        ])
+        .args(browser_args(&profile, port))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -838,6 +847,21 @@ fn parse_key(spec: &str) -> Result<(u32, Key), String> {
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_traffic_of_the_browser_goes_around_the_proxy() {
+        let args = browser_args(Path::new("p"), 4321);
+        let values = |name: &str| -> Vec<&str> {
+            args.iter().filter_map(|a| a.strip_prefix(name)).collect()
+        };
+        // Once each: a later copy of a switch would replace it.
+        assert_eq!(values("--proxy-server="), ["http://127.0.0.1:4321"]);
+        assert_eq!(values("--proxy-bypass-list="), ["<-loopback>"]);
+        assert_eq!(
+            values("--webrtc-ip-handling-policy="),
+            ["disable_non_proxied_udp"]
+        );
+    }
 
     #[test]
     fn keys_parse_and_meta_is_refused() {

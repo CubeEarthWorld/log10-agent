@@ -2,7 +2,7 @@
 //! coalesces requests) and its scope key (what session/run/always answers become rules for).
 
 use crate::log::canonical;
-use log10_proto::{InstanceKey, Json, ScopeKey, Target, Touch};
+use log10_proto::{InstanceKey, Json, Pattern, ScopeKey, Target, Touch};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
@@ -10,7 +10,8 @@ use serde_json::Value;
 fn host(h: &str) -> Option<String> {
     match url::Host::parse(h).ok()? {
         url::Host::Domain(d) => {
-            let d = d.trim_end_matches('.');
+            // One root dot only: `0x7f.1..` is a domain, but `0x7f.1` is an address.
+            let d = d.strip_suffix('.').unwrap_or(&d);
             let ok = !d.is_empty()
                 && d.split('.').all(|l| !l.is_empty())
                 && d.bytes().all(|b| {
@@ -92,8 +93,8 @@ pub fn canonical_target(t: &str) -> Option<String> {
     Some(format!("{ns}:{rest}"))
 }
 
-/// A rule's name in the same form: canonical when it parses, else only the namespace folded
-/// (`net:`, `web:` and `*.` patterns).
+/// A rule's name in the same form (a `*.` is kept): canonical when it parses, else folded as an
+/// [`open_prefix`].
 ///
 /// Memoized per thread by the pattern text: the result is a pure function of that text, so a
 /// changed rule set can never be served an old answer (a new text is a new key).
@@ -130,14 +131,44 @@ pub(crate) fn canonical_pattern(p: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn canonical_pattern_uncached(p: &str) -> String {
-    if p.contains("*.") {
-        return p.to_ascii_lowercase();
+/// A `*.` pattern goes through [`canonical_target`] with a plain label in place of the `*`, so
+/// the rest of the name gets exactly the form its targets have.
+///
+/// The label found again must be the written one: folding may spell it elsewhere, and a `..` may
+/// drop it. Two labels of different lengths give the same text only when it is (a dropped label
+/// leaves one and the same name, where replacing either length by `*` differs). A longer label
+/// is tried when folding spells one elsewhere.
+fn canonical_wildcard(p: &str) -> Option<String> {
+    let (head, dom) = p.split_once("*.")?;
+    let starred = |zeros: usize| {
+        let mark = format!("wildcard{}", "0".repeat(zeros));
+        let c = canonical_target(&format!("{head}{mark}.{dom}"))?;
+        (c.matches(&mark).count() == 1).then(|| c.replacen(&mark, "*", 1))
+    };
+    (0..=p.len()).find_map(|n| starred(n).filter(|c| starred(n + 1).as_ref() == Some(c)))
+}
+
+/// A `net:` or `web:` prefix that is no whole name: `net:<host>:` (any port), or a namespace or
+/// scheme alone (`web:HTTPS://`), which have no case. Nothing else refused as a target can be a
+/// prefix of one.
+fn open_prefix(p: &str) -> String {
+    let any_port = p
+        .split_once(':')
+        .filter(|(ns, _)| ns.eq_ignore_ascii_case("net"))
+        .and_then(|(_, rest)| host(rest.strip_suffix(':')?));
+    match any_port {
+        Some(h) => format!("net:{h}:"),
+        None => p.to_ascii_lowercase(),
     }
-    canonical_target(p).unwrap_or_else(|| match p.split_once(':') {
-        Some((ns, rest)) => format!("{}:{rest}", ns.to_ascii_lowercase()),
-        None => p.to_owned(),
-    })
+}
+
+fn canonical_pattern_uncached(p: &str) -> String {
+    let canon = if p.contains("*.") {
+        canonical_wildcard(p)
+    } else {
+        canonical_target(p)
+    };
+    canon.unwrap_or_else(|| open_prefix(p))
 }
 
 /// The names a deny or ask also applies to: the host without its port, and a web origin's host
@@ -260,27 +291,54 @@ pub fn covers(p: &str, s: &str) -> bool {
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             })
         });
-    label && dpath.is_none_or(|d| under(d, path))
+    // `*.a.org/` is the whole origin, as `a.org/` is in `under`.
+    label && dpath.is_none_or(|d| d.is_empty() || under(d, path))
+}
+
+/// Whether some target can match the pattern. `false` only when none can (`net:*.`, a query, a
+/// bad host, an exact `net:*.a.org`), so a deny written that way would silently do nothing.
+/// Tried on sample names: only `net:` and `web:` names can be refused.
+///
+/// shortcut: a `*` inside a punycode label (`net:xn--*.org`) counts as unreachable; add a
+/// punycode sample if such a rule is ever wanted.
+pub fn reachable(p: &Pattern) -> bool {
+    let is_target = |s: &str| canonical_target(s).as_deref() == Some(s);
+    let x = match p {
+        Pattern::Any => return true,
+        Pattern::Exact(x) => return is_target(&canonical_pattern(x)),
+        Pattern::Prefix(x) => x,
+    };
+    let c = canonical_pattern(x);
+    if let Some((head, dom)) = c.split_once("*.") {
+        return ["a", "1"].iter().any(|l| {
+            let s = format!("{head}{l}.{dom}");
+            is_target(&s) && covers(&c, &s)
+        });
+    }
+    // A name that stops at a boundary: a namespace, a scheme, any port, or inside an IPv6 address.
+    is_target(&c)
+        || (c.ends_with([':', '/'])
+            && (["a", "1", "a/", "/a/", "//a/", "https://a/"]
+                .iter()
+                .any(|end| is_target(&format!("{c}{end}")))
+                || c.rsplit_once('[')
+                    .is_some_and(|(_, v6)| v6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':'))))
 }
 
 /// `/`-separated, without empty and `.` segments; `..` is kept as a segment (no lexical fold:
 /// the Host canonicalises on the filesystem). An absolute path keeps a leading `/` marker.
-fn segments(p: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn segments(p: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
     if p.starts_with('/') || p.starts_with('\\') {
-        out.push("/".to_owned());
+        out.push("/");
     }
-    out.extend(
-        p.split(['/', '\\'])
-            .filter(|s| !s.is_empty() && *s != ".")
-            .map(str::to_owned),
-    );
+    out.extend(p.split(['/', '\\']).filter(|s| !s.is_empty() && *s != "."));
     out
 }
 
-fn join(segs: &[String]) -> String {
+fn join(segs: &[&str]) -> String {
     match segs.split_first() {
-        Some((first, rest)) if first == "/" => format!("/{}", rest.join("/")),
+        Some((first, rest)) if *first == "/" => format!("/{}", rest.join("/")),
         _ if segs.is_empty() => ".".to_owned(),
         _ => segs.join("/"),
     }
@@ -289,9 +347,19 @@ fn join(segs: &[String]) -> String {
 /// `path` relative to the cell root when it is inside it; otherwise normalised as it is.
 pub fn relative(path: &str, root: &str) -> String {
     let (p, r) = (segments(path), segments(root));
-    match p.strip_prefix(r.as_slice()) {
-        Some(rest) if !r.is_empty() => join(rest),
-        _ => join(&p),
+    let matches_root = !r.is_empty()
+        && p.len() >= r.len()
+        && p.iter().zip(&r).all(|(a, b)| {
+            if cfg!(windows) {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        });
+    if matches_root {
+        join(p.get(r.len()..).unwrap_or_default())
+    } else {
+        join(&p)
     }
 }
 
@@ -478,6 +546,199 @@ mod tests {
         }
     }
 
+    /// A rule is matched against a canonical target, so a wildcard pattern must reach the same
+    /// form: else a deny silently stops applying, and an allow applies to another path.
+    #[test]
+    fn a_wildcard_pattern_is_canonical_like_a_target() {
+        let hit =
+            |p: &str, t: &str| covers(&canonical_pattern(p), &canonical_target(t).expect("target"));
+        for (p, t) in [
+            ("net:*.Evil.org", "net:a.evil.org"),
+            ("net:*.例え.jp", "net:a.例え.jp"),
+            ("net:*.evil.org.", "net:a.evil.org"),
+            ("net:*.evil.org:0443", "net:a.evil.org:443"),
+            ("web:https://*.evil.org:443/", "web:https://a.evil.org/x"),
+            (
+                "web:HTTPS://*.Evil.org/Admin",
+                "web:https://a.evil.org/Admin",
+            ),
+            ("web:https://*.evil.org/a/../b", "web:https://a.evil.org/b"),
+            ("web:https://*.evil.org", "web:https://a.evil.org/any"),
+            ("web:https://*.evil.org/", "web:https://a.evil.org/any"),
+            ("cell:Docs/*.md", "cell:Docs/a.md"),
+            ("svc:Mail/*.Send", "svc:Mail/a.Send"),
+            ("*.Evil.org", "a.Evil.org"),
+        ] {
+            assert!(hit(p, t), "{p} should cover {t}");
+        }
+        for (p, t) in [
+            (
+                "web:https://*.evil.org/Admin",
+                "web:https://a.evil.org/admin",
+            ),
+            ("net:*.evil.org", "net:evil.org"),
+            ("net:*.evil.org", "net:a.evil.org:443"),
+        ] {
+            assert!(!hit(p, t), "{p} should not cover {t}");
+        }
+    }
+
+    /// The `*` is found again only where it was written: folding may spell the same letters
+    /// elsewhere, and a `..` in the path may drop the written one.
+    #[test]
+    fn the_star_never_moves() {
+        let hit = |p: &str, t: &str| {
+            let t = canonical_target(t).expect("target");
+            covers(&canonical_pattern(p), &t)
+        };
+        for p in [
+            "web:https://Wildcard.org/*./../x",
+            "web:https://ｗildcard.org/*./../x",
+            "web:https://WILDCARD0.org/*./../x",
+        ] {
+            assert!(!hit(p, "web:https://a.org/x"), "{p}");
+        }
+        assert!(hit("net:*.Wildcard.org", "net:a.wildcard.org"));
+        assert!(hit("net:*.ｗildcard.org", "net:a.wildcard.org"));
+        assert!(hit(
+            "net:*.Wildcard0.WILDCARD.org",
+            "net:a.wildcard0.wildcard.org"
+        ));
+        assert!(hit("cell:wildcard/*.md", "cell:wildcard/a.md"));
+        if cfg!(windows) {
+            assert!(hit("cell:WildCard/*.md", "cell:wildcard/a.md"));
+        }
+    }
+
+    /// A prefix that is no whole name still folds like the targets it is a prefix of.
+    #[test]
+    fn open_prefixes_fold_like_their_targets() {
+        let hit = |p: &str, t: &str| {
+            let t = canonical_target(t).expect("target");
+            covers(&canonical_pattern(p), &t)
+        };
+        assert!(hit("WEB:HTTPS://", "web:https://a.org/x"));
+        assert!(hit("web:Https:", "web:https://a.org/x"));
+        assert!(hit("net:Evil.ORG:", "net:evil.org:443"));
+        assert!(hit("net:例え.jp:", "net:例え.jp:443"));
+        assert!(!hit("net:evil.org:", "net:evil.org"));
+        assert!(!hit("WEB:HTTPS://", "web:http://a.org/x"));
+    }
+
+    proptest::proptest! {
+        // The premises of `n2_canonical_target_idempotent` (Why3) about the URL parser and std.
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20_000))]
+        #[test]
+        fn any_canonical_name_is_stable(
+            ns in "(net:|web:https://|web:HTTP://|web:foo://|cell:)",
+            rest in r"([0-9a-fxA-F.:/\\%\[\]-]|xn--|%2[eEfF5]|[A-Zぁ-ん。．ｗ０-９ßİΣςK]){0,14}",
+        ) {
+            if let Some(c) = canonical_target(&format!("{ns}{rest}")) {
+                proptest::prop_assert_eq!(canonical_target(&c), Some(c));
+            }
+        }
+
+        // A rule that matches something is never reported as matching nothing: the settings
+        // file that holds it would not load.
+        #[test]
+        fn a_pattern_that_matches_is_reachable(
+            t in r"(net:(([a-c0-9]{1,3}\.){0,2}[a-z]{1,3}|\[[0-9a-f]{1,4}(:[0-9a-f]{1,4}){7}\]|\[[0-9a-f]{0,2}::[0-9a-f]{1,2}\])(:[0-9]{1,4})?|web:(https|http|foo)://([a-c0-9]{1,2}\.){0,2}[a-z]{1,2}(:[0-9]{1,4})?(/[a-c*.]{0,4}){0,2}|cell:[a-c*./]{0,8})",
+            cut in 0usize..60,
+            star in proptest::bool::ANY,
+        ) {
+            let Some(t) = canonical_target(&t) else { return Ok(()) };
+            proptest::prop_assert!(reachable(&Pattern::Exact(t.clone())), "exact {t}");
+            let mut p: String = t.chars().take(cut).collect();
+            if star && let Some((head, rest)) = t.split_once('.') {
+                let at = head.rfind([':', '/']).map_or(0, |i| i + 1);
+                p = format!("{}*.{rest}", head.get(..at).unwrap_or_default());
+            }
+            if covers(&canonical_pattern(&p), &t) {
+                proptest::prop_assert!(reachable(&Pattern::Prefix(p.clone())), "{p} matches {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pattern_no_target_can_match_is_unreachable() {
+        let prefix = |p: &str| reachable(&Pattern::Prefix(p.into()));
+        let exact = |p: &str| reachable(&Pattern::Exact(p.into()));
+        for p in [
+            "net:*.",
+            "net:*.pypi.org:",
+            "net:*.1",
+            "net:u@a.org",
+            "net:a.org/x",
+            "net:a..org",
+            "web:https://a.org/*./../x",
+            "web:https://a.org/x?q=1",
+            "web:https://u@a.org/",
+            "web:*.a.org",
+            "web:a.org",
+        ] {
+            assert!(!prefix(p), "{p}");
+        }
+        for p in ["net:*.a.org", "net:", "net:a.org:", "web:https://"] {
+            assert!(!exact(p), "{p}");
+        }
+        for p in [
+            "net:",
+            "NET:",
+            "net:Evil.ORG:",
+            "net:[::1]:",
+            "net:[fe80:",
+            "net:*.例え.jp",
+            "net:*.a.org:443",
+            "web:",
+            "web:HTTPS:",
+            "web:HTTPS://",
+            "web:foo:",
+            "web:https://[2001:db8:",
+            "web:https://*.a.org/simple",
+            "web:https://a.org/*.js",
+            "cell:",
+            "cell:src/*.rs",
+            "cell:*.",
+            "svc:mail",
+            "config:",
+        ] {
+            assert!(prefix(p), "{p}");
+        }
+        for p in ["net:A.org", "web:https://a.org/*.js", "cell:a/b?c"] {
+            assert!(exact(p), "{p}");
+        }
+        assert!(reachable(&Pattern::Any));
+    }
+
+    #[test]
+    fn canonical_names_stay_canonical() {
+        for t in [
+            "net:0x7f.1..",
+            "net:2130706433..",
+            "net:127.1..",
+            "web:https://0x7f.1../",
+            "net:a.b.1..",
+            "net:evil.org..",
+        ] {
+            assert_eq!(canonical_target(t), None, "{t}");
+        }
+        for t in [
+            "net:0x7f.1.",
+            "net:127.1",
+            "net:evil.org.",
+            "net:例え.jp.:80",
+            "web:https://2130706433./a/../b",
+            "cell:./A//b",
+        ] {
+            let c = canonical_target(t).expect(t);
+            assert_eq!(canonical_target(&c).as_ref(), Some(&c), "{t}");
+        }
+        assert_eq!(
+            canonical_target("net:0x7f.1.").as_deref(),
+            Some("net:127.0.0.1")
+        );
+    }
+
     #[test]
     fn targets_are_canonical() {
         let c = |t: &str| canonical_target(t);
@@ -526,6 +787,9 @@ mod tests {
     fn paths_are_relative_to_the_root() {
         assert_eq!(relative("/wt/a/src/x.rs", "/wt/a"), "src/x.rs");
         assert_eq!(relative("C:\\wt\\a\\.\\src", "C:/wt/a"), "src");
+        if cfg!(windows) {
+            assert_eq!(relative("C:\\wt\\a\\src\\lib.rs", "c:/WT/A"), "src/lib.rs");
+        }
         assert_eq!(relative("/wt/a", "/wt/a/"), ".");
         // `..` is never folded lexically: a link may point anywhere.
         assert_eq!(relative("/wt/a/../b/x", "/wt/a"), "../b/x");

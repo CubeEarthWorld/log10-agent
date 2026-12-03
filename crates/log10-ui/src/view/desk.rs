@@ -285,6 +285,7 @@ fn tab_title(
             Some(super::Viewer::Browser { .. }) => t("ブラウザ"),
             Some(super::Viewer::Desktop) => t("デスクトップ"),
             Some(super::Viewer::Stats { .. }) => t("統計"),
+            Some(super::Viewer::Artifact { path, .. }) => cut(crate::artifact::name(path), 24),
             None => t(title(VIEWER)),
         },
         _ => t(title(v.contrib)),
@@ -451,9 +452,13 @@ fn Window(pane: PaneGeom, drag: Signal<Option<Drag>>) -> Element {
 }
 
 fn norm_ws_bytes(s: &str) -> impl Iterator<Item = u8> + '_ {
-    s.trim_end_matches(['/', '\\'])
-        .bytes()
-        .map(|c| if c == b'\\' { b'/' } else { c.to_ascii_lowercase() })
+    s.trim_end_matches(['/', '\\']).bytes().map(|c| {
+        if c == b'\\' {
+            b'/'
+        } else {
+            c.to_ascii_lowercase()
+        }
+    })
 }
 
 pub(crate) fn same_ws(a: &str, b: &str) -> bool {
@@ -493,10 +498,14 @@ fn Field() -> Element {
         let s_ws = ctx
             .slot(&Topic::Session(SessionId(s.clone())))
             .and_then(|sl| match &sl.read().state {
-                Some(State::Session(items)) => items.iter().rev().find_map(|i| match i.entry.admin() {
-                    Some(log10_proto::Admin::Config { workspace, .. }) => Some(workspace.clone()),
-                    _ => None,
-                }),
+                Some(State::Session(items)) => {
+                    items.iter().rev().find_map(|i| match i.entry.admin() {
+                        Some(log10_proto::Admin::Config { workspace, .. }) => {
+                            Some(workspace.clone())
+                        }
+                        _ => None,
+                    })
+                }
                 _ => None,
             });
         if ws.is_empty() || s_ws.as_deref().is_some_and(|w| same_ws(w, &ws)) || s_ws.is_none() {

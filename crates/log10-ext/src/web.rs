@@ -529,6 +529,10 @@ mod tests {
                 session: &id,
                 cell: &cell,
                 cancel,
+                rules: &Default::default(),
+                mandate: &[],
+                labels: log10_proto::Labels::default(),
+                role: "",
             },
         )
         .await

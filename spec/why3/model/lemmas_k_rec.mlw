@@ -1,0 +1,763 @@
+(* Proof scaffolding for recover.mlw. Part A: the cursor model computes the same pairing as
+   project.mlw's `find_res` with a list of used positions. *)
+
+module LemmasKRecP
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+
+  use recover.Recover
+
+
+
+  (* every element of the list is above m / at least m / at most m / below m *)
+  predicate all_gt (m: int) (l: list int) =
+    match l with Nil -> true | Cons q r -> q > m /\ all_gt m r end
+
+  predicate all_ge (m: int) (l: list int) =
+    match l with Nil -> true | Cons q r -> q >= m /\ all_ge m r end
+
+  predicate all_le (l: list int) (m: int) =
+    match l with Nil -> true | Cons q r -> q <= m /\ all_le r m end
+
+  predicate all_lt (l: list int) (m: int) =
+    match l with Nil -> true | Cons q r -> q < m /\ all_lt r m end
+
+  predicate asc (l: list int) =
+    match l with Nil -> true | Cons p t -> all_gt p t /\ asc t end
+
+  (* ---- the positions of a log ---- *)
+
+  predicate good_tail (tail: list (int, pent)) =
+    forall x. asc (res_pos tail x) /\ all_ge 0 (res_pos tail x)
+
+  predicate disj (tail: list (int, pent)) =
+    forall x y j. mem j (res_pos tail x) -> mem j (res_pos tail y) -> x = y
+
+  let rec lemma all_ge_weak (m k: int) (l: list int) : unit
+    variant { l }
+    requires { all_ge m l /\ k <= m }
+    ensures { all_ge k l }
+  = match l with Nil -> () | Cons _ r -> all_ge_weak m k r end
+
+  let rec lemma all_ge_gt (m: int) (l: list int) : unit
+    variant { l }
+    requires { all_ge (m + 1) l }
+    ensures { all_gt m l }
+  = match l with Nil -> () | Cons _ r -> all_ge_gt m r end
+
+  function head_pos (e: pent) (n x: int) : list int =
+    match e with PRes c -> if c = x then Cons n Nil else Nil | _ -> Nil end
+
+  let lemma res_pos_ix_cons (e: pent) (r: list pent) (n x: int) : unit
+    ensures { res_pos (ix (Cons e r) n) x = head_pos e n x ++ res_pos (ix r (n + 1)) x }
+  = assert { ix (Cons e r) n = Cons (n, e) (ix r (n + 1)) };
+    match e with PRes c -> (if c = x then () else ()) | PTurn _ -> () | POth -> () end
+
+  let rec lemma ix_pos (l: list pent) (n: int) (x: int) : unit
+    variant { l }
+    ensures { asc (res_pos (ix l n) x) /\ all_ge n (res_pos (ix l n) x) }
+  = match l with
+    | Nil -> ()
+    | Cons e r ->
+      ix_pos r (n + 1) x;
+      res_pos_ix_cons e r n x;
+      all_ge_gt n (res_pos (ix r (n + 1)) x);
+      all_ge_weak (n + 1) n (res_pos (ix r (n + 1)) x);
+      (match head_pos e n x with Nil -> () | Cons _ _ -> () end)
+    end
+
+  let rec lemma mem_all_ge (m: int) (l: list int) (j: int) : unit
+    variant { l }
+    requires { all_ge m l /\ mem j l }
+    ensures { j >= m }
+  = match l with Nil -> () | Cons _ r -> if mem j r then mem_all_ge m r j end
+
+  let lemma ix_pos_mem (l: list pent) (n x j: int) : unit
+    requires { mem j (res_pos (ix l n) x) }
+    ensures { j >= n }
+  = ix_pos l n x; mem_all_ge n (res_pos (ix l n) x) j
+
+  let rec lemma ix_disj (l: list pent) (n: int) : unit
+    variant { l }
+    ensures { forall x y j. mem j (res_pos (ix l n) x) -> mem j (res_pos (ix l n) y)
+      -> x = y }
+  = match l with
+    | Nil -> ()
+    | Cons e r ->
+      ix_disj r (n + 1);
+      assert { forall x j. mem j (res_pos (ix r (n + 1)) x) -> j >= n + 1 };
+      assert { forall x y j. mem j (res_pos (ix l n) x) -> mem j (res_pos (ix l n) y) -> x = y }
+    end
+
+  let lemma ix_good (l: list pent) : unit
+    ensures { good_tail (ix l 0) /\ disj (ix l 0) }
+  = ix_disj l 0
+
+  (* ---- the cursor state ---- *)
+
+  function last_q (qs: list int) : int =
+    match qs with Nil -> -1 | Cons i Nil -> i | Cons _ r -> last_q r end
+
+  predicate hist_le (hist: list (int, int)) (i: int) =
+    match hist with Nil -> true | Cons (_, t) r -> t <= i /\ hist_le r i end
+
+  let rec lemma qs_snoc (hist: list (int, int)) (x i y: int) : unit
+    variant { hist }
+    ensures { qs_of (hist ++ Cons (x, i) Nil) y
+      = qs_of hist y ++ (if y = x then Cons i Nil else Nil) }
+  = match hist with Nil -> () | Cons _ r -> qs_snoc r x i y end
+
+  let rec lemma rem_snoc (rem qs: list int) (i: int) : unit
+    variant { qs }
+    ensures { rem_after rem (qs ++ Cons i Nil) = claim_step i (rem_after rem qs) }
+  = match qs with Nil -> () | Cons k r -> rem_snoc (claim_step k rem) r i end
+
+  let rec lemma last_snoc (qs: list int) (i: int) : unit
+    variant { qs }
+    ensures { last_q (qs ++ Cons i Nil) = i }
+  = match qs with Nil -> () | Cons _ r -> last_snoc r i end
+
+  let rec lemma last_le (qs: list int) (i: int) : unit
+    variant { qs }
+    requires { i >= 0 /\ all_le qs i }
+    ensures { last_q qs <= i }
+  = match qs with Nil -> () | Cons _ r -> last_le r i end
+
+  let rec lemma qs_le (hist: list (int, int)) (i x: int) : unit
+    variant { hist }
+    requires { hist_le hist i }
+    ensures { all_le (qs_of hist x) i }
+  = match hist with Nil -> () | Cons (_, _) r -> qs_le r i x end
+
+  let rec lemma hist_le_snoc (hist: list (int, int)) (x i j: int) : unit
+    variant { hist }
+    requires { hist_le hist i /\ i <= j }
+    ensures { hist_le (hist ++ Cons (x, i) Nil) j /\ hist_le hist j }
+  = match hist with Nil -> () | Cons (_, _) r -> hist_le_snoc r x i j end
+
+  let rec lemma all_le_lt (l: list int) (i n: int) : unit
+    variant { l }
+    requires { all_le l i /\ i < n }
+    ensures { all_lt l n }
+  = match l with Nil -> () | Cons _ r -> all_le_lt r i n end
+
+end
+
+module LemmasKRecS
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+
+  use recover.Recover
+
+  use LemmasKRecP
+
+  (* the positions of p that are after i and not in `used`, in order *)
+  function sel (used: list int) (i: int) (p: list int) : list int =
+    match p with
+    | Nil -> Nil
+    | Cons q t -> if q > i /\ not (mem q used) then Cons q (sel used i t) else sel used i t
+    end
+
+  let rec lemma all_gt_mono (a b: int) (l: list int) : unit
+    variant { l }
+    requires { all_gt a l /\ b <= a }
+    ensures { all_gt b l }
+  = match l with Nil -> () | Cons _ r -> all_gt_mono a b r end
+
+  let rec lemma all_gt_not_mem (m: int) (l: list int) : unit
+    variant { l }
+    requires { all_gt m l }
+    ensures { not (mem m l) }
+  = match l with Nil -> () | Cons _ r -> all_gt_not_mem m r end
+
+  let rec lemma sel_same (used: list int) (i m: int) (t: list int) : unit
+    variant { t }
+    requires { m <= i /\ all_gt i t }
+    ensures { sel used m t = sel used i t }
+  = match t with Nil -> () | Cons _ r -> sel_same used i m r end
+
+  let rec lemma sel_ignore (used: list int) (i j: int) (t: list int) : unit
+    variant { t }
+    requires { not (mem j t) }
+    ensures { sel (Cons j used) i t = sel used i t }
+  = match t with Nil -> () | Cons _ r -> sel_ignore used i j r end
+
+  let rec lemma sel_all (m: int) (p: list int) : unit
+    variant { p }
+    requires { all_gt m p }
+    ensures { sel Nil m p = p }
+  = match p with Nil -> () | Cons _ r -> sel_all m r end
+
+  let rec lemma sel_mem (used: list int) (i: int) (p: list int) (j: int) (t: list int) : unit
+    variant { p }
+    requires { sel used i p = Cons j t }
+    ensures { mem j p }
+  = match p with
+    | Nil -> ()
+    | Cons q r -> if q > i && not (mem q used) then () else sel_mem used i r j t
+    end
+
+  let rec lemma drop_sel (used: list int) (i m: int) (p: list int) : unit
+    variant { p }
+    requires { asc p /\ m <= i }
+    ensures { drop_le i (sel used m p) = sel used i p }
+  = match p with
+    | Nil -> ()
+    | Cons q t ->
+      drop_sel used i m t;
+      if q > i then (all_gt_mono q i t; sel_same used i m t)
+    end
+
+  let rec lemma sel_head_tail (used: list int) (i: int) (p: list int) (j: int) (t: list int) : unit
+    variant { p }
+    requires { asc p /\ sel used i p = Cons j t }
+    ensures { sel (Cons j used) i p = t }
+  = match p with
+    | Nil -> ()
+    | Cons q r ->
+      if q > i && not (mem q used) then (all_gt_not_mem q r; sel_ignore used i q r)
+      else sel_head_tail used i r j t
+    end
+
+  (* find_res finds the head of `sel`, and nothing when `sel` is empty *)
+  let rec lemma find_sel (tail: list (int, pent)) (i: int) (used: list int) (x: int) : unit
+    variant { tail }
+    ensures { match find_res tail i used x with
+      | None -> sel used i (res_pos tail x) = Nil
+      | Some j -> (match sel used i (res_pos tail x) with Cons j' _ -> j' = j | Nil -> false end)
+      end }
+  = match tail with
+    | Nil -> ()
+    | Cons (_, e) r -> find_sel r i used x; (match e with PRes _ -> () | PTurn _ -> () | POth -> () end)
+    end
+
+  predicate inv_rec (tail: list (int, pent)) (hist: list (int, int)) (used: list int) =
+    forall x. rem_after (res_pos tail x) (qs_of hist x)
+      = sel used (last_q (qs_of hist x)) (res_pos tail x)
+
+  let lemma sel_all_pos (p: list int) : unit
+    requires { all_ge 0 p }
+    ensures { sel Nil (-1) p = p }
+  = all_ge_gt (-1) p; sel_all (-1) p
+
+  let lemma inv_init (tail: list (int, pent)) : unit
+    requires { good_tail tail }
+    ensures { inv_rec tail Nil Nil }
+  = assert { forall x. sel Nil (-1) (res_pos tail x) = res_pos tail x }
+
+  (* one call: the cursor and the used list advance together *)
+  let lemma inv_step (tail: list (int, pent)) (hist: list (int, int)) (used: list int)
+      (x i: int) : unit
+    requires { i >= 0 /\ good_tail tail /\ disj tail /\ hist_le hist i /\ inv_rec tail hist used }
+    ensures { match find_res tail i used x with
+      | None -> inv_rec tail (hist ++ Cons (x, i) Nil) used
+      | Some j -> inv_rec tail (hist ++ Cons (x, i) Nil) (Cons j used)
+      end }
+  = qs_le hist i x;
+    last_le (qs_of hist x) i;
+    drop_sel used i (last_q (qs_of hist x)) (res_pos tail x);
+    find_sel tail i used x;
+    match find_res tail i used x with
+    | None -> ()
+    | Some j ->
+      (match sel used i (res_pos tail x) with
+       | Cons j' t -> sel_mem used i (res_pos tail x) j' t; sel_head_tail used i (res_pos tail x) j' t
+       | Nil -> ()
+       end);
+      assert { forall y. y <> x -> not (mem j (res_pos tail y)) }
+    end
+
+  let rec lemma calls_equiv (tail: list (int, pent)) (i: int) (cs: list call)
+      (hist: list (int, int)) (used: list int) : unit
+    variant { cs }
+    requires { i >= 0 /\ good_tail tail /\ disj tail /\ hist_le hist i /\ inv_rec tail hist used }
+    ensures { (calls_step tail i cs hist).sr_out = (spec_calls tail i cs used).sp_out
+      /\ hist_le (calls_step tail i cs hist).sr_hist i
+      /\ inv_rec tail (calls_step tail i cs hist).sr_hist (spec_calls tail i cs used).sp_used }
+  = match cs with
+    | Nil -> ()
+    | Cons c r ->
+      let x = c.cl_id in
+      qs_le hist i x;
+      last_le (qs_of hist x) i;
+      drop_sel used i (last_q (qs_of hist x)) (res_pos tail x);
+      find_sel tail i used x;
+      inv_step tail hist used x i;
+      hist_le_snoc hist x i i;
+      (match find_res tail i used x with
+       | None -> calls_equiv tail i r (hist ++ Cons (x, i) Nil) used
+       | Some j -> calls_equiv tail i r (hist ++ Cons (x, i) Nil) (Cons j used)
+       end)
+    end
+
+  let rec lemma go_equiv (tail: list (int, pent)) (es: list rentry) (i: int)
+      (hist: list (int, int)) (used: list int) : unit
+    variant { es }
+    requires { i >= 0 /\ good_tail tail /\ disj tail /\ hist_le hist i /\ inv_rec tail hist used }
+    ensures { go tail es i hist = (spec_go tail es i used).sp_out }
+  = match es with
+    | Nil -> ()
+    | Cons e r -> (match e with
+      | RTurn cs ->
+        calls_equiv tail i cs hist used;
+        let s = calls_step tail i cs hist in
+        let t = spec_calls tail i cs used in
+        hist_le_snoc s.sr_hist 0 i (i + 1);
+        go_equiv tail r (i + 1) s.sr_hist t.sp_used
+      | _ -> hist_le_snoc hist 0 i (i + 1); go_equiv tail r (i + 1) hist used
+      end)
+    end
+
+  (* R2: recover pairs Results with calls as project's `find_res` does *)
+  let lemma recover_is_project_pairing (es: list rentry) : unit
+    ensures { recover es = (spec_go (ix (to_pent es) 0) es 0 Nil).sp_out }
+  = ix_good (to_pent es);
+    inv_init (ix (to_pent es) 0);
+    go_equiv (ix (to_pent es) 0) es 0 Nil Nil
+
+end
+
+(* ---- Part B: R4, R1, and the count of claimed Results ---- *)
+module LemmasKRecB
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+
+  use recover.Recover
+
+  predicate rec_ok (o: opened) = o.o_rec = RcRetry <-> retryable o.o_call = True
+
+  predicate all_rec_ok (l: list opened) =
+    match l with Nil -> true | Cons o r -> rec_ok o /\ all_rec_ok r end
+
+  let rec lemma all_rec_ok_app (a b: list opened) : unit
+    variant { a }
+    requires { all_rec_ok a /\ all_rec_ok b }
+    ensures { all_rec_ok (a ++ b) }
+  = match a with Nil -> () | Cons _ r -> all_rec_ok_app r b end
+
+  let rec lemma all_rec_ok_mem (l: list opened) : unit
+    variant { l }
+    requires { all_rec_ok l }
+    ensures { forall o. mem o l -> rec_ok o }
+  = match l with Nil -> () | Cons _ r -> all_rec_ok_mem r end
+
+  let rec lemma calls_rec_ok (tail: list (int, pent)) (i: int) (cs: list call)
+      (hist: list (int, int)) : unit
+    variant { cs }
+    ensures { all_rec_ok (calls_step tail i cs hist).sr_out }
+  = match cs with Nil -> () | Cons c r -> calls_rec_ok tail i r (hist ++ Cons (c.cl_id, i) Nil) end
+
+  let rec lemma go_rec_ok (tail: list (int, pent)) (es: list rentry) (i: int)
+      (hist: list (int, int)) : unit
+    variant { es }
+    ensures { all_rec_ok (go tail es i hist) }
+  = match es with
+    | Nil -> ()
+    | Cons e r -> (match e with
+      | RTurn cs ->
+        calls_rec_ok tail i cs hist;
+        go_rec_ok tail r (i + 1) (calls_step tail i cs hist).sr_hist;
+        all_rec_ok_app (calls_step tail i cs hist).sr_out
+          (go tail r (i + 1) (calls_step tail i cs hist).sr_hist)
+      | _ -> go_rec_ok tail r (i + 1) hist
+      end)
+    end
+
+  (* R4: Retry only for a call whose tool says it is retryable (and Unknown only for one that
+     does not) *)
+  let lemma recover_retry_only_if_retryable (es: list rentry) : unit
+    ensures { forall o. mem o (recover es) ->
+      (o.o_rec = RcRetry <-> retryable o.o_call = True) }
+  = go_rec_ok (ix (to_pent es) 0) es 0 Nil;
+    all_rec_ok_mem (recover es)
+
+  (* ---- R1 ---- *)
+
+  predicate nodup (l: list int) =
+    match l with Nil -> true | Cons x r -> not (mem x r) /\ nodup r end
+
+  let rec lemma find_fresh (tail: list (int, pent)) (i: int) (used: list int) (x: int) : unit
+    variant { tail }
+    ensures { match find_res tail i used x with
+      | None -> true
+      | Some j -> not (mem j used) /\ i < j
+      end }
+  = match tail with Nil -> () | Cons (_, _) r -> find_fresh r i used x end
+
+  let lemma subseq_refl_nil (u: unit) : unit
+    ensures { subseq Nil Nil }
+  = ()
+
+  let rec lemma subseq_cons (s t: list call) (y: call) : unit
+    variant { s }
+    requires { subseq s t }
+    ensures { subseq s (Cons y t) }
+  = match s with Nil -> () | Cons _ r -> () end
+
+  let rec lemma subseq_nil (s: list call) : unit
+    variant { s }
+    requires { subseq s Nil }
+    ensures { s = Nil }
+  = ()
+
+  let rec lemma subseq_skip (s l1 l2: list call) : unit
+    variant { l1 }
+    requires { subseq s l2 }
+    ensures { subseq s (l1 ++ l2) }
+  = match l1 with Nil -> () | Cons y r -> subseq_skip s r l2; subseq_cons s (r ++ l2) y end
+
+  let rec lemma subseq_app (a l1 b l2: list call) : unit
+    variant { l1 }
+    requires { subseq a l1 /\ subseq b l2 }
+    ensures { subseq (a ++ b) (l1 ++ l2) }
+  = match l1 with
+    | Nil -> subseq_nil a
+    | Cons y t -> (match a with
+      | Nil -> subseq_skip b (Cons y t) l2
+      | Cons _ s ->
+        (if subseq s t then subseq_app s t b l2);
+        (if subseq a t then (subseq_app a t b l2; subseq_cons (a ++ b) (t ++ l2) y))
+      end)
+    end
+
+  let rec lemma spec_calls_facts (tail: list (int, pent)) (i: int) (cs: list call)
+      (used: list int) : unit
+    variant { cs }
+    requires { nodup used }
+    ensures { nodup (spec_calls tail i cs used).sp_used }
+    ensures { length (spec_calls tail i cs used).sp_out + length (spec_calls tail i cs used).sp_used
+      = length cs + length used }
+    ensures { subseq (out_calls (spec_calls tail i cs used).sp_out) cs }
+  = match cs with
+    | Nil -> ()
+    | Cons c r ->
+      find_fresh tail i used c.cl_id;
+      (match find_res tail i used c.cl_id with
+       | None -> spec_calls_facts tail i r used
+       | Some j -> spec_calls_facts tail i r (Cons j used); subseq_cons (out_calls (spec_calls tail i r (Cons j used)).sp_out) r c
+       end)
+    end
+
+end
+
+(* ---- Part C: R1 over the log, R2 against match_calls ---- *)
+module LemmasKRecC
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+
+  use recover.Recover
+  use LemmasKRecS
+  use LemmasKRecB
+
+  let rec lemma out_calls_app (a b: list opened) : unit
+    variant { a }
+    ensures { out_calls (a ++ b) = out_calls a ++ out_calls b }
+  = match a with Nil -> () | Cons _ r -> out_calls_app r b end
+
+  let rec lemma spec_go_facts (tail: list (int, pent)) (es: list rentry) (i: int)
+      (used: list int) : unit
+    variant { es }
+    requires { nodup used }
+    ensures { nodup (spec_go tail es i used).sp_used }
+    ensures { length (spec_go tail es i used).sp_out + length (spec_go tail es i used).sp_used
+      = length (all_calls es) + length used }
+    ensures { subseq (out_calls (spec_go tail es i used).sp_out) (all_calls es) }
+  = match es with
+    | Nil -> ()
+    | Cons e r -> (match e with
+      | RTurn cs ->
+        spec_calls_facts tail i cs used;
+        let s = spec_calls tail i cs used in
+        spec_go_facts tail r (i + 1) s.sp_used;
+        out_calls_app s.sp_out (spec_go tail r (i + 1) s.sp_used).sp_out;
+        subseq_app (out_calls s.sp_out) cs
+          (out_calls (spec_go tail r (i + 1) s.sp_used).sp_out) (all_calls r)
+      | _ -> spec_go_facts tail r (i + 1) used
+      end)
+    end
+
+  (* R1: the output is the calls that claim no Result, once each, in log order: it is a
+     subsequence of the calls of the log, and the calls that did claim one account for the
+     others, each Result used by at most one call *)
+  let lemma r1_open_calls (es: list rentry) : unit
+    ensures { let s = spec_go (ix (to_pent es) 0) es 0 Nil in
+      nodup s.sp_used
+      /\ length (recover es) + length s.sp_used = length (all_calls es)
+      /\ subseq (out_calls (recover es)) (all_calls es) }
+  = recover_is_project_pairing es;
+    spec_go_facts (ix (to_pent es) 0) es 0 Nil
+
+end
+
+(* ---- Part D: appending a Result closes exactly the first open call with its id (R3) ---- *)
+module LemmasKRecD
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+
+  use recover.Recover
+  use LemmasKRecP
+
+  (* some query on this cursor found nothing to take *)
+  predicate missed (rem qs: list int) =
+    match qs with
+    | Nil -> false
+    | Cons i r -> drop_le i rem = Nil \/ missed (claim_step i rem) r
+    end
+
+  let rec lemma missed_snoc (rem qs: list int) (i: int) : unit
+    variant { qs }
+    ensures { missed rem (qs ++ Cons i Nil)
+      <-> (missed rem qs \/ drop_le i (rem_after rem qs) = Nil) }
+  = match qs with Nil -> () | Cons k r -> missed_snoc (claim_step k rem) r i end
+
+  let rec lemma drop_le_snoc (a: list int) (i n: int) : unit
+    variant { a }
+    requires { n > i }
+    ensures { drop_le i (a ++ Cons n Nil) = drop_le i a ++ Cons n Nil }
+  = match a with Nil -> () | Cons _ t -> drop_le_snoc t i n end
+
+  let lemma claim_snoc (a: list int) (i n: int) : unit
+    requires { n > i }
+    ensures { claim_step i (a ++ Cons n Nil)
+      = (match drop_le i a with Nil -> Nil | Cons _ t -> t ++ Cons n Nil end) }
+  = drop_le_snoc a i n
+
+  (* an extra last position n, after every query: it is taken by the first query that finds
+     nothing else, and by no other *)
+  let rec lemma e1 (rem qs: list int) (n: int) : unit
+    variant { qs }
+    requires { all_lt qs n }
+    ensures { rem_after (rem ++ Cons n Nil) qs
+      = (if missed rem qs then rem_after rem qs else rem_after rem qs ++ Cons n Nil) }
+  = match qs with
+    | Nil -> ()
+    | Cons i r ->
+      claim_snoc rem i n;
+      (match drop_le i rem with
+       | Nil -> ()
+       | Cons _ _ -> e1 (claim_step i rem) r n
+       end)
+    end
+
+  function remove_first (x: int) (o: list opened) : list opened =
+    match o with
+    | Nil -> Nil
+    | Cons h r -> if h.o_call.cl_id = x then r else Cons h (remove_first x r)
+    end
+
+  predicate has_id (x: int) (o: list opened) =
+    match o with Nil -> false | Cons h r -> h.o_call.cl_id = x \/ has_id x r end
+
+  let rec lemma remove_first_app (x: int) (a b: list opened) : unit
+    variant { a }
+    ensures { remove_first x (a ++ b)
+      = (if has_id x a then remove_first x a ++ b else a ++ remove_first x b) }
+  = match a with Nil -> () | Cons _ r -> remove_first_app x r b end
+
+  let rec lemma remove_first_none (x: int) (a: list opened) : unit
+    variant { a }
+    requires { not (has_id x a) }
+    ensures { remove_first x a = a }
+  = match a with Nil -> () | Cons _ r -> remove_first_none x r end
+
+  (* the log with one more Result at its end, as the entries list project.mlw reads *)
+  function tail_plus (tail: list (int, pent)) (n x: int) : list (int, pent) =
+    tail ++ Cons (n, PRes x) Nil
+
+  let rec lemma res_pos_plus (tail: list (int, pent)) (n x y: int) : unit
+    variant { tail }
+    ensures { res_pos (tail_plus tail n x) y
+      = res_pos tail y ++ (if y = x then Cons n Nil else Nil) }
+  = match tail with
+    | Nil -> ()
+    | Cons (_, e) r -> res_pos_plus r n x y; (match e with PRes _ -> () | PTurn _ -> () | POth -> () end)
+    end
+
+  let rec lemma calls_missed (tail: list (int, pent)) (i: int) (cs: list call)
+      (hist: list (int, int)) (x: int) : unit
+    variant { cs }
+    ensures { missed (res_pos tail x) (qs_of (calls_step tail i cs hist).sr_hist x)
+      <-> (missed (res_pos tail x) (qs_of hist x) \/ has_id x (calls_step tail i cs hist).sr_out) }
+  = match cs with
+    | Nil -> ()
+    | Cons c r ->
+      qs_snoc hist c.cl_id i x;
+      missed_snoc (res_pos tail x) (qs_of hist x) i;
+      calls_missed tail i r (hist ++ Cons (c.cl_id, i) Nil) x
+    end
+
+  let rec lemma calls_hist_le (tail: list (int, pent)) (i: int) (cs: list call)
+      (hist: list (int, int)) : unit
+    variant { cs }
+    requires { hist_le hist i }
+    ensures { hist_le (calls_step tail i cs hist).sr_hist i }
+  = match cs with
+    | Nil -> ()
+    | Cons c r ->
+      hist_le_snoc hist c.cl_id i i;
+      calls_hist_le tail i r (hist ++ Cons (c.cl_id, i) Nil)
+    end
+
+  let rec lemma one_calls (tail: list (int, pent)) (n x i: int) (cs: list call)
+      (hist: list (int, int)) : unit
+    variant { cs }
+    requires { i >= 0 /\ i < n /\ hist_le hist i }
+    ensures { (calls_step (tail_plus tail n x) i cs hist).sr_hist
+      = (calls_step tail i cs hist).sr_hist }
+    ensures { (calls_step (tail_plus tail n x) i cs hist).sr_out
+      = (if missed (res_pos tail x) (qs_of hist x) then (calls_step tail i cs hist).sr_out
+         else remove_first x (calls_step tail i cs hist).sr_out) }
+  = match cs with
+    | Nil -> ()
+    | Cons c r ->
+      let y = c.cl_id in
+      res_pos_plus tail n x y;
+      qs_le hist i y;
+      qs_le hist i x;
+      all_le_lt (qs_of hist y) i n;
+      qs_snoc hist y i x;
+      e1 (res_pos tail y) (qs_of hist y) n;
+      missed_snoc (res_pos tail x) (qs_of hist x) i;
+      calls_missed tail i r (hist ++ Cons (y, i) Nil) x;
+      drop_le_snoc (rem_after (res_pos tail y) (qs_of hist y)) i n;
+      hist_le_snoc hist y i i;
+      one_calls tail n x i r (hist ++ Cons (y, i) Nil)
+    end
+
+  let rec lemma one_go (tail: list (int, pent)) (n x: int) (es: list rentry) (i: int)
+      (hist: list (int, int)) : unit
+    variant { es }
+    requires { i >= 0 /\ i + length es <= n /\ hist_le hist i }
+    ensures { go (tail_plus tail n x) es i hist
+      = (if missed (res_pos tail x) (qs_of hist x) then go tail es i hist
+         else remove_first x (go tail es i hist)) }
+  = match es with
+    | Nil -> ()
+    | Cons e r -> (match e with
+      | RTurn cs ->
+        one_calls tail n x i cs hist;
+        calls_missed tail i cs hist x;
+        calls_hist_le tail i cs hist;
+        remove_first_app x (calls_step tail i cs hist).sr_out
+          (go tail r (i + 1) (calls_step tail i cs hist).sr_hist);
+        hist_le_snoc (calls_step tail i cs hist).sr_hist 0 i (i + 1);
+        one_go tail n x r (i + 1) (calls_step tail i cs hist).sr_hist
+      | _ -> hist_le_snoc hist 0 i (i + 1); one_go tail n x r (i + 1) hist
+      end)
+    end
+
+  let rec lemma go_snoc_result (tail: list (int, pent)) (es: list rentry) (i: int)
+      (hist: list (int, int)) (x: int) : unit
+    variant { es }
+    ensures { go tail (es ++ Cons (RResult x) Nil) i hist = go tail es i hist }
+  = match es with
+    | Nil -> ()
+    | Cons e r -> (match e with
+      | RTurn cs -> go_snoc_result tail r (i + 1) (calls_step tail i cs hist).sr_hist x
+      | _ -> go_snoc_result tail r (i + 1) hist x
+      end)
+    end
+
+  let rec lemma ix_snoc (l: list pent) (k: int) (e: pent) : unit
+    variant { l }
+    ensures { ix (l ++ Cons e Nil) k = ix l k ++ Cons (k + length l, e) Nil }
+  = match l with Nil -> () | Cons _ r -> ix_snoc r (k + 1) e end
+
+  let rec lemma to_pent_snoc (es: list rentry) (x: int) : unit
+    variant { es }
+    ensures { to_pent (es ++ Cons (RResult x) Nil) = to_pent es ++ Cons (PRes x) Nil }
+  = match es with Nil -> () | Cons _ r -> to_pent_snoc r x end
+
+  let rec lemma to_pent_len (es: list rentry) : unit
+    variant { es }
+    ensures { length (to_pent es) = length es }
+  = match es with Nil -> () | Cons _ r -> to_pent_len r end
+
+  (* appending one Result closes the first open call with its id, and nothing else *)
+  let lemma recover_one (es: list rentry) (x: int) : unit
+    ensures { recover (es ++ Cons (RResult x) Nil) = remove_first x (recover es) }
+  = to_pent_snoc es x;
+    to_pent_len es;
+    ix_snoc (to_pent es) 0 (PRes x);
+    go_snoc_result (tail_plus (ix (to_pent es) 0) (length es) x) es 0 Nil x;
+    one_go (ix (to_pent es) 0) (length es) x es 0 Nil
+
+  let rec lemma r3_general (o: list opened) (es: list rentry) : unit
+    variant { o }
+    requires { recover es = o }
+    ensures { recover (es ++ results_for o) = Nil }
+  = match o with
+    | Nil -> ()
+    | Cons h r ->
+      let x = h.o_call.cl_id in
+      recover_one es x;
+      assert { es ++ results_for o = (es ++ Cons (RResult x) Nil) ++ results_for r };
+      r3_general r (es ++ Cons (RResult x) Nil)
+    end
+
+  (* R3 *)
+  let lemma r3_nothing_open_after_closing (es: list rentry) : unit
+    ensures { recover (es ++ results_for (recover es)) = Nil }
+  = r3_general (recover es) es
+
+end
+
+(* ---- Part W: witnesses ---- *)
+module LemmasKRecW
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use recover.Recover
+
+  function c1 : call = { cl_id = 1; cl_tool = 7 }
+  function c0 : call = { cl_id = 0; cl_tool = 7 }
+
+  (* a call whose Result is in the log claims it: nothing is open *)
+  let lemma lw_claimed (u: unit) : unit
+    ensures { recover (Cons (RTurn (Cons c1 Nil)) (Cons (RResult 1) Nil)) = Nil }
+  = let es = Cons (RTurn (Cons c1 Nil)) (Cons (RResult 1) Nil) in
+    let tl = ix (to_pent es) 0 in
+    assert { tl = Cons (0, PTurn (Cons 1 Nil)) (Cons (1, PRes 1) Nil) };
+    assert { res_pos tl 1 = Cons 1 Nil };
+    assert { calls_step tl 0 (Cons c1 Nil) Nil = { sr_out = Nil; sr_hist = Cons (1, 0) Nil } };
+    assert { go tl es 0 Nil = Nil }
+
+  (* a call with no Result is open *)
+  let lemma lw_open (u: unit) : unit
+    ensures { length (recover (Cons (RTurn (Cons c1 Nil)) Nil)) = 1 }
+  = let es = Cons (RTurn (Cons c1 Nil)) Nil in
+    let tl = ix (to_pent es) 0 in
+    assert { tl = Cons (0, PTurn (Cons 1 Nil)) Nil };
+    assert { res_pos tl 1 = Nil };
+    assert { length (calls_step tl 0 (Cons c1 Nil) Nil).sr_out = 1 }
+
+end

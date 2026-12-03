@@ -1,0 +1,53 @@
+[package]
+name = "log10-local"
+version = "0.1.0"
+description = "log10's local model engine (extensions §6.4): llama.cpp in a cell, chat and embeddings over the Host's pipe"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/CubeEarthWorld/log10-agent"
+authors = ["log10 contributors"]
+rust-version = "1.91"
+publish = false
+
+# Its own workspace and lockfile: llama.cpp needs a C/C++ toolchain, CMake and libclang, which
+# log10 itself must never need (`cargo build/test --workspace` stays C-free). Build with
+# `cargo build --release --manifest-path crates/log10-local/Cargo.toml`.
+[workspace]
+
+[dependencies]
+# llama.cpp cd959ba (this revision's submodule) is the first with `gemma-embedding2` and `lfm3`,
+# which the R2 models need; no crates.io release has them yet (0.1.161 does not). Move to a
+# release that does, and run the in-cell tests again.
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "feebf11b8f06f7bdac44a101bc226cb785920b66", default-features = false }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "net", "io-util", "io-std", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+
+[dev-dependencies]
+log10-cell = { path = "../log10-cell" }
+tempfile = "3"
+
+# The log10 workspace's lints, which a separate workspace cannot inherit.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+allow_attributes_without_reason = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"
+strip = true

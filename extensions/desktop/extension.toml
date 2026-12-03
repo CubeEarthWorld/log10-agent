@@ -1,0 +1,5 @@
+id = "desktop"
+name = "Computer control"
+version = "0.1.0"
+description = "See and operate the apps on this computer: list apps, read, click, type, keys, scroll, screenshots"
+default = "on"

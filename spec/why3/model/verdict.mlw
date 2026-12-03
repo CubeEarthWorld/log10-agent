@@ -1,0 +1,58 @@
+(* The verdict and `finish`, with the role meet, as attention.mlw uses them. This is the same
+   definition as core.mlw (decision, meet, finish), restated over a small theory: core.mlw
+   brings the whole `decide` model into every goal that imports it, and the queue goals are
+   hard enough without it. *)
+
+module Verdict
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+
+  (* mirrors crates/log10-kernel/src/decide.rs:Decision (derived Ord; the join is `max`) *)
+  type decision = AllowD | AskD | AskHuman | DenyD
+
+  function decision_rank (d: decision) : int = match d with
+    | AllowD -> 0 | AskD -> 1 | AskHuman -> 2 | DenyD -> 3 end
+
+  function decision_join (a b: decision) : decision =
+    if decision_rank a <= decision_rank b then b else a
+
+  predicate subset (a b: list int) = forall x. mem x a -> mem x b
+
+  (* `a.intersection(&b)`, in the order of a *)
+  function inter (x y: list int) : list int =
+    match x with
+    | Nil -> Nil
+    | Cons h r -> if mem h y then Cons h (inter r y) else inter r y
+    end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:meet *)
+  function meet (a b: option (list int)) : option (list int) =
+    match a with
+    | Some x -> (match b with Some y -> Some (inter x y) | None -> a end)
+    | None -> b
+    end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:Verdict (without `used`) *)
+  type verdict = {
+    dec: decision;
+    v_roles: option (list int);
+    flr: bool;
+  }
+
+  (* mirrors crates/log10-kernel/src/decide.rs:finish *)
+  function finish (d: decision) (roles: option (list int)) (fl: bool) : verdict =
+    match roles with
+    | None -> { dec = d; v_roles = None; flr = fl }
+    | Some rs ->
+      if d = AskD \/ d = AskHuman then
+        (match rs with
+         | Nil -> { dec = DenyD; v_roles = None; flr = fl }
+         | _ -> { dec = decision_join d AskHuman; v_roles = Some rs; flr = fl }
+         end)
+      else { dec = d; v_roles = None; flr = fl }
+    end
+
+end

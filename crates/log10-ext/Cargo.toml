@@ -9,7 +9,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["files", "instructions", "front", "skills", "commands", "agents", "schedule", "recall", "lead", "mcp", "web", "media", "memory", "notify", "a2a"]
+default = ["files", "instructions", "front", "skills", "commands", "agents", "schedule", "recall", "lead", "mcp", "web", "media", "long-term-memory", "notify", "a2a"]
 # read, edit, write, bash, grep, glob: ports to the cell executor.
 files = []
 # AGENTS.md in three layers into <env>.
@@ -29,8 +29,8 @@ schedule = []
 recall = []
 # media: attachments become themselves, text, or a file in the cell.
 media = []
-# memory: notes by label and origin; off unless a role asks for it.
-memory = []
+# long-term-memory: a role's long-term memory on engram (unit llm-long-term-memory, off by default).
+long-term-memory = ["dep:engram", "dep:redb"]
 # notify: cards and completions to the OS (a sink the embedder gives).
 notify = []
 # mcp: servers by content hash, started only once a person approved the hash.
@@ -40,7 +40,7 @@ web = ["dep:url", "dep:encoding_rs"]
 # The lead: rounds from a bounded brief, proposals of lead instructions.
 lead = ["agents"]
 # A2A v1 (official a2aproject/a2a-rs): `serve --a2a` and A2A peers as spawn/send destinations.
-a2a = ["agents", "dep:a2a", "dep:a2a-client", "dep:a2a-server", "dep:axum", "dep:reqwest", "dep:rustls", "dep:rustls-rustcrypto", "dep:futures"]
+a2a = ["agents", "dep:a2a", "dep:a2a-client", "dep:a2a-server", "dep:axum", "dep:reqwest", "dep:rustls", "dep:rustls-rustcrypto"]
 
 [dependencies]
 rmcp = { version = "3.9", default-features = false, features = ["client", "transport-async-rw"], optional = true }
@@ -52,6 +52,9 @@ log10-kernel = { path = "../log10-kernel" }
 log10-host = { path = "../log10-host" }
 log10-cell = { path = "../log10-cell" }
 futures-util = { workspace = true }
+# llm-long-term-memory (crate `engram`, MIT), at a fixed rev (extensions §6.2).
+engram = { package = "llm-long-term-memory", git = "https://github.com/CubeEarthWorld/llm-long-term-memory", rev = "1d0b5242b5bc69d11bee66bef296021bc83a9ab6", optional = true }
+redb = { workspace = true, optional = true }
 serde_json = { workspace = true }
 blake3 = { workspace = true }
 serde = { workspace = true }
@@ -65,7 +68,6 @@ axum = { version = "0.8", default-features = false, features = ["tokio", "http1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
 rustls-rustcrypto = { version = "0.1.0-pre.0", optional = true }
-futures = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync"] }

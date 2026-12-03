@@ -73,7 +73,7 @@ impl<S: Store, M: Model> Host<S, M> {
                 continue;
             }
             let mut cur = vec![p];
-            for x in self.registry.extensions() {
+            for x in live.registry.extensions() {
                 let mut next = Vec::new();
                 for q in cur {
                     if matches!(q, Part::Attachment { .. }) {

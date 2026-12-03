@@ -1,0 +1,111 @@
+(* extensions.md §2.2 MCP tool names, as `crates/log10-ext/src/mcp.rs` builds them (after the 2026-12-01 fix).
+   A name is a list of bytes (ints). The byte '_' is 95. Rules modelled:
+     stdio tool:  n = take 64 ("mcp__" ++ server ++ "__" ++ clean)
+                  if n is already used: n' = take 57 n ++ "_" ++ tag   (tag = 6 bytes, a salt makes a new tag each retry)
+     http server: "mcp__" ++ server ++ "__list" and "...__call"  (NOT in the `used` set)
+   Server names: 1..52 bytes, no '_' (name_ok), unique across all servers (assumed, §2.2 サーバーの名前も1つずつ).
+   Claim: every public name has the shape  "mcp__" ++ server ++ "_" ++ rest, so two names of two different
+   servers are different (the byte after the server name is always '_', and the server name has no '_').
+   Distinctness inside one server is the loop `until used.insert succeeds`; its termination needs the salted tags to
+   take |used|+1 different values, which is a property of blake3 + 24 bits, written here as a premise. *)
+
+module ExtMcpNames
+
+  use int.Int
+  use list.List
+  use list.Append
+  use list.Length
+  use list.Mem
+
+  constant us : int = 95
+  (* "mcp__" *)
+  constant pre : list int = Cons 109 (Cons 99 (Cons 112 (Cons 95 (Cons 95 Nil))))
+
+  predicate no_us (l: list int) = forall x. mem x l -> x <> us
+
+  function take (n: int) (l: list int) : list int =
+    match l with Nil -> Nil | Cons x r -> if n <= 0 then Nil else Cons x (take (n - 1) r) end
+
+  let rec lemma app_cancel (p a b: list int) : unit
+    ensures { p ++ a = p ++ b -> a = b }
+    variant { p }
+  = match p with Nil -> () | Cons _ r -> app_cancel r a b end
+
+  (* a server name followed by '_' is recovered from the bytes: no '_' inside it *)
+  let rec lemma sv_unique (a b x y: list int) : unit
+    requires { no_us a /\ no_us b }
+    ensures { a ++ Cons us x = b ++ Cons us y -> a = b /\ x = y }
+    variant { a }
+  = match a with
+    | Nil -> (match b with Nil -> () | Cons _ _ -> () end)
+    | Cons _ r -> (match b with Nil -> () | Cons _ r2 -> sv_unique r r2 x y end)
+    end
+
+  let rec lemma take_app (n: int) (a b: list int) : unit
+    requires { n >= length a }
+    ensures { take n (a ++ b) = a ++ take (n - length a) b }
+    variant { a }
+  = match a with Nil -> () | Cons _ r -> take_app (n - 1) r b end
+
+  let rec lemma take_nil_len (n: int) (l: list int) : unit
+    ensures { n >= 0 -> length (take n l) <= n }
+    variant { l }
+  = match l with Nil -> () | Cons _ r -> take_nil_len (n - 1) r end
+
+  (* the shape of every public name of server sv *)
+  predicate shaped (n: list int) (sv: list int) = exists rest. n = pre ++ sv ++ Cons us rest
+
+  predicate sv_ok (sv: list int) = no_us sv /\ 1 <= length sv <= 52
+
+  (* stdio tool name before any tag: take 64 ("mcp__" ++ sv ++ "__" ++ clean) *)
+  function stdio0 (sv clean: list int) : list int = take 64 (pre ++ sv ++ Cons us (Cons us clean))
+  (* the name with a tag: take 57 n ++ "_" ++ tag *)
+  function tagged (n tag: list int) : list int = take 57 n ++ Cons us tag
+
+  lemma len_pre_sv: forall sv. length (pre ++ sv) = 5 + length sv
+  lemma take_pos: forall k x r. k > 0 -> take k (Cons x r) = Cons x (take (k - 1) r)
+  lemma take_zero: forall l: list int. take 0 l = Nil
+
+  let lemma shape_stdio0 (sv clean: list int) : unit
+    requires { sv_ok sv }
+    ensures { shaped (stdio0 sv clean) sv }
+  = take_app 64 (pre ++ sv) (Cons us (Cons us clean));
+    assert { length (pre ++ sv) <= 57 };
+    assert { take (64 - length (pre ++ sv)) (Cons us (Cons us clean))
+             = Cons us (take (64 - length (pre ++ sv) - 1) (Cons us clean)) }
+
+  let lemma shape_tagged_r (sv rest tag: list int) : unit
+    requires { sv_ok sv }
+    ensures { shaped (tagged (pre ++ sv ++ Cons us rest) tag) sv }
+  = take_app 57 (pre ++ sv) (Cons us rest);
+    assert { length (pre ++ sv) <= 57 };
+    if 57 - length (pre ++ sv) = 0 then
+      assert { tagged (pre ++ sv ++ Cons us rest) tag = pre ++ sv ++ Cons us tag }
+    else begin
+      assert { take (57 - length (pre ++ sv)) (Cons us rest) = Cons us (take (57 - length (pre ++ sv) - 1) rest) };
+      assert { tagged (pre ++ sv ++ Cons us rest) tag
+               = pre ++ sv ++ Cons us (take (57 - length (pre ++ sv) - 1) rest ++ Cons us tag) }
+    end
+
+  goal shape_tagged: forall sv n tag. sv_ok sv -> shaped n sv -> shaped (tagged n tag) sv
+
+  let lemma servers_differ (sv1 r1 sv2 r2: list int) : unit
+    requires { sv_ok sv1 /\ sv_ok sv2 /\ sv1 <> sv2 }
+    ensures { pre ++ sv1 ++ Cons us r1 <> pre ++ sv2 ++ Cons us r2 }
+  = assert { pre ++ sv1 ++ Cons us r1 = pre ++ (sv1 ++ Cons us r1) };
+    assert { pre ++ sv2 ++ Cons us r2 = pre ++ (sv2 ++ Cons us r2) };
+    app_cancel pre (sv1 ++ Cons us r1) (sv2 ++ Cons us r2);
+    sv_unique sv1 sv2 r1 r2
+
+  goal shape_http_list: forall sv suffix. sv_ok sv -> shaped (pre ++ sv ++ Cons us (Cons us suffix)) sv
+
+  goal names_of_two_servers_differ: forall sv1 sv2 n1 n2. sv_ok sv1 -> sv_ok sv2 -> sv1 <> sv2 ->
+    shaped n1 sv1 -> shaped n2 sv2 -> n1 <> n2
+
+  goal http_list_call_differ: forall sv. (pre ++ sv ++ Cons us (Cons us (Cons 108 (Cons 105 (Cons 115 (Cons 116 Nil)))))) <>
+                                          (pre ++ sv ++ Cons us (Cons us (Cons 99 (Cons 97 (Cons 108 (Cons 108 Nil))))))
+
+  (* negative check *)
+  goal neg_all_names_equal: forall sv1 sv2 n1 n2. shaped n1 sv1 -> shaped n2 sv2 -> n1 = n2
+
+end

@@ -17,9 +17,10 @@
 .tool-fold>summary::-webkit-details-marker{display:none}
 .tool-fold>summary::before{content:"▸";font-size:1.15rem;flex:none;display:inline-grid;place-items:center;width:1em;line-height:1}
 .tool-fold[open]>summary::before{content:"▾"}
-.tool-list{display:flex;flex-direction:column;gap:var(--s1)}
-.tool-item{min-height:2.5rem;display:flex;align-items:center;width:100%;text-align:left;justify-content:flex-start;padding:var(--s2) var(--s3);border-radius:var(--r-xs);gap:var(--s3);color:var(--text)}
-.tool-item code{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--type-12)/1.6 var(--mono);color:var(--text)}
+.tool-list{display:flex;flex-direction:column;gap:var(--s1);min-width:0;max-width:100%}
+.tool-item{min-height:2.5rem;min-width:0;max-width:100%;overflow:hidden;display:flex;align-items:center;width:100%;text-align:left;justify-content:flex-start;padding:var(--s2) var(--s3);border-radius:var(--r-xs);gap:var(--s3);color:var(--text)}
+.tool-item code{flex:0 1 auto;min-width:0;max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--type-12)/1.6 var(--mono);color:var(--text)}
+.tool-item .meta,.tool-item .path{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .composer-picker .tool-item code{flex:none;max-width:45%}
 .tool-hint{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:var(--type-12)}
 .composer-hint{display:flex;gap:var(--s2);align-items:baseline;margin-bottom:var(--s1);color:var(--muted);font-size:var(--type-12)}
@@ -36,7 +37,7 @@
 .restored{color:var(--muted);font-size:var(--type-12)}
 /* A composer popover is a sheet centred in the window: fixed, so no window or history edge can
    clip the list (the model list used to be cut at the top of a short window). */
-.composer-picker{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);width:min(34rem,calc(100vw - 2*var(--s4)));max-height:min(70vh,32rem);overflow:auto;padding:var(--s2);border:1px solid var(--line);border-radius:var(--radius-window);background:var(--surface);box-shadow:var(--shadow-modal);z-index:52}
+.composer-picker{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);width:min(34rem,calc(100vw - 2*var(--s4)));max-height:min(70vh,32rem);overflow-x:hidden;overflow-y:auto;padding:var(--s2);border:1px solid var(--line);border-radius:var(--radius-window);background:var(--surface);box-shadow:var(--shadow-modal);z-index:70}
 .picker-footer{display:flex;gap:var(--s2);justify-content:flex-end;margin-top:var(--s2)}
 .session-with-sidebar:has(>.session-sidebar){display:grid;grid-template-columns:minmax(0,3fr) minmax(22rem,2fr);gap:var(--g)}
 .session-with-sidebar:has(>.session-sidebar)>.conversation{width:calc(100% - 2*var(--g))}
@@ -53,6 +54,7 @@
 .viewer-document{flex:1;min-height:0;overflow:auto;padding:var(--s3) var(--s4)}
 .viewer-page,.approval-body{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:var(--type-12)/1.65 var(--mono)}
 .viewer-page span{white-space:pre-wrap}
+.artifact-frame{display:block;width:100%;height:100%;min-height:360px;border:0;color-scheme:light;background:Canvas}
 .diff-add{background:var(--add)}
 .diff-delete{background:var(--dele)}
 .viewer-more{min-height:1px}
@@ -83,7 +85,7 @@
 .approval-preview{font-size:var(--type-12);margin:0;overflow-wrap:anywhere}
 .private-run{background:var(--s-mark);color:var(--s-text);border-radius:var(--s1);padding:0 var(--s1)}
 .review-end{display:block;width:1px;height:1px;padding:0;opacity:0;pointer-events:none}
-.approval-dock{position:fixed;left:50%;bottom:var(--s5);transform:translateX(-50%);z-index:90;width:min(40rem,calc(100vw - 2*var(--s4)));max-height:calc(100vh - 2*var(--s5));overflow:auto;border-radius:var(--radius-window);box-shadow:var(--shadow-modal)}
+.approval-dock{position:fixed;left:50%;bottom:var(--s5);transform:translateX(-50%);z-index:85;width:min(40rem,calc(100vw - 2*var(--s4)));max-height:calc(100vh - 2*var(--s5));overflow-x:hidden;overflow-y:auto;border-radius:var(--radius-window);box-shadow:var(--shadow-modal)}
 .approval-dock .approval-card{margin:0}
 /* Status line above the composer: spinner and crisp neutral label. */
 .status-line{display:flex;align-items:center;gap:var(--s2);padding:0 var(--s2);font-size:var(--type-12);color:var(--muted)}
@@ -123,7 +125,7 @@
 .conversation.has-content>.history{flex:1 1 auto}
 .tool-error{color:var(--bad);font-weight:600}
 .approval-review{display:flex;flex-direction:column;gap:var(--s2);scroll-margin-top:44px}
-.approval-modal{position:fixed;inset:var(--topbar-h) 0 0;z-index:50;background:var(--scrim);display:grid;place-items:center;padding:var(--s4)}
+.approval-modal{position:fixed;inset:var(--topbar-h) 0 0;z-index:80;background:var(--scrim);display:grid;place-items:center;padding:var(--s4)}
 .approval-modal>.approval-dock{position:relative;left:auto;bottom:auto;transform:none;max-height:100%;width:min(48rem,100%)}
 .history:has(>.empty-start){display:flex;flex-direction:column;justify-content:center}
 .history>.empty-start{margin:0 0 var(--s4);color:var(--muted);text-align:center}
@@ -185,6 +187,6 @@
 .stats-panel{position:absolute;inset:0 0 0 auto;width:min(20rem,92%);z-index:4;background:var(--surface);box-shadow:var(--shadow-modal)}
 }
 /* The `/` list sits right above the field (ui.md §2), not centred like the model and permission sheets. */
-.composer-picker.slash-list{position:absolute;inset:auto 0 calc(100% + var(--s1)) 0;transform:none;width:auto;max-height:min(22rem,50vh);z-index:5}
+.composer-picker.slash-list{position:absolute;inset:auto 0 calc(100% + var(--s1)) 0;transform:none;width:auto;max-height:min(22rem,34vh);z-index:70}
 .slash-kind,.slash-asks{flex:none;font-size:var(--type-11);color:var(--muted)}
 .slash-asks{padding:0 var(--s2);border:1px solid var(--line);border-radius:var(--r-pill)}

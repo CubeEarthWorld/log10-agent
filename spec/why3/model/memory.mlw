@@ -1,0 +1,97 @@
+(* The labels of long-term memory traces (spec/v2/extensions.md §6.2, design.md §3.10):
+   crates/log10-kernel/src/memory.rs.
+
+   * A trace's row: its labels, and whether it carries the strictest labels too (`strict`).
+     A trace with no row in the label table reads as `missing` (strict, no labels), so a
+     crash between the memory's write and the table's falls to the safe side.
+   * The strictest labels of a session are every label its rules and restricted table name,
+     `private`, `external`, and one label no rule names (`fresh`). Rust picks a name outside
+     the named set; here it is one more than the largest id. With that label no allow
+     rule's labels hold the context, so no allow applies; every tightening rule's labels are
+     in it, so every tightening rule applies. They are computed when a result is made, from
+     the rules then: a strict row is never written out as a label list.
+   * `carried rows top`: the labels a result built from these traces carries (a recall, the
+     `<memory>` text, a dream cluster): every row's labels, and `top` when a row is strict.
+   * `merge rows`: the row of a trace made from these traces (a dream gist).
+   * `save_row prev ctx`: the row after a save under the context labels `ctx`. `prev`: `None`
+     when the save inserted a new trace; `Some r` when the same text was there with row
+     `r` (joined, never lowered). *)
+
+module Memory
+
+  use int.Int
+  use int.MinMax
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use core.Core
+
+  type row = { strict: bool; held: list int }
+
+  (* mirrors memory.rs:Row::MISSING *)
+  constant missing : row = { strict = true; held = Nil }
+
+  (* the labels of every rule in a list *)
+  function rule_labels (l: list rule) : list int =
+    match l with
+    | Nil -> Nil
+    | Cons r t -> r.labels ++ rule_labels t
+    end
+
+  (* the restricted labels of a restricted table *)
+  function restricted_names (l: list (int, list pattern)) : list int =
+    match l with
+    | Nil -> Nil
+    | Cons d t -> Cons (pair_fst d) (restricted_names t)
+    end
+
+  (* mirrors memory.rs:named: every label the rules (and the mandate's) name *)
+  function named (rs: rules) (m: mandate) : list int =
+    Cons private_label (Cons external_label
+      (restricted_names rs.restricted
+       ++ rule_labels rs.developer ++ rule_labels rs.operator ++ rule_labels rs.answers
+       ++ rule_labels rs.project_rules ++ rule_labels rs.votes ++ rule_labels rs.label_rules
+       ++ rule_labels m.rules))
+
+  function maxl (l: list int) : int =
+    match l with
+    | Nil -> 0
+    | Cons x t -> max x (maxl t)
+    end
+
+  (* mirrors memory.rs:fresh: a label no rule names *)
+  function fresh (rs: rules) (m: mandate) : int = 1 + maxl (named rs m)
+
+  (* mirrors memory.rs:strictest *)
+  function strictest (rs: rules) (m: mandate) : list int =
+    Cons (fresh rs m) (named rs m)
+
+  function any_strict (rows: list row) : bool =
+    match rows with
+    | Nil -> false
+    | Cons r t -> r.strict || any_strict t
+    end
+
+  function all_labels (rows: list row) : list int =
+    match rows with
+    | Nil -> Nil
+    | Cons r t -> r.held ++ all_labels t
+    end
+
+  (* mirrors memory.rs:carried *)
+  function carried (rows: list row) (top: list int) : list int =
+    if any_strict rows then top ++ all_labels rows else all_labels rows
+
+  (* mirrors memory.rs:merge *)
+  function merge (rows: list row) : row =
+    { strict = any_strict rows; held = all_labels rows }
+
+  (* mirrors memory.rs:save_row *)
+  function save_row (prev: option row) (ctx: list int) : row =
+    match prev with
+    | None -> { strict = false; held = ctx }
+    | Some r -> { strict = r.strict; held = r.held ++ ctx }
+    end
+
+end

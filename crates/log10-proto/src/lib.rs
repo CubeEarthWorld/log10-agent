@@ -2,11 +2,11 @@
 //! logic beyond a few one-line accessors, no dependency but serde.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod edge_tests;
 mod entry;
 pub mod rank;
 mod wire;
-#[cfg(test)]
-mod edge_tests;
 
 pub use entry::*;
 pub use wire::*;

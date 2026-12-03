@@ -1,0 +1,13 @@
+id = "browser"
+name = "Browser"
+version = "0.1.0"
+description = "Use a web browser: open, read, click, type and take screenshots, in a cell of its own"
+default = "on"
+
+# The CDP engine drives a browser you installed for all users, with a fresh profile and all its
+# traffic through log10's egress. The screen offers only the ones installed on this computer.
+[[settings]]
+key = "browser"
+type = "choice"
+label = "Browser for the CDP engine (first installed when unset)"
+choices = ["Chrome", "Edge", "Brave", "Vivaldi", "Opera", "Chromium"]

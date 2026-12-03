@@ -7,7 +7,7 @@ use futures_util::future::LocalBoxFuture;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -19,8 +19,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
+    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
 };
 use windows::core::BOOL;
 
@@ -188,17 +188,37 @@ pub fn execute_local(args: &Value) -> Result<Value, String> {
     }
     match op {
         "click" => {
-            let x = args.get("x").and_then(Value::as_i64).ok_or("missing `x`")? as i32;
-            let y = args.get("y").and_then(Value::as_i64).ok_or("missing `y`")? as i32;
+            let x = args.get("x").and_then(Value::as_i64).ok_or("missing `x`")?;
+            let y = args.get("y").and_then(Value::as_i64).ok_or("missing `y`")?;
+            // Verify click coordinates fall inside the verified foreground window.
+            // SAFETY: `GetForegroundWindow` returns an HWND and `GetWindowRect` writes to `rect`.
+            let rect = unsafe {
+                let hwnd = GetForegroundWindow();
+                let mut rect = RECT::default();
+                if hwnd.0.is_null() || GetWindowRect(hwnd, &mut rect).is_err() {
+                    return Err("could not read foreground window bounds".into());
+                }
+                rect
+            };
+            if x < i64::from(rect.left)
+                || x >= i64::from(rect.right)
+                || y < i64::from(rect.top)
+                || y >= i64::from(rect.bottom)
+            {
+                return Err(format!(
+                    "click ({x}, {y}) is outside foreground window `{}` bounds ({}, {})..({}, {})",
+                    fg.exe, rect.left, rect.top, rect.right, rect.bottom
+                ));
+            }
             // SAFETY: queries primary screen dimensions.
             let (sw, sh) = unsafe {
                 (
-                    GetSystemMetrics(SM_CXSCREEN).max(1),
-                    GetSystemMetrics(SM_CYSCREEN).max(1),
+                    i64::from(GetSystemMetrics(SM_CXSCREEN).max(1)),
+                    i64::from(GetSystemMetrics(SM_CYSCREEN).max(1)),
                 )
             };
-            let dx = (x * 65535) / sw;
-            let dy = (y * 65535) / sh;
+            let dx = (x.saturating_mul(65535) / sw).clamp(0, 65535) as i32;
+            let dy = (y.saturating_mul(65535) / sh).clamp(0, 65535) as i32;
             let mk = |flags| INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {

@@ -1,0 +1,499 @@
+(* Proof scaffolding for name.mlw: strip_prefix/suffix, snoc, slash and colon splits, the
+   characterisation of the wildcard `covers`, host forms and the key preimage. *)
+
+module LemmasKName
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use name.Name
+
+  let rec lemma strip_prefix_spec (p s: list int) : unit
+    variant { p }
+    ensures { forall r. strip_prefix p s = Some r <-> s = p ++ r }
+  = match p with
+    | Nil -> ()
+    | Cons _ q -> match s with Nil -> () | Cons _ s' -> strip_prefix_spec q s' end
+    end
+
+  let rec lemma strip_suffix_spec (suf s: list int) : unit
+    variant { s }
+    ensures { forall l. strip_suffix suf s = Some l <-> s = l ++ suf }
+  = match s with
+    | Nil -> ()
+    | Cons _ r -> strip_suffix_spec suf r
+    end
+
+  (* last element and the rest *)
+  function snoc_init (p: list int) : list int =
+    match p with
+    | Nil -> Nil
+    | Cons _ Nil -> Nil
+    | Cons x r -> Cons x (snoc_init r)
+    end
+
+  function snoc_last (p: list int) : int =
+    match p with
+    | Nil -> 0
+    | Cons x Nil -> x
+    | Cons _ r -> snoc_last r
+    end
+
+  let rec lemma snoc_decomp (p: list int) : unit
+    variant { p }
+    requires { p <> Nil }
+    ensures { p = snoc_init p ++ Cons (snoc_last p) Nil }
+  = match p with
+    | Nil -> ()
+    | Cons _ Nil -> ()
+    | Cons _ r -> snoc_decomp r
+    end
+
+  let rec lemma snoc_inj (a b: list int) (c d: int) : unit
+    variant { a }
+    requires { a ++ Cons c Nil = b ++ Cons d Nil }
+    ensures { a = b /\ c = d }
+  = match a with
+    | Nil -> ()
+    | Cons _ r -> match b with Nil -> () | Cons _ s -> snoc_inj r s c d end
+    end
+
+  let rec lemma ends_sep_snoc (q: list int) (c: int) : unit
+    variant { q }
+    ensures { ends_sep (q ++ Cons c Nil) <-> (c = slash \/ c = colon) }
+  = match q with Nil -> () | Cons _ r -> ends_sep_snoc r c end
+
+  (* `p` ends with '/' or ':' *)
+  predicate ends_spec (p: list int) =
+    exists q c. p = q ++ Cons c Nil /\ (c = slash \/ c = colon)
+
+  let lemma ends_sep_iff (p: list int) : unit
+    ensures { ends_sep p <-> ends_spec p }
+  = match p with
+    | Nil -> ()
+    | _ -> snoc_decomp p; ends_sep_snoc (snoc_init p) (snoc_last p)
+    end
+
+  (* ---- slash splits ---- *)
+
+  let rec lemma before_slash_nos (x: list int) : unit
+    variant { x }
+    ensures { not (mem slash (before_slash x)) }
+  = match x with Nil -> () | Cons _ r -> before_slash_nos r end
+
+  let rec lemma slash_split (x: list int) : unit
+    variant { x }
+    ensures { x = before_slash x ++ (if mem slash x then Cons slash (after_slash x) else Nil) }
+  = match x with Nil -> () | Cons _ r -> slash_split r end
+
+  let rec lemma slash_none (x: list int) : unit
+    variant { x }
+    requires { not (mem slash x) }
+    ensures { before_slash x = x /\ after_slash x = Nil }
+  = match x with Nil -> () | Cons _ r -> slash_none r end
+
+  let rec lemma slash_app (a b: list int) : unit
+    variant { a }
+    requires { not (mem slash a) }
+    ensures { before_slash (a ++ b) = a ++ before_slash b
+      /\ after_slash (a ++ b) = after_slash b }
+  = match a with Nil -> () | Cons _ r -> slash_app r b end
+
+  let lemma slash_tail (tl: list int) : unit
+    requires { tl = Nil \/ starts_with slash tl }
+    ensures { before_slash tl = Nil }
+  = ()
+
+  (* ---- labels ---- *)
+
+  let rec lemma labels_chars (l: list int) (ne: bool) : unit
+    variant { l }
+    requires { labels_go l ne }
+    ensures { forall c. mem c l -> c = dot \/ is_lc c }
+  = match l with
+    | Nil -> ()
+    | Cons c r -> if c = dot then labels_chars r False else labels_chars r True
+    end
+
+  let lemma labels_ok_props (l: list int) : unit
+    requires { labels_ok l }
+    ensures { l <> Nil /\ not (mem slash l) /\ not (mem colon l) /\ not (mem 64 l)
+      /\ not (mem star l) }
+  = labels_chars l False
+
+  let lemma strip_prefix_elim (p s r: list int) : unit
+    requires { strip_prefix p s = Some r }
+    ensures { s = p ++ r }
+  = strip_prefix_spec p s
+
+  let lemma strip_prefix_intro (p r: list int) : unit
+    ensures { strip_prefix p (p ++ r) = Some r }
+  = strip_prefix_spec p (p ++ r)
+
+  let lemma strip_suffix_elim (suf s l: list int) : unit
+    requires { strip_suffix suf s = Some l }
+    ensures { s = l ++ suf }
+  = strip_suffix_spec suf s
+
+  let lemma strip_suffix_intro (suf l: list int) : unit
+    ensures { strip_suffix suf (l ++ suf) = Some l }
+  = strip_suffix_spec suf (l ++ suf)
+
+  (* the label part of a host, as a function (the witness `l`) *)
+  function lab_of (host dhost: list int) : list int =
+    match strip_suffix dhost host with
+    | Some x -> (match strip_suffix (Cons dot Nil) x with Some l -> l | None -> Nil end)
+    | None -> Nil
+    end
+
+  let lemma label_part_elim (host dhost: list int) : unit
+    requires { label_part host dhost }
+    ensures { host = lab_of host dhost ++ Cons dot dhost /\ labels_ok (lab_of host dhost) }
+  = match strip_suffix dhost host with
+    | None -> ()
+    | Some x -> strip_suffix_elim dhost host x;
+      match strip_suffix (Cons dot Nil) x with
+      | None -> ()
+      | Some l -> strip_suffix_elim (Cons dot Nil) x l
+      end
+    end
+
+  let lemma label_part_intro (l dhost: list int) : unit
+    requires { labels_ok l }
+    ensures { label_part (l ++ Cons dot dhost) dhost }
+  = assert { l ++ Cons dot dhost = (l ++ Cons dot Nil) ++ dhost };
+    strip_suffix_intro dhost (l ++ Cons dot Nil);
+    strip_suffix_intro (Cons dot Nil) l
+
+  (* ---- the wildcard characterisation ---- *)
+
+  (* `s` is head, then l (whole labels), '.', the domain's host, then the end or a path *)
+  predicate wild_with (p s l tl: list int) =
+    s = star_head p ++ (l ++ Cons dot (before_slash (star_dom p) ++ tl))
+    /\ labels_ok l /\ (tl = Nil \/ starts_with slash tl)
+    /\ dpath_ok (star_dom p) (after_slash tl)
+
+  predicate wild_match (p s: list int) = exists l tl. wild_with p s l tl
+
+  function tail_of (rest: list int) : list int =
+    if mem slash rest then Cons slash (after_slash rest) else Nil
+
+  let lemma wild_if (p s l tl: list int) : unit
+    requires { has_star p }
+    requires { wild_with p s l tl }
+    ensures { covers p s }
+  = let head = star_head p in
+    let dhost = before_slash (star_dom p) in
+    let rest0 = l ++ Cons dot (dhost ++ tl) in
+    strip_prefix_intro head rest0;
+    labels_ok_props l;
+    before_slash_nos (star_dom p);
+    slash_app l (Cons dot (dhost ++ tl));
+    slash_app dhost tl;
+    assert { before_slash rest0 = l ++ Cons dot dhost };
+    assert { after_slash rest0 = after_slash tl };
+    label_part_intro l dhost
+
+  function rest_of (p s: list int) : list int =
+    match strip_prefix (star_head p) s with Some r -> r | None -> Nil end
+
+  let lemma wild_only_if (p s: list int) : unit
+    requires { has_star p }
+    requires { covers p s }
+    ensures { wild_with p s (lab_of (before_slash (rest_of p s)) (before_slash (star_dom p)))
+      (tail_of (rest_of p s)) }
+  = match strip_prefix (star_head p) s with
+    | None -> ()
+    | Some rest ->
+      strip_prefix_elim (star_head p) s rest;
+      label_part_elim (before_slash rest) (before_slash (star_dom p));
+      slash_split rest;
+      if not (mem slash rest) then slash_none rest
+    end
+
+  (* N1 *)
+  let lemma under_iff (p s: list int) : unit
+    ensures { under p s <-> exists r. s = p ++ r /\ (r = Nil \/ starts_with slash r
+      \/ (exists q c. p = q ++ Cons c Nil /\ (c = slash \/ c = colon))) }
+  = strip_prefix_spec p s; ends_sep_iff p
+
+  (* N4: what a cover looks like *)
+  let lemma wild_sound (p s: list int) : unit
+    requires { has_star p }
+    requires { covers p s }
+    ensures { exists l tl. wild_with p s l tl /\ l <> Nil /\ not (mem colon l)
+      /\ not (mem 64 l) /\ not (mem star l) /\ not (mem slash l) }
+  = wild_only_if p s;
+    labels_ok_props (lab_of (before_slash (rest_of p s)) (before_slash (star_dom p)))
+
+  let lemma app_cancel (a x y: list int) : unit
+    requires { a ++ x = a ++ y }
+    ensures { x = y }
+  = ()
+
+  (* N4: no zero labels *)
+  let lemma zero_labels (p tl: list int) : unit
+    requires { has_star p }
+    requires { tl = Nil \/ starts_with slash tl }
+    ensures { not (covers p (star_head p ++ (before_slash (star_dom p) ++ tl))) }
+  = let dhost = before_slash (star_dom p) in
+    let s = star_head p ++ (dhost ++ tl) in
+    if covers p s then begin
+      wild_only_if p s;
+      let l0 = lab_of (before_slash (rest_of p s)) dhost in
+      let tl0 = tail_of (rest_of p s) in
+      assert { dhost ++ tl = l0 ++ Cons dot (dhost ++ tl0) };
+      before_slash_nos (star_dom p);
+      labels_ok_props l0;
+      slash_app dhost tl;
+      slash_app l0 (Cons dot (dhost ++ tl0));
+      slash_app dhost tl0;
+      assert { before_slash (dhost ++ tl) = dhost };
+      assert { before_slash (l0 ++ Cons dot (dhost ++ tl0)) = l0 ++ Cons dot dhost }
+    end
+
+  (* N4: the empty dpath covers the whole origin *)
+  let lemma origin_covered (p l tl: list int) : unit
+    requires { has_star p /\ has_slash (star_dom p) /\ after_slash (star_dom p) = Nil }
+    requires { labels_ok l /\ (tl = Nil \/ starts_with slash tl) }
+    ensures { covers p (star_head p ++ (l ++ Cons dot (before_slash (star_dom p) ++ tl))) }
+  = wild_if p (star_head p ++ (l ++ Cons dot (before_slash (star_dom p) ++ tl))) l tl
+
+  (* witnesses *)
+  let lemma witness_cover (u: unit) : unit
+    ensures { covers (Cons 1 (Cons 42 (Cons 46 (Cons 97 Nil)))) (Cons 1 (Cons 98 (Cons 46 (Cons 97 Nil)))) }
+  = let p = Cons 1 (Cons 42 (Cons 46 (Cons 97 Nil))) in
+    let s = Cons 1 (Cons 98 (Cons 46 (Cons 97 Nil))) in
+    assert { has_star p /\ star_head p = Cons 1 Nil /\ star_dom p = Cons 97 Nil };
+    assert { before_slash (Cons 97 Nil) = Cons 97 Nil /\ labels_ok (Cons 98 Nil) };
+    wild_if p s (Cons 98 Nil) Nil
+
+  let lemma witness_cover_path (u: unit) : unit
+    ensures { covers (Cons 1 (Cons 42 (Cons 46 (Cons 97 (Cons 47 (Cons 115 Nil))))))
+      (Cons 1 (Cons 98 (Cons 46 (Cons 97 (Cons 47 (Cons 115 (Cons 47 (Cons 120 Nil)))))))) }
+  = let p = Cons 1 (Cons 42 (Cons 46 (Cons 97 (Cons 47 (Cons 115 Nil))))) in
+    let s = Cons 1 (Cons 98 (Cons 46 (Cons 97 (Cons 47 (Cons 115 (Cons 47 (Cons 120 Nil))))))) in
+    let tl = Cons 47 (Cons 115 (Cons 47 (Cons 120 Nil))) in
+    assert { has_star p /\ star_head p = Cons 1 Nil /\ star_dom p = Cons 97 (Cons 47 (Cons 115 Nil)) };
+    assert { before_slash (star_dom p) = Cons 97 Nil /\ after_slash (star_dom p) = Cons 115 Nil };
+    assert { labels_ok (Cons 98 Nil) /\ after_slash tl = Cons 115 (Cons 47 (Cons 120 Nil)) };
+    strip_prefix_intro (Cons 115 Nil) (Cons 47 (Cons 120 Nil));
+    assert { under (Cons 115 Nil) (Cons 115 (Cons 47 (Cons 120 Nil))) };
+    assert { dpath_ok (star_dom p) (after_slash tl) };
+    wild_if p s (Cons 98 Nil) tl
+
+end
+
+(* host forms: the last colon, ports, schemes *)
+module LemmasKHost
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use name.Name
+  use LemmasKName
+
+  let rec lemma all_digits_mem (l: list int) : unit
+    variant { l }
+    requires { all_digits l }
+    ensures { forall c. mem c l -> 48 <= c /\ c <= 57 }
+  = match l with Nil -> () | Cons _ r -> all_digits_mem r end
+
+  let rec lemma last_colon_spec (l: list int) : unit
+    variant { l }
+    requires { mem colon l }
+    ensures { l = before_last_colon l ++ Cons colon (after_last_colon l)
+      /\ not (mem colon (after_last_colon l)) }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> if mem colon r then last_colon_spec r
+    end
+
+  let rec lemma last_colon_app (h ds: list int) : unit
+    variant { h }
+    requires { not (mem colon ds) }
+    ensures { before_last_colon (h ++ Cons colon ds) = h
+      /\ after_last_colon (h ++ Cons colon ds) = ds }
+  = match h with Nil -> () | Cons _ r -> last_colon_app r ds end
+
+  let lemma strip_port_app (h ds: list int) : unit
+    requires { all_digits ds /\ ds <> Nil }
+    ensures { port_suffix (h ++ Cons colon ds) /\ strip_port (h ++ Cons colon ds) = h }
+  = all_digits_mem ds;
+    last_colon_app h ds
+
+  (* a bracketed IPv6 literal never ends in digits: its port suffix test fails *)
+  let lemma not_port_snoc (q: list int) (c: int) : unit
+    requires { not (48 <= c /\ c <= 57) }
+    requires { port_suffix (q ++ Cons c Nil) }
+    ensures { false }
+  = let l = q ++ Cons c Nil in
+    last_colon_spec l;
+    let sfx = after_last_colon l in
+    snoc_decomp sfx;
+    assert { l = (before_last_colon l ++ Cons colon (snoc_init sfx))
+      ++ Cons (snoc_last sfx) Nil };
+    snoc_inj q (before_last_colon l ++ Cons colon (snoc_init sfx)) c (snoc_last sfx);
+    all_digits_mem sfx;
+    assert { mem (snoc_last sfx) sfx }
+
+  let rec lemma sep3_split (a y: list int) : unit
+    variant { a }
+    requires { not (mem colon a) }
+    ensures { has_sep3 (a ++ (sep3 ++ y)) /\ before_sep3 (a ++ (sep3 ++ y)) = a
+      /\ after_sep3 (a ++ (sep3 ++ y)) = y }
+  = match a with
+    | Nil -> assert { sep3 ++ y = Cons 58 (Cons 47 (Cons 47 y)) }
+    | Cons _ r -> sep3_split r y
+    end
+
+  (* N5: a deny of `net:h` reaches `net:h:port` *)
+  let lemma deny_net_any_port (x h ds: list int) : unit
+    requires { all_digits ds /\ ds <> Nil /\ cp x = net_pre ++ h }
+    ensures { covers_touch False (PExact x) True (net_pre ++ (h ++ Cons colon ds))
+      (host_forms (net_pre ++ (h ++ Cons colon ds))) }
+  = strip_port_app h ds;
+    strip_prefix_intro net_pre (h ++ Cons colon ds);
+    assert { length (h ++ Cons colon ds) <> length h }
+
+  (* the first branch of host_forms is not taken for a `web:` name *)
+  let lemma web_not_net (z: list int) : unit
+    ensures { strip_prefix net_pre (web_pre ++ z) = None }
+  = ()
+
+  (* N5: a deny of `net:h` reaches every web origin on h, whatever hp is *)
+  let lemma deny_web_host (x scheme hp path: list int) : unit
+    requires { not (mem colon scheme) /\ not (mem slash scheme) /\ not (mem slash hp) }
+    requires { cp x = net_pre ++ strip_port hp }
+    ensures { covers_touch False (PExact x) True
+        (web_pre ++ (scheme ++ (sep3 ++ (hp ++ Cons slash path))))
+        (host_forms (web_pre ++ (scheme ++ (sep3 ++ (hp ++ Cons slash path))))) }
+  = web_not_net (scheme ++ (sep3 ++ (hp ++ Cons slash path)));
+    strip_prefix_intro web_pre (scheme ++ (sep3 ++ (hp ++ Cons slash path)));
+    sep3_split scheme (hp ++ Cons slash path);
+    slash_app hp (Cons slash path)
+
+  let lemma deny_web_any_port (x scheme h ds path: list int) : unit
+    requires { all_digits ds /\ ds <> Nil /\ not (mem colon scheme) /\ not (mem slash scheme)
+      /\ not (mem slash h) /\ cp x = net_pre ++ h }
+    ensures { covers_touch False (PExact x) True
+        (web_pre ++ (scheme ++ (sep3 ++ ((h ++ Cons colon ds) ++ Cons slash path))))
+        (host_forms (web_pre ++ (scheme ++ (sep3 ++ ((h ++ Cons colon ds) ++ Cons slash path))))) }
+  = all_digits_mem ds;
+    strip_port_app h ds;
+    deny_web_host x scheme (h ++ Cons colon ds) path
+
+  let lemma deny_web_no_port (x scheme h path: list int) : unit
+    requires { not (port_suffix h) /\ not (mem colon scheme) /\ not (mem slash scheme)
+      /\ not (mem slash h) /\ cp x = net_pre ++ h }
+    ensures { covers_touch False (PExact x) True
+        (web_pre ++ (scheme ++ (sep3 ++ (h ++ Cons slash path))))
+        (host_forms (web_pre ++ (scheme ++ (sep3 ++ (h ++ Cons slash path))))) }
+  = deny_web_host x scheme h path
+
+  let lemma ipv6_keeps_literal (inner: list int) : unit
+    ensures { strip_port (Cons 91 (inner ++ Cons 93 Nil)) = Cons 91 (inner ++ Cons 93 Nil)
+      /\ (forall ds. all_digits ds -> ds <> Nil ->
+        strip_port (Cons 91 (inner ++ Cons 93 Nil) ++ Cons colon ds)
+          = Cons 91 (inner ++ Cons 93 Nil)) }
+  = let h = Cons 91 (inner ++ Cons 93 Nil) in
+    assert { h = (Cons 91 inner) ++ Cons 93 Nil };
+    assert { not (port_suffix h) };
+    assert { forall ds. all_digits ds -> ds <> Nil -> strip_port (h ++ Cons colon ds) = h }
+
+  let lemma witness_forms (u: unit) : unit
+    ensures { host_forms (net_pre ++ Cons 97 (Cons 58 (Cons 56 Nil)))
+      = Cons (net_pre ++ Cons 97 Nil) Nil }
+  = strip_port_app (Cons 97 Nil) (Cons 56 Nil);
+    strip_prefix_intro net_pre (Cons 97 (Cons 58 (Cons 56 Nil)));
+    assert { all_digits (Cons 56 Nil) }
+
+end
+
+(* the key preimage *)
+module LemmasKPre
+
+  use int.Int
+  use int.EuclideanDivision
+  use list.List
+  use list.Length
+  use list.Append
+  use name.KeyPre
+
+  let rec lemma p256_pos (k: int) : unit
+    variant { k }
+    requires { 0 <= k }
+    ensures { p256 k >= 1 }
+  = if k > 0 then p256_pos (k - 1)
+
+  let rec lemma le_bytes_len (k n: int) : unit
+    variant { k }
+    requires { 0 <= k }
+    ensures { length (le_bytes k n) = k }
+  = if k > 0 then le_bytes_len (k - 1) (div n 256)
+
+  let rec lemma le_bytes_inj (k a b: int) : unit
+    variant { k }
+    requires { 0 <= k /\ 0 <= a < p256 k /\ 0 <= b < p256 k /\ le_bytes k a = le_bytes k b }
+    ensures { a = b }
+  = if k > 0 then begin
+      assert { 0 <= div a 256 < p256 (k - 1) /\ 0 <= div b 256 < p256 (k - 1) };
+      le_bytes_inj (k - 1) (div a 256) (div b 256)
+    end
+
+  let rec lemma app_inj (a b a' b': list int) : unit
+    variant { a }
+    requires { length a = length a' /\ a ++ b = a' ++ b' }
+    ensures { a = a' /\ b = b' }
+  = match a with Nil -> () | Cons _ r -> match a' with Nil -> () | Cons _ s -> app_inj r b s b' end end
+
+  let lemma pre_inj (t1 t2 h t1' t2' h': list int) (c c': int) : unit
+    requires { length h = 32 /\ length h' = 32 }
+    requires { length t1 < p256 8 /\ length t2 < p256 8 /\ length t1' < p256 8
+      /\ length t2' < p256 8 }
+    requires { pre t1 t2 c h = pre t1' t2' c' h' }
+    ensures { t1 = t1' /\ t2 = t2' /\ c = c' /\ h = h' }
+  = le_bytes_len 8 (length t1); le_bytes_len 8 (length t1');
+    le_bytes_len 8 (length t2); le_bytes_len 8 (length t2');
+    p256_pos 8;
+    app_inj (le_bytes 8 (length t1)) (t1 ++ (le_bytes 8 (length t2) ++ (t2 ++ (Cons c Nil ++ h))))
+      (le_bytes 8 (length t1')) (t1' ++ (le_bytes 8 (length t2') ++ (t2' ++ (Cons c' Nil ++ h'))));
+    le_bytes_inj 8 (length t1) (length t1');
+    app_inj t1 (le_bytes 8 (length t2) ++ (t2 ++ (Cons c Nil ++ h)))
+      t1' (le_bytes 8 (length t2') ++ (t2' ++ (Cons c' Nil ++ h')));
+    app_inj (le_bytes 8 (length t2)) (t2 ++ (Cons c Nil ++ h))
+      (le_bytes 8 (length t2')) (t2' ++ (Cons c' Nil ++ h'));
+    le_bytes_inj 8 (length t2) (length t2');
+    app_inj t2 (Cons c Nil ++ h) t2' (Cons c' Nil ++ h');
+    app_inj (Cons c Nil) h (Cons c' Nil) h'
+
+  let rec lemma p256_big (k: int) : unit
+    variant { k }
+    requires { 1 <= k }
+    ensures { p256 k >= 256 }
+  = if k > 1 then begin p256_pos (k - 1); p256_big (k - 1) end
+
+  let rec function zeros (n: int) : list int variant { n } =
+    if n <= 0 then Nil else Cons 0 (zeros (n - 1))
+
+  let rec lemma zeros_len (n: int) : unit
+    variant { n }
+    requires { 0 <= n }
+    ensures { length (zeros n) = n }
+  = if n > 0 then zeros_len (n - 1)
+
+  (* the premises of N6 are met by real-sized inputs, and different calls differ *)
+  let lemma pre_witness (u: unit) : unit
+    ensures { length (zeros 32) = 32
+      /\ pre (Cons 1 Nil) (Cons 2 Nil) 0 (zeros 32) <> pre (Cons 2 Nil) (Cons 1 Nil) 0 (zeros 32)
+      /\ pre (Cons 1 Nil) (Cons 2 Nil) 0 (zeros 32) <> pre Nil (Cons 1 (Cons 2 Nil)) 0 (zeros 32) }
+  = zeros_len 32;
+    p256_big 8
+
+end

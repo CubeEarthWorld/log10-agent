@@ -1,0 +1,431 @@
+(* ROUND 2. A copy of spec/v2/extensions.md §2.2, §2.3 and the table of §2.4 (one `op_*` function
+   per row, in the table's order of conditions), plus §3.2 (who is a "人").
+
+   result = Refused why | Done s'
+     Refused Tab : the table (or the text next to it) names this refusal
+     Refused Imp : the table does not list it; the doc is silent and the model chose "refused"
+                   (the list of such choices is the set of `gap_*` goals in ext_statements.mlw)
+   There is no Silent: every (state, actor, op) has an outcome by construction.
+   No axiom / assume / admit anywhere. *)
+
+module ExtModel
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use map.Map
+
+  (* §2.4 だれ: 人 = a person at a terminal / the OS dialog; 前面 = WASM page, non-tty CLI, bash in a cell, the model;
+     場 = project settings files (written from a cell) *)
+  type actor = Person | Front | Field
+
+  type expo = Direct | Search                                   (* 常に / 探せば *)
+  type tool = { tname: int; tdef: int; texpo: expo }
+  type role = { rn: int; rexts: list int; rstar: bool; rcell: bool; rstop: bool; rmodels: bool; rdirect: bool }
+
+  type decl = { d_tools: list tool; d_mcp: bool; d_srv: int; d_text: bool; d_bin: bool; d_needs: list int;
+                d_roles: list role; d_front: bool; d_vote: bool }
+  constant no_decl : decl =
+    { d_tools = Nil; d_mcp = false; d_srv = -1; d_text = false; d_bin = false; d_needs = Nil; d_roles = Nil; d_front = false; d_vote = false }
+
+  (* one version folder home/extensions/<id>/<hash>/ (§2.2).
+     vdisk = what the folder holds now (a number standing for "all files"); vtbl = the per-file table
+     made at approval and stored with the approval; voff = the 「公式」 mark of THIS version *)
+  type ver = { vin: bool; vdecl: decl; vdisk: int; vtbl: option int; voff: bool }
+  constant no_ver : ver = { vin = false; vdecl = no_decl; vdisk = -1; vtbl = None; voff = false }
+  constant empty_fl : map int ver = (fun _ -> no_ver)
+
+  (* the state-table row of a unit. `newest` = hash of the pending version; `approved` = hash in use.
+     epoch = which installation of this id (a removed and re-installed id is a different unit). *)
+  type urec = { present: bool; builtin: bool; vote: bool; enabled: bool; mflag: bool; epoch: int;
+                newest: int; approved: option int; bdecl: decl }
+  constant no_unit : urec =
+    { present = false; builtin = false; vote = false; enabled = false; mflag = true; epoch = -1;
+      newest = -1; approved = None; bdecl = no_decl }
+
+  (* a session as recorded in its first Admin::Config (§2.3 「効く時」): array, role data and the
+     generation (= the approved versions) are fixed at start and are never recomputed *)
+  type srec = { live: bool; sact: bool; srole: role;
+                sapr: map int (option int);          (* generation: the approved version of each unit at start *)
+                sep: map int int;                    (* generation: epoch of each unit at start *)
+                sfz: map int bool;                   (* was the unit active at start *)
+                smf: map int bool; saep: map int int;  (* H10: the install id (epoch) each unit had when the array was recorded: the tool source *)
+                                   (* was the unit shown to the model (model flag) at start *)
+                sarr: map int (map int (option tool)); (* the tools array: unit -> tool name -> definition *)
+                sbridge: bool;
+                sprov: int; sprov_ep: int }          (* owner unit of the model connection (-1 = the user) *)
+  constant no_role : role =
+    { rn = -1; rexts = Nil; rstar = false; rcell = false; rstop = false; rmodels = false; rdirect = false }
+  constant no_sess : srec =
+    { live = false; sact = false; srole = no_role; sapr = (fun _ -> None); sep = (fun _ -> -1);
+      sfz = (fun _ -> false); smf = (fun _ -> true); saep = (fun _ -> -1); sarr = (fun _ -> (fun _ -> None)); sbridge = false; sprov = -1; sprov_ep = -1 }
+
+  type st = { units: map int urec; fl: map int (map int ver);
+              idx: map int bool;                    (* compiled-in official index (§4.2) *)
+              bases: map int (option role);         (* roles that exist apart from units: builtin + home *)
+              sess: map int srec; mcp_live: map int (map int (list tool));   (* running MCP servers: unit -> version hash -> announced tools *)
+              home_rules: int; proj: int;
+              cell_wr: bool;                        (* ASSUMPTION: can a cell write home/extensions/? §2.2: no (os cell) *)
+              over: map int bool;                   (* role name -> fixed part over the 2,000-token budget *)
+              clock: int }
+
+  function init_st (cw: bool) : st =
+    { units = (fun _ -> no_unit); fl = (fun _ -> empty_fl); idx = (fun _ -> false); bases = (fun _ -> None);
+      sess = (fun _ -> no_sess); mcp_live = (fun _ -> (fun _ -> Nil)); home_rules = 0; proj = 0; cell_wr = cw;
+      over = (fun _ -> false); clock = 0 }
+
+  (* ---- derived notions ---------------------------------------------------------- *)
+
+  (* accessors: `match` on an option inside the big functions makes the provers time out, so the
+     matches live in these three tiny functions *)
+  function aid (o: option int) : int = match o with Some h -> h | None -> -1 end
+  constant no_tool : tool = { tname = -1; tdef = -1; texpo = Search }
+  function tool_of (o: option tool) : tool = match o with Some t -> t | None -> no_tool end
+  function role_of (o: option role) : role = match o with Some r -> r | None -> { rn = -1; rexts = Nil; rstar = false; rcell = false; rstop = false; rmodels = false; rdirect = false } end
+
+  (* the declaration in use: a built-in's own, or the approved version's *)
+  function adecl (s: st) (u: int) : decl =
+    let r = s.units[u] in
+    if r.builtin then r.bdecl else (s.fl[u][aid r.approved]).vdecl
+  (* the newest (pending) version's declaration *)
+  function ndecl (s: st) (u: int) : decl =
+    let r = s.units[u] in if r.builtin then r.bdecl else (s.fl[u][r.newest]).vdecl
+
+  (* §2.2: the file table made at approval equals the files now *)
+  predicate ver_ok (s: st) (u: int) (h: int) =
+    (s.fl[u][h]).vin /\ (s.fl[u][h]).vtbl = Some ((s.fl[u][h]).vdisk)
+
+  predicate base_active (s: st) (u: int) =
+    (s.units[u]).present /\ (s.units[u]).enabled /\
+    ((s.units[u]).builtin \/ ((s.units[u]).approved <> None /\ ver_ok s u (aid (s.units[u]).approved)))
+
+  (* §2.3 active(u) = enabled ∧ (builtin ∨ approved current version not tampered) ∧ all needs active.
+     Recursion by fuel (depth 4): a needs-cycle never becomes active, as the least fixed point. *)
+  predicate act (s: st) (f: list int) (u: int) =
+    match f with
+    | Nil -> false
+    | Cons _ g -> base_active s u /\ (forall n. mem n (adecl s u).d_needs -> act s g n)
+    end
+  constant fuel4 : list int = Cons 0 (Cons 0 (Cons 0 (Cons 0 Nil)))
+  predicate active (s: st) (u: int) = act s fuel4 u
+
+  (* does a needs-path from the list l reach t, in the graph of the APPROVED versions (§2.3, §2.4 approve:
+     "承認済みの版の needs（承認しようとする版を含む）で調べる"; the candidate version's own needs are the list l) *)
+  predicate reach (s: st) (f: list int) (l: list int) (t: int) =
+    match f with
+    | Nil -> false
+    | Cons _ g -> exists n. mem n l /\ (n = t \/ reach s g (adecl s n).d_needs t)
+    end
+
+  predicate dup_free (d: decl) =
+    (forall t1 t2. mem t1 d.d_tools -> mem t2 d.d_tools -> t1.tname = t2.tname -> t1 = t2) /\
+    (forall r1 r2. mem r1 d.d_roles -> mem r2 d.d_roles -> r1.rn = r2.rn -> r1 = r2)
+
+  (* §2.2: the public name of an MCP tool is mcp__<server>__<tool>. A tool name is an int; the names a unit may
+     DECLARE are the ints in [0, 1000000) (so none starts with "mcp__"), and the MCP tool (server sv, local name n)
+     has the name 1000000 * (sv + 1) + n. Two servers with different numbers can never produce the same name.
+     ASSUMPTION (not an axiom, a premise of McpAnnounce): the local names one server announces are distinct;
+     the real code does not guarantee that (see the report: `public_name` can return a duplicate). *)
+  predicate loc_ok (l: list tool) = forall t. mem t l -> 0 <= t.tname < 1000000
+  predicate plain_names (d: decl) = loc_ok d.d_tools
+  (* §4.3 check, as far as the model sees it: no duplicate names, no reserved prefix, an MCP unit has a server name *)
+  predicate decl_ok (d: decl) = dup_free d /\ plain_names d /\ (d.d_mcp -> d.d_srv >= 0) /\ (not d.d_mcp -> d.d_srv = -1)
+  function to_mcp (sv: int) (l: list tool) : list tool =
+    match l with Nil -> Nil | Cons t r -> Cons { t with tname = 1000000 * (sv + 1) + t.tname } (to_mcp sv r) end
+
+  (* §2.2 名前の重なり: against the built-ins and every enabled approved unit *)
+  predicate other_t (s: st) (v: int) =
+    (s.units[v]).present /\ ((s.units[v]).builtin \/ ((s.units[v]).enabled /\ (s.units[v]).approved <> None))
+  predicate other_r (s: st) (v: int) =
+    (s.units[v]).present /\ ((s.units[v]).builtin \/ (s.units[v]).approved <> None)
+  predicate tclash (s: st) (self: int) (d: decl) =
+    exists v t t2. v <> self /\ other_t s v /\ mem t d.d_tools /\ mem t2 (adecl s v).d_tools /\ t2.tname = t.tname
+  predicate rclash_u (s: st) (self: int) (d: decl) =
+    exists v r r2. v <> self /\ other_r s v /\ mem r d.d_roles /\ mem r2 (adecl s v).d_roles /\ r2.rn = r.rn
+  predicate rclash_b (s: st) (d: decl) = exists r. mem r d.d_roles /\ s.bases[r.rn] <> None
+  (* §2.2: server names are unique across the units' MCP servers (home's MCP servers are not modelled) *)
+  predicate sclash (s: st) (self: int) (d: decl) =
+    d.d_srv >= 0 /\ (exists v. v <> self /\ other_t s v /\ (adecl s v).d_srv = d.d_srv)
+  predicate clash_apr (s: st) (self: int) (d: decl) =
+    tclash s self d \/ rclash_u s self d \/ rclash_b s d \/ sclash s self d
+  predicate clash_en (s: st) (self: int) (d: decl) = tclash s self d \/ rclash_u s self d \/ sclash s self d
+
+  (* §3.2 / §2.4 enable: 道具・MCP・bin/ を持つ単位は人 *)
+  predicate conf (d: decl) = d.d_tools <> Nil \/ d.d_mcp \/ d.d_bin
+
+  function strip (r: role) : role = { r with rcell = false; rstop = false; rmodels = false; rdirect = false }
+
+  (* ---- the tools array of a session (§2.3, §3.6) ----------------------------------- *)
+  function find (l: list tool) (n: int) : option tool =
+    match l with Nil -> None | Cons t r -> if t.tname = n then Some t else find r n end
+  (* the declaration of unit u at version h (a built-in has one version) and the tools of that version, MCP tools of
+     the server of that very version included (§2.3 H9: a running server is identified by (unit, version, server)) *)
+  function decl_v (s: st) (u: int) (h: int) : decl =
+    if (s.units[u]).builtin then (s.units[u]).bdecl else (s.fl[u][h]).vdecl
+  function utools_v (s: st) (u: int) (h: int) : list tool =
+    (decl_v s u h).d_tools ++ (if (decl_v s u h).d_mcp then s.mcp_live[u][h] else Nil)
+  function utools (s: st) (u: int) : list tool = utools_v s u (aid (s.units[u]).approved)
+
+  (* unit u's tool n as it enters the array of a session with role rl: model=false removes it;
+     "*" brings it as 探せば; a named unit keeps its declared exposure (naming wins) *)
+  function arr_at (s: st) (rl: role) (u: int) (n: int) : option tool =
+    if active s u /\ (s.units[u]).mflag /\ (mem u rl.rexts \/ rl.rstar) then
+      (if find (utools s u) n = None then None
+       else Some { (tool_of (find (utools s u) n)) with
+                   texpo = (if mem u rl.rexts then (tool_of (find (utools s u) n)).texpo else Search) })
+    else None
+
+  predicate named_search (s: st) (l: list int) =
+    exists u. mem u l /\ active s u /\ (s.units[u]).mflag /\ (exists t. mem t (utools s u) /\ t.texpo = Search)
+
+  predicate provides (s: st) (u: int) (n: int) (r: role) =
+    active s u /\ mem r (adecl s u).d_roles /\ r.rn = n
+
+  function mk_sess (s: st) (rl: role) (pown: int) : srec =
+    { live = true; sact = true; srole = rl;
+      sapr = (fun u -> (s.units[u]).approved); sep = (fun u -> (s.units[u]).epoch);
+      sfz = (fun u -> if active s u then true else false); smf = (fun u -> (s.units[u]).mflag); saep = (fun u -> (s.units[u]).epoch);
+      sarr = (fun u -> (fun n -> arr_at s rl u n));
+      sbridge = (if rl.rstar \/ named_search s rl.rexts then true else false);   (* §2.3: "*" always has the bridge *)
+      sprov = pown; sprov_ep = (if pown >= 0 then (s.units[pown]).epoch else -1) }
+
+  (* §2.3 model=false: everything the unit shows to the model is left out (tools, skills list, instructions,
+     session_context, the child-role list). `text_in` = the unit's text is in the context of session i. *)
+  predicate text_in (s: st) (i: int) (u: int) = (s.sess[i]).sfz[u] /\ (s.sess[i]).smf[u]
+
+  (* §2.2: an old version folder is kept while a running session of its generation uses it *)
+  predicate used (s: st) (u: int) (h: int) = exists i. (s.sess[i]).live /\ (s.sess[i]).sapr[u] = Some h
+  predicate kept (s: st) (u: int) (h: int) =
+    (s.fl[u][h]).vin /\ ((s.units[u]).approved = Some h \/ (s.units[u]).newest = h \/ used s u h)
+  (* a server stops when no running session's generation uses its version (§2.3 H9): its list goes with the folder *)
+  function gc (s: st) : st =
+    { s with fl = (fun u -> (fun h ->
+        let v = s.fl[u][h] in
+        if kept s u h then v else { v with vin = false }));
+             mcp_live = (fun u -> (fun h -> if kept s u h \/ (s.units[u]).builtin then s.mcp_live[u][h] else Nil)) }
+
+  (* ---- results of accepted operations (what changes) ----------------------------- *)
+  function res_install (s: st) (id: int) (d: decl) (h: int) : st =
+    { s with units = s.units[id <- { present = true; builtin = false; vote = false; enabled = false; mflag = true;
+                                     epoch = s.clock; newest = h; approved = None; bdecl = no_decl }];
+             fl = s.fl[id <- empty_fl[h <- { vin = true; vdecl = d; vdisk = h; vtbl = None; voff = s.idx[h] }]];
+             clock = s.clock + 1 }
+
+  function apr_pre (s: st) (id: int) (h: int) : st =
+    let v = s.fl[id][h] in
+    { s with units = s.units[id <- { (s.units[id]) with approved = Some h; enabled = true }];
+             fl = s.fl[id <- s.fl[id][h <- { v with vtbl = Some v.vdisk }]] }
+  function res_approve (s: st) (id: int) (h: int) : st = gc (apr_pre s id h)
+
+  function upd_pre (s: st) (id: int) (d: decl) (h: int) : st =
+    let v0 = s.fl[id][h] in
+    let v = (if v0.vin then { v0 with vdisk = h }                       (* same hash again: the files are put back *)
+             else { vin = true; vdecl = d; vdisk = h; vtbl = None; voff = s.idx[h] }) in
+    { s with units = s.units[id <- { (s.units[id]) with newest = h }]; fl = s.fl[id <- s.fl[id][h <- v]] }
+  function res_update (s: st) (id: int) (d: decl) (h: int) : st = gc (upd_pre s id d h)
+
+  function res_remove (s: st) (id: int) : st =
+    { s with units = s.units[id <- { no_unit with epoch = (s.units[id]).epoch }]; fl = s.fl[id <- empty_fl];
+             mcp_live = s.mcp_live[id <- (fun _ -> Nil)] }                     (* remove stops its servers at once *)
+
+  function res_enable (s: st) (id: int) : st = { s with units = s.units[id <- { (s.units[id]) with enabled = true }] }
+  function res_disable (s: st) (id: int) : st = { s with units = s.units[id <- { (s.units[id]) with enabled = false }] }
+  function res_set_model (s: st) (id: int) (b: bool) : st =
+    { s with units = s.units[id <- { (s.units[id]) with mflag = b }] }
+  function res_disk_edit (s: st) (u: int) (h: int) (c: int) : st =
+    { s with fl = s.fl[u <- s.fl[u][h <- { (s.fl[u][h]) with vdisk = c }]] }
+  function res_start (s: st) (i: int) (rl: role) (pown: int) : st = { s with sess = s.sess[i <- mk_sess s rl pown] }
+  function res_end (s: st) (i: int) : st = gc { s with sess = s.sess[i <- { (s.sess[i]) with live = false }] }
+  (* §2.3/§2.4 resume: the recorded tools array, role data (and connection owner) are kept; everything else
+     (versions read, activity, model flags) is the CURRENT generation *)
+  function res_resume (s: st) (i: int) : st =
+    { s with sess = s.sess[i <- { (s.sess[i]) with live = true;
+        sapr = (fun u -> (s.units[u]).approved); sep = (fun u -> (s.units[u]).epoch);
+        sfz = (fun u -> if active s u then true else false); smf = (fun u -> (s.units[u]).mflag) }] }
+  (* a server changed its tool list: stored under the server's namespace; the session arrays are not touched *)
+  function res_mcp (s: st) (u: int) (h: int) (ts: list tool) : st =
+    { s with mcp_live = s.mcp_live[u <- s.mcp_live[u][h <- to_mcp (decl_v s u h).d_srv ts]] }
+
+  (* ---- the table of §2.4, one function per row --------------------------------- *)
+  type why = Tab | Imp
+  type result = Refused why | Done st
+
+  function op_install (s: st) (a: actor) (id: int) (d: decl) (h: int) : result =
+    if a <> Person then Refused Tab
+    else if (s.units[id]).present then Refused Tab                  (* built-in id, or already installed *)
+    else if d.d_front \/ d.d_vote then Refused Tab                  (* built-in-only fields *)
+    else if not (decl_ok d) then Refused Tab                        (* §4.3 check; also a tool name starting with mcp__ *)
+    else Done (res_install s id d h)                                (* needs cycles are checked at approve, not here *)
+
+  function op_approve (s: st) (a: actor) (id: int) (h: int) : result =
+    let r = s.units[id] in
+    let v = s.fl[id][h] in
+    if a <> Person then Refused Tab
+    else if (not r.present) \/ r.builtin then Refused Imp
+    else if h <> r.newest then Refused Tab                          (* the hash on the card is not the current one *)
+    else if not v.vin then Refused Imp
+    else if v.vdisk <> h then Refused Tab                           (* a tampered version *)
+    else if clash_apr s id v.vdecl then Refused Tab
+    else if reach s fuel4 v.vdecl.d_needs id then Refused Tab        (* a needs cycle among the approved versions *)
+    else Done (res_approve s id h)
+
+  function op_update (s: st) (a: actor) (id: int) (d: decl) (h: int) : result =
+    if a <> Person then Refused Tab
+    else if not (s.units[id]).present then Refused Tab
+    else if (s.units[id]).builtin then Refused Tab
+    else if d.d_front \/ d.d_vote then Refused Tab
+    else if not (decl_ok d) then Refused Tab
+    else Done (res_update s id d h)
+
+  function op_remove (s: st) (a: actor) (id: int) : result =
+    let r = s.units[id] in
+    if not r.present then Refused Imp
+    else if r.builtin then Refused Tab
+    else if r.vote /\ a <> Person then Refused Tab
+    else Done (res_remove s id)
+
+  function op_enable (s: st) (a: actor) (id: int) : result =
+    let r = s.units[id] in
+    if not r.present then Refused Imp
+    else if (not r.builtin) /\ r.approved = None then Refused Tab
+    else if clash_en s id (adecl s id) then Refused Tab
+    else if conf (adecl s id) /\ a <> Person then Refused Tab
+    else Done (res_enable s id)
+
+  function op_disable (s: st) (a: actor) (id: int) : result =
+    let r = s.units[id] in
+    if not r.present then Refused Imp
+    else if r.vote /\ a <> Person then Refused Tab
+    else Done (res_disable s id)
+
+  function op_set_model (s: st) (a: actor) (id: int) (b: bool) : result =
+    if not (s.units[id]).present then Refused Imp
+    else if (adecl s id).d_tools = Nil /\ not (adecl s id).d_text then Done s    (* nothing shown to the model: no change, no refusal *)
+    else Done (res_set_model s id b)
+
+  function op_disk_edit (s: st) (a: actor) (u: int) (h: int) (c: int) : result =
+    if not (a = Person \/ (a = Front /\ s.cell_wr)) then Refused Tab   (* §2.2: a cell cannot write home *)
+    else if not (s.fl[u][h]).vin then Refused Imp
+    else Done (res_disk_edit s u h c)
+
+  function op_start (s: st) (a: actor) (i: int) (n: int) (u: int) (r: role) (pown: int) : result =
+    if (s.sess[i]).sact then Refused Imp
+    else if s.bases[n] <> None then                                    (* home / builtin role wins *)
+      (if s.over[n] then Refused Tab else Done (res_start s i (role_of s.bases[n]) pown))
+    else if not (provides s u n r) then Refused Tab
+    else if s.over[n] then Refused Tab
+    else Done (res_start s i (strip r) pown)
+
+  function op_resume (s: st) (a: actor) (i: int) : result =
+    if not (s.sess[i]).sact then Refused Tab else Done (res_resume s i)
+
+  function op_end (s: st) (a: actor) (i: int) : result =
+    if not (s.sess[i]).live then Refused Imp else Done (res_end s i)
+
+  (* Host reads a unit's file for session i (skill body at use, instructions at start) *)
+  function op_read (s: st) (i: int) (u: int) : result =
+    let se = s.sess[i] in
+    if not se.live then Refused Imp
+    else if se.sapr[u] = None then Refused Imp
+    else if (not (s.units[u]).present) \/ (s.units[u]).epoch <> se.sep[u] then Refused Tab   (* removed: at once *)
+    else if not se.sfz[u] then Refused Imp
+    else if not (s.fl[u][aid se.sapr[u]]).vin then Refused Imp
+    else if not (ver_ok s u (aid se.sapr[u])) then Refused Tab                           (* does not match the table *)
+    else Done s
+
+  (* the tools a session's snapshot knows of unit u (for a person's /name call) *)
+  function stools (s: st) (se: srec) (u: int) : list tool =
+    if se.sapr[u] = None then (s.units[u]).bdecl.d_tools else (s.fl[u][aid se.sapr[u]]).vdecl.d_tools
+
+  function op_call (s: st) (a: actor) (i: int) (u: int) (n: int) : result =
+    let se = s.sess[i] in
+    if not se.live then Refused Imp
+    else if (not (s.units[u]).present) \/ (s.units[u]).epoch <> se.sep[u] then Refused Tab  (* 「この拡張は消されました」 *)
+    else if (not (s.units[u]).builtin) /\ not (ver_ok s u (aid se.sapr[u])) then Refused Tab   (* §2.2 動かす前にも比べる:
+                                                           the version of THIS session's generation (H9) *)
+    else if a = Person then (if se.sfz[u] /\ find (stools s se u) n <> None then Done s else Refused Imp)
+                                                        (* operator_call looks neither at exposure nor at model *)
+    else if se.sarr[u][n] = None then Refused Tab                        (* H10: the recorded source is the unit u itself ... *)
+    else if (s.units[u]).epoch <> se.saep[u] then Refused Tab            (* ... in the installation it had when the array was recorded *)
+    else if find (utools_v s u (aid se.sapr[u])) n = None then Refused Tab   (* 今の登録にない: 理由を返す *)
+    else if (tool_of (find (utools_v s u (aid se.sapr[u])) n)).tdef <> (tool_of se.sarr[u][n]).tdef then Refused Tab  (* 定義が変わった *)
+    else Done s
+
+  (* the rule BEFORE H10: only the tool definition was compared with the recorded one, not the source unit *)
+  function op_call_old (s: st) (a: actor) (i: int) (u: int) (n: int) : result =
+    let se = s.sess[i] in
+    if not se.live then Refused Imp
+    else if (not (s.units[u]).present) \/ (s.units[u]).epoch <> se.sep[u] then Refused Tab
+    else if (not (s.units[u]).builtin) /\ not (ver_ok s u (aid se.sapr[u])) then Refused Tab
+    else if not (exists u0. se.sarr[u0][n] <> None /\ find (utools_v s u (aid se.sapr[u])) n <> None /\
+                 (tool_of (find (utools_v s u (aid se.sapr[u])) n)).tdef = (tool_of se.sarr[u0][n]).tdef) then Refused Tab
+    else Done s
+
+  function op_model_call (s: st) (i: int) : result =
+    let se = s.sess[i] in
+    if not se.live then Refused Imp
+    else if se.sprov >= 0 /\ ((not (s.units[se.sprov]).present) \/ (s.units[se.sprov]).epoch <> se.sprov_ep)
+    then Refused Tab                                                            (* 「接続が消されました」 *)
+    else Done s
+
+
+  (* ---- helpers for building states (the build's built-ins, and short names for witnesses) *)
+  function with_builtin (s: st) (u: int) (d: decl) (v: bool) : st =
+    { s with units = s.units[u <- { present = true; builtin = true; vote = v; enabled = true; mflag = true;
+                                    epoch = -2; newest = -1; approved = None; bdecl = d }] }
+  function dcl (ts: list tool) (m: bool) (b: bool) (nd: list int) (rs: list role) : decl =
+    { d_tools = ts; d_mcp = m; d_srv = -1; d_text = false; d_bin = b; d_needs = nd; d_roles = rs; d_front = false; d_vote = false }
+  function dcm (ts: list tool) (sv: int) (nd: list int) : decl =       (* a unit with an MCP server named sv *)
+    { d_tools = ts; d_mcp = true; d_srv = sv; d_text = false; d_bin = false; d_needs = nd; d_roles = Nil; d_front = false; d_vote = false }
+  function dct (nd: list int) : decl =                                  (* a unit with text only (skills / instructions) *)
+    { d_tools = Nil; d_mcp = false; d_srv = -1; d_text = true; d_bin = false; d_needs = nd; d_roles = Nil; d_front = false; d_vote = false }
+  function mt (sv: int) (n: int) (d: int) (x: expo) : tool = { tname = 1000000 * (sv + 1) + n; tdef = d; texpo = x }
+  function tl (n: int) (d: int) (x: expo) : tool = { tname = n; tdef = d; texpo = x }
+  function rolex (n: int) (exts: list int) (star: bool) : role =
+    { rn = n; rexts = exts; rstar = star; rcell = false; rstop = false; rmodels = false; rdirect = false }
+  function res_add_base (s: st) (n: int) (r: role) : st = { s with bases = s.bases[n <- Some r] }
+
+  (* §2.4 「MCP のサーバーが一覧を変える | サーバー | — | そのセッションの配列は変えない」: nothing refuses it, except
+     that the model needs the premises of `loc_ok` and distinct local names (the real `public_name` does not
+     guarantee the latter: code defect reported); an MCP list from a unit without an MCP server is dropped *)
+  (* the server of version h of unit u announces its tools. It started, so the whole version was compared with its
+     table first (§2.2 「MCP のサーバーは起こす前に」); a version that is not in a generation in use has no server *)
+  function op_mcp (s: st) (u: int) (h: int) (ts: list tool) : result =
+    if not (s.units[u]).present then Refused Imp
+    else if (not (s.units[u]).builtin) /\ not (ver_ok s u h) then Refused Tab
+    else if not (decl_v s u h).d_mcp then Refused Imp
+    else if not (loc_ok ts /\ (forall t1 t2. mem t1 ts -> mem t2 ts -> t1.tname = t2.tname -> t1 = t2)) then Refused Imp
+    else Done (res_mcp s u h ts)
+
+  type op =
+    | Install int decl int | Approve int int | Update int decl int | Remove int
+    | Enable int | Disable int | SetModel int bool
+    | AddBase int role | WriteHome int | WriteProject int | DiskEdit int int int
+    | Start int int int role int | Resume int | EndSession int
+    | ReadUnit int int | Call int int int | ModelCall int | McpAnnounce int int (list tool)
+
+  function step (s: st) (a: actor) (o: op) : result =
+    match o with
+    | Install id d h -> op_install s a id d h
+    | Approve id h -> op_approve s a id h
+    | Update id d h -> op_update s a id d h
+    | Remove id -> op_remove s a id
+    | Enable id -> op_enable s a id
+    | Disable id -> op_disable s a id
+    | SetModel id b -> op_set_model s a id b
+    | AddBase n r -> if a = Person then Done (res_add_base s n r) else Refused Imp
+    | WriteHome v -> if a = Person then Done { s with home_rules = v } else Refused Tab       (* §3.5 floor *)
+    | WriteProject v -> Done { s with proj = v }            (* §2.4 場の設定: rules layer only *)
+    | DiskEdit u h c -> op_disk_edit s a u h c
+    | Start i n u r pown -> op_start s a i n u r pown
+    | Resume i -> op_resume s a i
+    | EndSession i -> op_end s a i
+    | ReadUnit i u -> op_read s i u
+    | Call i u n -> op_call s a i u n
+    | ModelCall i -> op_model_call s i
+    | McpAnnounce u h ts -> op_mcp s u h ts
+    end
+
+end

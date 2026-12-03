@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="log10">
+  <title>log10</title>
+  <!-- logo.svg with black lines, for light backgrounds -->
+  <path fill="#000" fill-rule="evenodd" d="M114 384V154C114 124.77 124.77 114 154 114H384A14 14 0 0 1 398 128V358C398 387.23 387.23 398 358 398H128A14 14 0 0 1 114 384ZM142 370V154C142 145.23 145.23 142 154 142H370V358C370 366.77 366.77 370 358 370H142Z"/>
+  <g fill="none" stroke="#000" stroke-width="28" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M128 384C135.38 355.16 142.76 336.22 150.14 320C163.26 291.16 176.38 272.22 189.5 256C212.84 227.16 236.18 208.22 259.51 192C301.01 163.16 342.5 144.22 384 128"/>
+  </g>
+</svg>

@@ -69,6 +69,18 @@ impl<S: Store, M: Model> Host<S, M> {
         self.publish(Topic::Attention, Change::Card(card));
     }
 
+    /// A notice of the Host's own (a unit skipped while loading), as a failure card of `host`.
+    pub(super) fn notify(&self, what: String) {
+        let host = SessionId("host".into());
+        self.raise(
+            host.clone(),
+            CardKind::Failure {
+                session: host,
+                what,
+            },
+        );
+    }
+
     /// A turn-ending question from `live`'s call becomes a card for its root's person.
     pub(super) fn note_question(&self, live: &Live, call: &Call, out: &Output) {
         let Some(questions) = question(call, out) else {

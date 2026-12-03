@@ -1,7 +1,7 @@
 /* Shared controls. Colours come from tokens.css only. */
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;overflow:hidden}
-body{font:0.875rem/1.65 var(--body);-webkit-user-select:none;user-select:none;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+body{font:var(--type-14)/1.65 var(--body);-webkit-user-select:none;user-select:none;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
 button,textarea,select{font:inherit;color:inherit}
 button:not(.review-end){min-height:var(--control-h)}
 summary{min-height:var(--control-h)}
@@ -19,7 +19,7 @@ button:focus-visible,textarea:focus-visible,select:focus-visible,input:focus-vis
 /* The composer owns its textarea's ring; its other controls keep their own keyboard focus. */
 .composer>textarea:focus-visible{outline:none}
 .composer:has(>textarea:focus){box-shadow:0 0 0 var(--ring-w) var(--focus) inset}
-button:disabled,input:disabled,textarea:disabled{opacity:.45;pointer-events:none}
+button:disabled,input:disabled,textarea:disabled{opacity:.55;pointer-events:none}
 .icon{display:block;width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
 .icon[data-name=send]{transform:translate(-1px,.5px)}
 .icon-button,.icon-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;width:var(--icon-button);height:var(--icon-button);min-height:0;border-radius:var(--r-sm);padding:0;line-height:1}
@@ -42,15 +42,16 @@ button.switch:active:not(:disabled){transform:none}
 .meta,.hint,.row-meta{font-size:var(--type-11);color:var(--muted)}
 .hint{margin:var(--s2) 0}
 .command-summary{margin:var(--s1) 0;white-space:pre-line;overflow-wrap:anywhere}
-.badge{--corner:round;display:inline-flex;align-items:center;width:max-content;margin-left:var(--s1);padding:0 var(--s2);border:1px solid var(--line);border-radius:var(--r-pill);background:var(--surface2);color:var(--text);font-size:var(--type-11);font-weight:600;line-height:1.5}
+.badge{--corner:round;display:inline-flex;align-items:center;width:max-content;padding:0 var(--s2);border:1px solid var(--line);border-radius:var(--r-pill);background:var(--surface2);color:var(--text);font-size:var(--type-11);font-weight:600;line-height:1.4;vertical-align:middle}
 .spacer{flex:1}
-.actions{display:flex;flex-wrap:wrap;gap:var(--s2);margin:var(--s2) 0}
+.actions{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2);margin:var(--s2) 0}
 .group{margin:0 0 var(--s4)}
-.group h3,.group-title{font-size:var(--type-11);font-weight:600;letter-spacing:.04em;color:var(--muted);margin:var(--s3) 0 var(--s2)}
+.group h3,.group-title{font-size:var(--type-12);font-weight:600;letter-spacing:.02em;color:var(--text);margin:var(--s3) 0 var(--s2)}
 .btn{border-radius:var(--r-sm);padding:0 var(--s4);font-size:var(--type-12);font-weight:500;min-height:var(--control-h);background:var(--surface);border-color:var(--line);color:var(--text)}
+.btn[data-kind=primary]{font-weight:600;border-color:var(--accent)}
 .btn[data-kind=quiet]{background:transparent;border-color:transparent;color:var(--muted)}
 .btn[data-kind=destructive]{color:var(--bad);border-color:var(--bad)}
-.btn[data-size=sm]{min-height:1.85rem;padding:0 var(--s3)}
+.btn[data-size=sm]{min-height:2rem;padding:0 var(--s3)}
 .btn[aria-busy=true]{opacity:.7}
 .btn-label{overflow:hidden;text-overflow:ellipsis}
 .spinner{--corner:round;width:12px;height:12px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;animation:spin 1s linear infinite;flex:none}
@@ -58,9 +59,12 @@ button.switch:active:not(:disabled){transform:none}
 .badge[data-tone=warn]{color:var(--ask-text);border-color:var(--warn)}
 .badge[data-tone=done]{color:var(--muted)}
 .badge[data-tone=ok]{color:var(--ok)}
-.field-input{width:100%;resize:none;border:1px solid var(--line);border-radius:var(--r-sm);padding:var(--s2) var(--s3);background:var(--surface);color:var(--text);outline:none;font:var(--type-13)/1.5 var(--body)}
-.field-input[data-mono=true]{font:var(--type-13)/1.6 var(--mono)}
-.field-input:disabled{opacity:.5}
+.field-input,.form-input,.search-input{width:100%;min-height:var(--control-h);border:1px solid var(--line);border-radius:var(--r-sm);padding:var(--s1) var(--s3);background:var(--surface);color:var(--text);outline:none;font:var(--type-13)/1.5 var(--body)}
+.field-input{resize:none;padding:var(--s2) var(--s3)}
+.field-input[data-mono=true],.form-input[data-mono=true]{font:var(--type-13)/1.6 var(--mono)}
+.field-input::placeholder,.form-input::placeholder,.search-input::placeholder{color:var(--muted);opacity:1}
+.field-input:focus-visible,.form-input:focus-visible,.search-input:focus-visible{outline:var(--ring-w) solid var(--focus);outline-offset:1px}
+.field-input:disabled,.form-input:disabled,.search-input:disabled{opacity:.55}
 .kbd{font:var(--type-11)/1.3 var(--mono);color:var(--muted);background:var(--surface);border:1px solid var(--line);border-radius:var(--r-sm);padding:0 var(--s1)}
 .segmented-tabs{display:inline-flex;align-items:center;gap:var(--s1);padding:var(--s1);border-radius:var(--radius);background:var(--surface2);border:1px solid var(--line)}
 .segmented-tab{min-height:1.85rem;padding:0 var(--s3);border-radius:var(--r-xs);font-size:var(--type-12);font-weight:500;color:var(--muted)}
@@ -70,14 +74,21 @@ button.switch:active:not(:disabled){transform:none}
 .rows{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--s2)}
 .row{display:flex;align-items:center;gap:var(--s3);padding:var(--s2) var(--s3);border-radius:var(--r-row)}
 .row-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
-.row-title{font-size:var(--type-13);overflow-wrap:anywhere}
-.row-meta{overflow-wrap:anywhere}
+button.row-text{align-items:flex-start;text-align:left;color:var(--text);white-space:normal;padding:0;min-height:0;overflow:hidden}
+.row-title{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--s2);font-size:var(--type-13);overflow-wrap:anywhere;line-height:1.4}
+.row-meta{overflow-wrap:anywhere;line-height:1.45}
 .choice{display:flex;align-items:center;gap:var(--s3);width:100%;padding:var(--s2) var(--s3);border-radius:var(--r-row);color:var(--text);text-align:left;justify-content:flex-start}
 .choice-title{font-size:var(--type-13);font-weight:600}
 .choice-meta{flex:1;min-width:0;font-size:var(--type-11);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .path{direction:ltr}
 .field{display:flex;align-items:center;justify-content:space-between;gap:var(--s4);font-size:var(--type-13);margin:var(--s3) 0;padding:var(--s1) 0}
 .field select{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-sm);padding:var(--s1) var(--s3)}
+.select-wrap{position:relative;display:inline-flex;min-width:0}
+.select-trigger{display:inline-flex;align-items:center;justify-content:space-between;gap:var(--s2);min-height:var(--control-h);height:var(--control-h);padding:0 var(--s3);border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface);color:var(--text);font:var(--type-13) var(--body);min-width:8rem;max-width:100%}
+.select-trigger .select-value{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.select-trigger .icon{width:14px;height:14px;color:var(--muted);flex:none}
+.select-menu{width:min(20rem,calc(100vw - 2*var(--s4)));z-index:90}
+.select-opt-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
 @keyframes fade-in{from{opacity:0}to{opacity:1}}
 @keyframes spin{to{transform:rotate(360deg)}}
 /* Show nothing that is not needed: folds, empty states, loading skeletons, hover-revealed actions. */

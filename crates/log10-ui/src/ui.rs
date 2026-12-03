@@ -280,22 +280,66 @@ pub(crate) fn Input(
 }
 
 #[component]
-#[allow(dead_code, reason = "shared Lumen Blocks Select component")]
+#[allow(
+    dead_code,
+    reason = "shared custom Select component (reliable in WebView2 and browsers)"
+)]
 pub(crate) fn Select(
     aria_label: String,
-    #[props(default)] value: Option<String>,
+    value: String,
+    options: Vec<(String, String)>,
     #[props(default)] disabled: bool,
-    onchange: EventHandler<FormEvent>,
-    children: Element,
+    onchange: EventHandler<String>,
 ) -> Element {
+    let mut open = use_signal(|| false);
+    let current_label = options
+        .iter()
+        .find(|(v, _)| *v == value)
+        .map_or_else(|| value.clone(), |(_, l)| l.clone());
     rsx! {
-        select {
-            "data-slot": "select",
-            aria_label: "{aria_label}",
-            value: value.as_deref(),
-            disabled: disabled,
-            onchange: move |e| onchange.call(e),
-            {children}
+        div { class: "select-wrap", "data-slot": "select",
+            button {
+                class: "select-trigger",
+                r#type: "button",
+                role: "combobox",
+                aria_label: "{aria_label}",
+                aria_expanded: open(),
+                disabled: disabled,
+                onclick: move |_| open.toggle(),
+                span { class: "select-value", "{current_label}" }
+                Icon { name: IconName::ChevronDown }
+            }
+            if open() {
+                Popover {
+                    panel_class: "composer-picker select-menu",
+                    role: "listbox",
+                    onclose: move |_| open.set(false),
+                    for (opt_val, opt_label) in options {
+                        {
+                            let is_sel = opt_val == value;
+                            let pick_val = opt_val.clone();
+                            rsx! {
+                                button {
+                                    key: "{opt_val}",
+                                    class: "choice",
+                                    r#type: "button",
+                                    role: "option",
+                                    aria_selected: is_sel,
+                                    "aria-current": is_sel.then_some("true"),
+                                    onclick: move |_| {
+                                        open.set(false);
+                                        onchange.call(pick_val.clone());
+                                    },
+                                    span { class: "select-opt-label", "{opt_label}" }
+                                    if is_sel {
+                                        Icon { name: IconName::Check }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -409,6 +453,18 @@ pub(crate) fn Popover(
     onclose: EventHandler<()>,
     children: Element,
 ) -> Element {
+    if let Some(ctx) = try_use_context::<crate::view::Ctx>() {
+        let initial_gen = use_hook(|| *ctx.dismiss_popovers.peek());
+        let initial_overlay = use_hook(|| *ctx.overlay.peek());
+        use_effect(move || {
+            let cur_gen = (ctx.dismiss_popovers)();
+            let ov = (ctx.overlay)();
+            if cur_gen != initial_gen || (ov != crate::view::Overlay::None && ov != initial_overlay)
+            {
+                onclose.call(());
+            }
+        });
+    }
     rsx! {
         div {
             class: "menu-backdrop",
@@ -420,6 +476,11 @@ pub(crate) fn Popover(
             role: "{role}",
             "data-slot": "popover-content",
             tabindex: -1,
+            onmounted: move |e| {
+                spawn(async move {
+                    drop(e.set_focus(true).await);
+                });
+            },
             onkeydown: move |e: KeyboardEvent| {
                 if e.key() == Key::Escape {
                     e.stop_propagation();
@@ -433,10 +494,7 @@ pub(crate) fn Popover(
 
 #[component]
 #[allow(dead_code, reason = "shared Lumen Blocks Card container")]
-pub(crate) fn Card(
-    #[props(default = "card")] class: &'static str,
-    children: Element,
-) -> Element {
+pub(crate) fn Card(#[props(default = "card")] class: &'static str, children: Element) -> Element {
     rsx! {
         div { class: "{class}", "data-slot": "card", {children} }
     }

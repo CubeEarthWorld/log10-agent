@@ -32,7 +32,7 @@
 .g-item[data-kind=said]>span.meta{display:block;margin-bottom:var(--s1);font-weight:600}
 .g-link-item>.btn{min-height:0;padding:0 var(--s1);color:var(--focus)}
 .status-dot{--corner:round;width:8px;height:8px;border-radius:50%;flex:none;box-shadow:inset 0 0 0 1.5px var(--muted)}
-.status-dot[data-state=waiting]{background:var(--warn);box-shadow:none}
+.status-dot[data-state=waiting]{background:var(--warn);box-shadow:0 0 0 2px var(--bg),0 0 0 3.5px var(--warn)}
 .g-thread{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}
 .g-side{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:var(--s2);overflow:auto}
 .g-waiting:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
@@ -58,7 +58,8 @@ select:focus-visible{outline:var(--ring-w) solid var(--focus);outline-offset:0}
 .chip-select>.icon{width:14px;height:14px}
 .chip-select>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .composer .chip-select{min-height:var(--control-h);height:var(--control-h);padding:0 var(--s2);border:1px solid var(--line);background:var(--surface2);color:var(--text);border-radius:var(--r-sm);font-size:var(--type-12);max-width:16rem}
-.composer .chip-select[aria-pressed=true],.composer .chip-select[data-tone=bad]{border-color:var(--selected-line)}
+.composer .chip-select[aria-pressed=true]{border-color:var(--selected-line)}
+.composer .chip-select[data-tone=bad]{border-color:var(--bad);color:var(--bad);font-weight:600}
 .composer-bottom .icon-btn{width:var(--control-h);height:var(--control-h)}
 .composer-attach{cursor:pointer;border:1px solid var(--line);background:var(--surface2);color:var(--text);transition:transform 100ms ease-out;-webkit-tap-highlight-color:transparent}
 .composer-attach:active{transform:scale(.97)}
@@ -66,10 +67,10 @@ select:focus-visible{outline:var(--ring-w) solid var(--focus);outline-offset:0}
 .composer-bottom{flex-wrap:wrap}
 .tab{position:relative;display:inline-flex;align-items:center;gap:var(--s1);min-width:0;max-width:14rem}
 .tab-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tab:has(.tab-close){padding-right:calc(var(--s3) + 18px)}
-.tab-close{position:absolute;right:var(--s1);top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:var(--r-xs);background:var(--surface);opacity:0;pointer-events:none}
+.tab:has(.tab-close){padding-right:calc(var(--s3) + 22px)}
+.tab-close{position:absolute;right:var(--s1);top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;min-height:0;border-radius:var(--r-xs);background:var(--surface);opacity:0;pointer-events:none}
 .tab:focus-within .tab-close{opacity:.85;pointer-events:auto}
-.tab-close>.icon{width:12px;height:12px}
+.tab-close>.icon{width:13px;height:13px}
 /* New session centered welcome canvas */
 .new-session-empty{justify-content:center;gap:var(--s5);padding-block:var(--s5)}
 .welcome-hero{display:flex;flex-direction:column;align-items:center;text-align:center;gap:var(--s2);margin:0 auto;max-width:34rem}
@@ -77,14 +78,15 @@ select:focus-visible{outline:var(--ring-w) solid var(--focus);outline-offset:0}
 .welcome-title{margin:0;font-size:var(--type-24);font-weight:600;letter-spacing:-0.02em;color:var(--text);line-height:1.3}
 .welcome-sub{margin:0;font-size:var(--type-13);color:var(--muted);line-height:1.6}
 .new-session-empty .g-field>textarea{color:var(--text)}
-.field-input::placeholder{color:var(--muted);opacity:.65}
 /* Floating popovers & backdrops */
-.menu-backdrop{position:fixed;inset:0;z-index:19}
-.composer-search{display:flex;gap:var(--s2);align-items:center;margin-bottom:var(--s2)}
-.composer-search>.field-input{flex:1;min-width:0}
-.dir-row{display:flex;align-items:center;gap:var(--s1)}
+.menu-backdrop{position:fixed;inset:0;z-index:69}
+.composer-search{display:flex;gap:var(--s2);align-items:center;margin-bottom:var(--s2);min-width:0;max-width:100%}
+.composer-search>.field-input,.composer-search>.form-input{flex:1;min-width:0;width:auto}
+.dir-row{display:flex;align-items:center;gap:var(--s1);min-width:0;max-width:100%}
 .dir-row>.tool-item{flex:1;min-width:0}
-.project .pane-menu{left:var(--s2);right:var(--s2);width:auto;max-height:min(70vh,calc(100% - var(--s5)))}
+.pane-menu .actions,.composer-picker .actions{min-width:0;max-width:100%}
+.pane-menu .actions>.path,.composer-picker .actions>.path{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.project .pane-menu{position:fixed;top:calc(var(--topbar-h) + var(--pane-header-h) + var(--s1));left:var(--s2);right:auto;width:min(28rem,calc(100vw - 2*var(--s4)));max-height:min(70vh,32rem);z-index:70}
 /* Search palette items */
 .palette-item{display:flex;align-items:center;justify-content:space-between;gap:var(--s3);width:100%;padding:var(--s2) var(--s3);border-radius:var(--r-sm);text-align:left;color:var(--text)}
 .palette-title{font-size:var(--type-13);font-weight:500;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}

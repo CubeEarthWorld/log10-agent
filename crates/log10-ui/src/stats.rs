@@ -76,13 +76,21 @@ mod tests {
         assert_eq!(duration(Some(65_000)), "1:05");
         assert_eq!(duration(None), "—");
         let mut sp = Spent::new(log10_proto::SessionId("s".into()));
-        sp.usage = Usage { input: 250, output: 5, cache_read: 750, ..Usage::default() };
+        sp.usage = Usage {
+            input: 250,
+            output: 5,
+            cache_read: 750,
+            ..Usage::default()
+        };
         sp.rounds = 2;
         sp.cost_micros = None;
         sp.elapsed_ms = Some(65_000);
         let r = rows(&sp);
         assert_eq!(r[0], ("費用", "—".to_owned()));
         assert_eq!(r[5], ("キャッシュ率", "75%".to_owned()));
-        assert_eq!((r[6].1.as_str(), r[7].1.as_str(), r[8].1.as_str()), ("2", "—", "1:05"));
+        assert_eq!(
+            (r[6].1.as_str(), r[7].1.as_str(), r[8].1.as_str()),
+            ("2", "—", "1:05")
+        );
     }
 }

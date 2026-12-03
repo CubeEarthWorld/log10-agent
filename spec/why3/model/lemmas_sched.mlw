@@ -1,7 +1,7 @@
 (* Proof scaffolding for the scheduler model: `set_at`/`nth` interaction, the
    `cancel_orphans` no-op lemma, and the running-slot counters. Not frozen. *)
 
-module LemmasSched
+module LemmasSchedCore
 
   use int.Int
   use int.MinMax
@@ -14,6 +14,7 @@ module LemmasSched
   use list.FoldLeft
   use option.Option
   use core.Core
+  use project.Project
   use sched.Sched
 
   (* ---------- nth and set_at ---------- *)
@@ -218,6 +219,17 @@ module LemmasSched
         end }
     end
 
+  (* Opt 5, with the frozen `no_pending_orphan` in the form without a `match` (a prover meets
+     that form far more easily) *)
+  let lemma complete_no_new_orphans (ts: list slot) (i: int) (t: slot)
+    requires { forall i t j u. nth i ts = Some t -> t.s_status = Pending -> mem j t.s_after ->
+      nth j ts = Some u -> u.s_status <> Failed /\ u.s_status <> CancelledS }
+    ensures { cancel_orphans (set_at ts i { t with s_status = Done })
+      = set_at ts i { t with s_status = Done } }
+  = assert { no_orphan ts };
+    no_orphan_after_done ts i t;
+    cancel_orphans_id (set_at ts i { t with s_status = Done })
+
   (* ---------- stop ---------- *)
 
   let rec lemma reserved_go_stop (l: list slot)
@@ -276,5 +288,31 @@ module LemmasSched
       end
     end
 
+  (* ---------- the pre-indexed result scan (Opt 6) ----------
+     Stated over the two functions of `results_for`/`scan_results`, given by their
+     pointwise meaning, so that the frozen lambdas instantiate it. *)
+  let rec lemma results_scan (f: (int, entry) -> option (int, outcome, int))
+    (p: (int, outcome, int) -> bool) (tail: list (int, entry)) (i: int)
+    (used: list int) (c: int)
+    requires { forall je. f je = (match je with
+      | (j, Result c' st b _) -> if c' = c then Some (j, st, b) else None
+      | _ -> None end) }
+    requires { forall r. p r = (i < tri_fst r && not (mem (tri_fst r) used)) }
+    ensures { find_first p (filter_map f tail) = find_result tail i used c }
+    variant { tail }
+  = match tail with
+    | Nil -> ()
+    | Cons _ rest -> results_scan f p rest i used c
+    end
+
+
+end
+
+(* What the frozen optimization goals import. `lemmas_layer` joins only here: in the
+   context of `lemmas_budget` its lemmas make goals about the scheduler time out. *)
+module LemmasSched
+
+  use export LemmasSchedCore
+  use export lemmas_layer.LemmasLayer
 
 end

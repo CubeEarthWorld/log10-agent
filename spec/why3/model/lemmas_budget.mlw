@@ -1,0 +1,311 @@
+(* Proof scaffolding for Inv 6 (the budget of the scheduler): an invariant over `step` and
+   `run`, split from lemmas_sched so that the frozen optimization goals (which import
+   lemmas_sched) keep a small prover context. Not frozen. *)
+
+module LemmasBudget
+
+  use int.Int
+  use int.MinMax
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use list.Map
+  use list.Nth
+  use list.FoldLeft
+  use option.Option
+  use core.Core
+  use project.Project
+  use sched.Sched
+  use lemmas_sched.LemmasSchedCore
+
+  (* ---------- the budget invariant of the scheduler (Inv 6) ----------
+     `winv`: the budget is `b`, the running writers and the limit are within it.
+     `sinv`: also the true spend is within the token budget, or the run is stopped.
+     A step keeps `sinv`; a task starts only when the whole reserve fits. *)
+
+  predicate winv (b: budget) (s: st) =
+    s.st_budget = b /\ writers_go s.tasks <= b.writers /\ s.limit <= b.concurrency
+
+  predicate sinv (b: budget) (s: st) = winv b s /\ (s.spent <= b.tokens \/ s.stopped)
+
+  predicate no_start (l: list action) = forall n. not (mem (ActStart n) l)
+
+  let ghost winv_stop (b: budget) (s: st)
+    requires { winv b s }
+    ensures { winv b (stop_state s) }
+  = writers_go_stop s.tasks
+
+  let ghost winv_add (b: budget) (s: st) (ts: list task) (s': st)
+    requires { winv b s }
+    requires { add_state s ts = SAddOk s' }
+    ensures { winv b s' }
+  = assert { s.stopped = False };
+    let index = map (fun (it: (int, slot)) ->
+      match it with (i, t) -> (t.s_name, i, t.s_phase) end) (indexed s.tasks 0) in
+    assert { first_dup index ts Nil = None };
+    match add_rounds 0 (range (length ts)) index Nil ts with
+    | AddErr _ -> ()
+    | AddOk nw ->
+      assert { s'.tasks = cancel_orphans (s.tasks ++ nw) };
+      add_rounds_pending 0 (range (length ts)) index Nil ts nw;
+      writers_go_pending nw;
+      writers_go_append s.tasks nw;
+      cancel_orphans_counters (s.tasks ++ nw)
+    end
+
+  let ghost winv_finish (b: budget) (s: st) (i: int) (t: slot) (ok: bool) (tokens: int)
+    requires { winv b s }
+    requires { nth i s.tasks = Some t }
+    ensures { winv b (finish_state s i t ok tokens) }
+    ensures { no_start (out_actions (finish_slot s i t ok tokens)) }
+  = let u = { t with s_status = if ok then Done else Failed } in
+    writers_go_set_nonrun s.tasks i t u;
+    cancel_orphans_counters (set_at s.tasks i u)
+
+  let ghost event_winv (b: budget) (s: st) (ev: event)
+    requires { winv b s }
+    ensures { winv b (out_state (step_event s ev)) }
+    ensures { no_start (out_actions (step_event s ev)) }
+  = match ev with
+    | PlanAdded ts ->
+      match add_state s ts with
+      | SAddOk s' -> winv_add b s ts s'
+      | SAddErr _ -> ()
+      end
+    | Finished n ok tokens ->
+      match find_slot s n with
+      | None -> ()
+      | Some i ->
+        match nth i s.tasks with
+        | Some t ->
+          if is_running t.s_status || (s.replaying && is_pending t.s_status)
+          then winv_finish b s i t ok tokens
+        | None -> ()
+        end
+      end
+    | Clock now ->
+      if not s.stopped then winv_stop b s
+    | StoppedEv -> winv_stop b s
+    | _ -> ()
+    end
+
+  (* the start loop: `(state, actions)` keeps the invariant, and once a task started the
+     reserve fits *)
+  predicate jb (b: budget) (p: (st, list action)) =
+    match p with
+    | (s1, out) -> winv b s1 /\ (s1.spent <= b.tokens \/ s1.stopped)
+      /\ (forall n. mem (ActStart n) out -> s1.spent + reserved s1 <= b.tokens)
+    end
+
+  let ghost start_step_jb (b: budget) (sa: (st, list action)) (i: int)
+    requires { jb b sa }
+    ensures { jb b (start_step sa i) }
+  = match sa with
+    | (s1, out) ->
+      match nth i s1.tasks with
+      | Some t ->
+        if ready s1 t then begin
+          reserved_go_set_run s1.tasks i t;
+          writers_go_set_run s1.tasks i t
+        end
+      | None -> ()
+      end
+    end
+
+  let rec ghost start_fold_jb (b: budget) (sa: (st, list action)) (is: list int)
+    requires { jb b sa }
+    ensures { jb b (fold_left start_step sa is) }
+    variant { is }
+  = match is with
+    | Nil -> ()
+    | Cons i rest ->
+      start_step_jb b sa i;
+      start_fold_jb b (start_step sa i) rest
+    end
+
+  (* one scheduler step keeps `sinv`, and a started task means the reserve fits *)
+  let ghost step_sinv (b: budget) (s0: st) (ev: event)
+    requires { sinv b s0 }
+    ensures { sinv b (out_state (step s0 ev)) }
+    ensures { forall n. mem (ActStart n) (out_actions (step s0 ev)) ->
+      (out_state (step s0 ev)).spent + reserved (out_state (step s0 ev)) <= b.tokens }
+  = event_winv b s0 ev;
+    let (s1, out0) = step_event s0 ev in
+    let over1 = not s1.stopped && s1.spent > s1.st_budget.tokens in
+    if over1 then winv_stop b s1;
+    let (s2, out1) = if over1 then (stop_state s1, out0 ++ Cons (ActWake WakeBudget) Nil)
+      else (s1, out0) in
+    let live = not s2.paused && not s2.replaying && not s2.stopped in
+    if live then begin
+      start_fold_jb b (s2, Nil) (range (length s2.tasks));
+      match start_loop s2 with
+      | (s', a) -> assert { jb b (s', a) }
+      end
+    end
+
+  let rec ghost run_sinv (b: budget) (s: st) (evs: list event)
+    requires { sinv b s }
+    ensures { sinv b (run s evs) }
+    variant { evs }
+  = match evs with
+    | Nil -> ()
+    | Cons e rest ->
+      step_sinv b s e;
+      run_sinv b (out_state (step s e)) rest
+    end
+
+  (* the initial states of a run satisfy `sinv` for their own budget *)
+  let lemma init_sinv (b: budget) (replay: bool)
+    requires { 0 <= b.tokens } requires { 0 <= b.writers }
+    ensures { sinv (if replay then st_resuming b else st_new b).st_budget
+      (if replay then st_resuming b else st_new b) }
+  = ()
+
+  let lemma run_gen (s0: st) (evs: list event)
+    requires { sinv s0.st_budget s0 }
+    ensures { sinv s0.st_budget (run s0 evs) }
+    ensures { let s = run s0 evs in
+      (s.spent <= s0.st_budget.tokens \/ s.stopped)
+      /\ writers_running s <= s0.st_budget.writers
+      /\ s.limit <= s0.st_budget.concurrency }
+  = run_sinv s0.st_budget s0 evs
+
+  (* ---- the start bound without any sign premise on the budget ----
+     `starts_within_budget` has no `0 <= tokens` hypothesis: a negative budget is stopped by
+     the first step before any start, so only the budget identity is needed. *)
+
+  let ghost add_state_budget (s: st) (ts: list task) (s': st)
+    requires { add_state s ts = SAddOk s' }
+    ensures { s'.st_budget = s.st_budget }
+  = assert { s.stopped = False };
+    let index = map (fun (it: (int, slot)) ->
+      match it with (i, t) -> (t.s_name, i, t.s_phase) end) (indexed s.tasks 0) in
+    assert { first_dup index ts Nil = None };
+    match add_rounds 0 (range (length ts)) index Nil ts with
+    | AddErr _ -> ()
+    | AddOk nw -> assert { s'.tasks = cancel_orphans (s.tasks ++ nw) }
+    end
+
+  let ghost finish_nostart (s: st) (i: int) (t: slot) (ok: bool) (tokens: int)
+    ensures { no_start (out_actions (finish_slot s i t ok tokens)) }
+  = ()
+
+  let ghost event_nostart (s: st) (ev: event)
+    ensures { no_start (out_actions (step_event s ev)) }
+  = match ev with
+    | PlanAdded ts ->
+      match add_state s ts with
+      | SAddOk s' -> assert { no_start (out_actions (step_event s ev)) }
+      | SAddErr r -> assert { out_actions (step_event s ev) = Cons (ActRefuse r) Nil }
+      end
+    | Finished n ok tokens ->
+      match find_slot s n with
+      | None -> assert { out_actions (step_event s ev) = Cons (ActRefuse (RefUnknown n)) Nil }
+      | Some i ->
+        match nth i s.tasks with
+        | Some t ->
+          if is_running t.s_status || (s.replaying && is_pending t.s_status)
+          then finish_nostart s i t ok tokens
+          else assert { out_actions (step_event s ev) = Cons (ActRefuse (RefNotRunning n)) Nil }
+        | None -> assert { out_actions (step_event s ev) = Cons (ActRefuse (RefNotRunning n)) Nil }
+        end
+      end
+    | Clock now ->
+      if not s.stopped && (match s.st_budget.deadline with
+          | Some d -> d <= now | None -> false end)
+      then assert { out_actions (step_event s ev) = Cons (ActWake WakeDeadline) Nil }
+      else assert { out_actions (step_event s ev) = Nil }
+    | _ -> ()
+    end
+
+  let ghost event_weak (s: st) (ev: event)
+    ensures { (out_state (step_event s ev)).st_budget = s.st_budget }
+    ensures { no_start (out_actions (step_event s ev)) }
+  = event_nostart s ev;
+    match ev with
+    | PlanAdded ts ->
+      match add_state s ts with
+      | SAddOk s' -> add_state_budget s ts s'
+      | SAddErr _ -> ()
+      end
+    | Finished n ok tokens ->
+      match find_slot s n with
+      | None -> ()
+      | Some i ->
+        match nth i s.tasks with
+        | Some t -> ()
+        | None -> ()
+        end
+      end
+    | _ -> ()
+    end
+
+  predicate jw (b: budget) (p: (st, list action)) =
+    match p with
+    | (s1, out) -> s1.st_budget = b /\ (s1.spent <= b.tokens \/ s1.stopped)
+      /\ (forall n. mem (ActStart n) out -> s1.spent + reserved s1 <= b.tokens)
+    end
+
+  let ghost start_step_jw (b: budget) (sa: (st, list action)) (i: int)
+    requires { jw b sa }
+    ensures { jw b (start_step sa i) }
+  = match sa with
+    | (s1, out) ->
+      match nth i s1.tasks with
+      | Some t -> if ready s1 t then reserved_go_set_run s1.tasks i t
+      | None -> ()
+      end
+    end
+
+  let rec ghost start_fold_jw (b: budget) (sa: (st, list action)) (is: list int)
+    requires { jw b sa }
+    ensures { jw b (fold_left start_step sa is) }
+    variant { is }
+  = match is with
+    | Nil -> ()
+    | Cons i rest ->
+      start_step_jw b sa i;
+      start_fold_jw b (start_step sa i) rest
+    end
+
+  let ghost step_weak (b: budget) (s0: st) (ev: event)
+    requires { s0.st_budget = b }
+    ensures { (out_state (step s0 ev)).st_budget = b }
+    ensures { forall n. mem (ActStart n) (out_actions (step s0 ev)) ->
+      (out_state (step s0 ev)).spent + reserved (out_state (step s0 ev)) <= b.tokens }
+  = event_weak s0 ev;
+    let (s1, out0) = step_event s0 ev in
+    let over1 = not s1.stopped && s1.spent > s1.st_budget.tokens in
+    let (s2, out1) = if over1 then (stop_state s1, out0 ++ Cons (ActWake WakeBudget) Nil)
+      else (s1, out0) in
+    let live = not s2.paused && not s2.replaying && not s2.stopped in
+    if live then begin
+      start_fold_jw b (s2, Nil) (range (length s2.tasks));
+      match start_loop s2 with
+      | (s', a) -> assert { jw b (s', a) }
+      end
+    end
+
+  let rec ghost run_budget (b: budget) (s: st) (evs: list event)
+    requires { s.st_budget = b }
+    ensures { (run s evs).st_budget = b }
+    variant { evs }
+  = match evs with
+    | Nil -> ()
+    | Cons e rest ->
+      step_weak b s e;
+      run_budget b (out_state (step s e)) rest
+    end
+
+  let lemma step_start_w (s0: st) (e: event)
+    ensures { forall n. mem (ActStart n) (out_actions (step s0 e)) ->
+      (out_state (step s0 e)).spent + reserved (out_state (step s0 e))
+      <= s0.st_budget.tokens }
+  = step_weak s0.st_budget s0 e
+
+  let lemma run_budget_gen (s0: st) (evs: list event)
+    ensures { (run s0 evs).st_budget = s0.st_budget }
+  = run_budget s0.st_budget s0 evs
+
+end

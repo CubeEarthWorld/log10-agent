@@ -15,19 +15,28 @@ use log10_proto::{
     Topic, TurnEnd,
 };
 
+struct SessionProj {
+    rev: u64,
+    active: bool,
+    shown: std::rc::Rc<Vec<Row>>,
+    config: Option<ComposerConfig>,
+    goal: Option<String>,
+}
+
 #[component]
 pub(super) fn SessionWindow(id: String) -> Element {
     let ctx = use_context::<Ctx>();
     let sid = SessionId(id.clone());
     let slot = ctx.slot(&Topic::Session(sid.clone()));
-    // Read inside the slot guard and return owned data: the whole log is never cloned out.
+    let cache = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<SessionProj>)));
+    // Memoize the expensive log projection (`rows` parses JSON per tool call) by `(slot.rev, active)`.
     let (shown, failed, config, goal, active) = slot.map_or(
-        (Vec::new(), None, None, None, false),
+        (std::rc::Rc::new(Vec::new()), None, None, None, false),
         |s| {
             let s = s.read();
             let items = match &s.state {
                 Some(State::Session(items)) => items,
-                _ => return (Vec::new(), None, None, None, false),
+                _ => return (std::rc::Rc::new(Vec::new()), None, None, None, false),
             };
             let failed = match &s.ended {
                 Some(TurnEnd::Failed { message }) => Some(message.clone()),
@@ -38,7 +47,19 @@ pub(super) fn SessionWindow(id: String) -> Element {
                 .read()
                 .get(&sid)
                 .is_some_and(|st| st.active.is_some());
-            let shown = rows(items, !active);
+            if let Some(hit) = cache.borrow().as_ref()
+                && hit.rev == s.rev
+                && hit.active == active
+            {
+                return (
+                    std::rc::Rc::clone(&hit.shown),
+                    failed,
+                    hit.config.clone(),
+                    hit.goal.clone(),
+                    active,
+                );
+            }
+            let shown = std::rc::Rc::new(rows(items, !active));
             let config = items.iter().rev().find_map(|i| match i.entry.admin() {
                 Some(Admin::Config {
                     mode,
@@ -66,6 +87,13 @@ pub(super) fn SessionWindow(id: String) -> Element {
                     _ => None,
                 })
                 .flatten();
+            *cache.borrow_mut() = Some(SessionProj {
+                rev: s.rev,
+                active,
+                shown: std::rc::Rc::clone(&shown),
+                config: config.clone(),
+                goal: goal.clone(),
+            });
             (shown, failed, config, goal, active)
         },
     );
@@ -75,12 +103,12 @@ pub(super) fn SessionWindow(id: String) -> Element {
                 Some(State::Attention(c)) => c.iter().filter(|c| c.root == sid).cloned().collect(),
                 _ => Vec::new(),
             });
-    let tools: Vec<ToolInfo> = ctx
-        .slot(&Topic::Tools(sid.clone()))
-        .map_or(Vec::new(), |s| match &s.read().state {
-            Some(State::Tools(t)) => t.clone(),
-            _ => Vec::new(),
-        });
+    let tools: Vec<ToolInfo> =
+        ctx.slot(&Topic::Tools(sid.clone()))
+            .map_or(Vec::new(), |s| match &s.read().state {
+                Some(State::Tools(t)) => t.clone(),
+                _ => Vec::new(),
+            });
     let open = use_signal(|| false);
     use_context_provider(|| super::stats_panel::StatsOpen(open));
     rsx! {
@@ -90,11 +118,11 @@ pub(super) fn SessionWindow(id: String) -> Element {
             // those out of view. shortcut: every row is in the DOM; window it by measured heights
             // if very long sessions get slow.
             div { class: "history selectable", role: "log",
-                for r in shown {
+                for r in shown.iter() {
                     match r {
-                        Row::Item(it) => rsx! { ItemView { key: "i{it.seq.0}", item: *it } },
-                        Row::Tools { seq, calls } => rsx! { ToolLine { key: "t{seq.0}", session: id.clone(), calls } },
-                        Row::Changes { seq, files } => rsx! { Changes { key: "c{seq.0}", session: id.clone(), seq: seq.0, files } },
+                        Row::Item(it) => rsx! { ItemView { key: "i{it.seq.0}", item: (**it).clone() } },
+                        Row::Tools { seq, calls } => rsx! { ToolLine { key: "t{seq.0}", session: id.clone(), calls: calls.clone() } },
+                        Row::Changes { seq, files } => rsx! { Changes { key: "c{seq.0}", session: id.clone(), seq: seq.0, files: files.clone() } },
                     }
                 }
                 StreamingPartial { id: id.clone() }
@@ -112,7 +140,7 @@ pub(super) fn SessionWindow(id: String) -> Element {
             }
             Composer { id: id.clone(), tools, running: active, config }
         }
-        if open() {
+        if open() && ctx.part_on("stats") {
             super::stats_panel::StatsPanel { session: id }
         }
         }
@@ -260,6 +288,18 @@ fn ToolLine(session: String, calls: Vec<CallView>) -> Element {
                 span { class: "meta tnum", {tf("{}回", &[&calls.len()])} }
                 crate::ui::Icon { name: crate::ui::IconName::ChevronDown }
             }
+            // An artifact the response wrote opens in the viewer (extensions.md §6.6).
+            for path in crate::artifact::written(&calls) {
+                button {
+                    key: "{path}",
+                    class: "row-button tool-summary",
+                    onclick: {
+                        let v = Viewer::Artifact { session: session.clone(), path: path.clone() };
+                        move |_| ctx.open_viewer(v.clone())
+                    },
+                    span { class: "tool-summary-text", {tf("アーティファクト {}", &[&crate::artifact::name(&path)])} }
+                }
+            }
             if open() {
                 div { class: "tool-list",
                     for c in calls {
@@ -288,11 +328,14 @@ fn Changes(session: String, seq: u64, files: Vec<FileChange>) -> Element {
     let added: usize = files.iter().map(|f| f.added).sum();
     let removed: usize = files.iter().map(|f| f.removed).sum();
     let autorun = files.iter().any(|f| f.autorun);
+    // The `diff` unit off: the line stays (what changed is the log's), the viewer does not open.
+    let diff = ctx.part_on("diff");
     rsx! {
         div { class: "g-item", "data-kind": "changes",
             button {
                 class: "row-button tnum",
                 "data-tone": autorun.then_some("bad"),
+                disabled: !diff,
                 onclick: move |_| ctx.open_viewer(Viewer::Diff { session: session.clone(), seq }),
                 {tf("変更 {} ファイル（+{} −{}）", &[&files.len(), &added, &removed])}
                 if autorun {
@@ -1057,6 +1100,7 @@ fn Composer(
                             onclick: move |_| {
                                 models.set(false);
                                 perms.set(false);
+                                full_armed.set(false);
                                 choosing_ws.toggle();
                             },
                             crate::ui::Icon { name: crate::ui::IconName::Folder }
@@ -1074,6 +1118,7 @@ fn Composer(
                     onclick: move |_| {
                         models.set(false);
                         choosing_ws.set(false);
+                        full_armed.set(false);
                         perms.toggle();
                     },
                     crate::ui::Icon { name: crate::ui::IconName::Lock }
@@ -1159,6 +1204,7 @@ fn Composer(
                                     p.remember_model(&mid, prov.as_deref());
                                     ctx.set_prefs(p);
                                     models.set(false);
+                                    full_armed.set(false);
                                 },
                                 on_enter_raw: move |mid: String| {
                                     ctx.front(&enter_id, format!("/model {mid}"));
@@ -1166,6 +1212,7 @@ fn Composer(
                                     p.remember_model(&mid, enter_prov.as_deref());
                                     ctx.set_prefs(p);
                                     models.set(false);
+                                    full_armed.set(false);
                                 },
                                 on_effort: move |lvl: &'static str| {
                                     ctx.front(&effort_id, format!("/effort {lvl}"));
@@ -1246,11 +1293,7 @@ fn ModelPickerBody(
     let ctx = use_context::<Ctx>();
     use_hook(move || {
         let prov_ref = crate::msg::FileRef::Home("providers.toml".into());
-        let prov_text = ctx
-            .files
-            .peek()
-            .get(&prov_ref)
-            .and_then(|f| f.text.clone());
+        let prov_text = ctx.files.peek().get(&prov_ref).and_then(|f| f.text.clone());
         match prov_text {
             None => ctx.read(prov_ref),
             Some(text) => {
@@ -1282,8 +1325,7 @@ fn ModelPickerBody(
         .and_then(|f| f.text.clone())
         .unwrap_or_default();
     let parsed_providers = super::settings::parse_providers(&prov_text);
-    let all_models =
-        super::settings::effective_models_of(&ctx, &parsed_providers, None);
+    let all_models = super::settings::effective_models_of(&ctx, &parsed_providers, None);
     let recent: Vec<_> = prefs
         .recent_models
         .iter()
@@ -1600,7 +1642,7 @@ pub(super) fn NewSessionComposer() -> Element {
                     textarea {
                         rows: 3,
                         aria_label: t("メッセージ"),
-                        placeholder: t("メッセージ（/ で道具）"),
+                        placeholder: t("メッセージを入力…"),
                         value: "{text}",
                         oninput: move |e| text.set(e.value()),
                         onkeydown: move |e: KeyboardEvent| {
@@ -1655,6 +1697,7 @@ pub(super) fn NewSessionComposer() -> Element {
                             onclick: move |_| {
                                 models.set(false);
                                 perms.set(false);
+                                full_armed.set(false);
                                 choosing_ws.toggle();
                             },
                             crate::ui::Icon { name: crate::ui::IconName::Folder }

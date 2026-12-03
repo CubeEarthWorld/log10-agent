@@ -52,4 +52,23 @@ module LemmasOpt
     forall acc: option (list int), w: list rule, r: rule.
       mfold acc (w ++ Cons r Nil) = meet (mfold acc w) (roles_of r)
 
+  (* Opt D: In step 6 (tightening), a matching rule with value Allow leaves both decision
+     and roles unchanged, so `!digests` may skip Allow tightening rules. *)
+  lemma step6_allow_noop:
+    forall d: decision, roles: option (list int), r: rule.
+      r.value = Allow ->
+      decision_join d (permit_to_decision r.value) = d /\
+      meet roles (roles_of r) = roles
+
+  (* Opt E: Once roles become Some Nil in step 6, further meets stay Some Nil and finish
+     always yields DenyD regardless of decision. *)
+  lemma meet_empty_stays_empty:
+    forall b: option (list int).
+      meet (Some Nil) b = Some Nil
+
+  lemma finish_empty_roles_is_deny:
+    forall d: decision, fl: bool.
+      d = AskD \/ d = AskHuman \/ d = DenyD ->
+      (finish d (Some Nil) fl).dec = DenyD
+
 end

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="log10">
+  <title>log10 - fin</title>
+  <rect width="512" height="512" rx="112" fill="#000"/>
+  <!-- bottom-left = (1, 0), top-right = (10, 1); the x-axis side and the x = 10 side of the square close y = log10 x into one outline -->
+  <g fill="none" stroke="#FFF" stroke-width="36" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M104 408C107.24 395.33 110.94 382.67 115.27 370C119.59 357.33 124.53 344.67 130.29 332C136.05 319.33 142.64 306.67 150.32 294C158.01 281.33 166.79 268.67 177.04 256C187.28 243.33 199 230.67 212.66 218C226.33 205.33 241.94 192.67 260.17 180C278.39 167.33 299.22 154.67 323.52 142C347.82 129.33 375.59 116.67 408 104V408Z"/>
+  </g>
+</svg>

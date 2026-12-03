@@ -26,8 +26,8 @@ use a2a_server::{
     AgentExecutor, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore, ServiceParams,
     StaticAgentCard,
 };
-use futures::stream::BoxStream;
 use futures_util::future::LocalBoxFuture;
+use futures_util::stream::BoxStream;
 use log10_host::cell::Cell;
 use log10_host::error::Error;
 use log10_host::host::{Front, Start};
@@ -143,7 +143,7 @@ impl AgentExecutor for Exec {
             .map(|m| text_of(&m.parts))
             .unwrap_or_default();
         let context = ctx.context_id.clone();
-        Box::pin(futures::stream::once(async move {
+        Box::pin(futures_util::stream::once(async move {
             let (reply, rx) = oneshot::channel();
             let job = Job {
                 skill,
@@ -167,7 +167,7 @@ impl AgentExecutor for Exec {
         &self,
         _ctx: ExecutorContext,
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-        Box::pin(futures::stream::once(async {
+        Box::pin(futures_util::stream::once(async {
             Err(A2AError::unsupported_operation("cancel is not supported"))
         }))
     }
@@ -248,12 +248,19 @@ pub async fn serve<S: Store + 'static, M: Model + 'static>(
             &cfg, addr,
         )?))),
     );
-    tokio::task::spawn_local(async move {
+    let serve_task = tokio::task::spawn_local(async move {
         drop(axum::serve(listener, router).await);
     });
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
     let endpoints = Rc::new(cfg.endpoints);
     let op = Rc::new(op);
     let jobs = tokio::task::spawn_local(async move {
+        let _guard = AbortOnDrop(serve_task);
         while let Some(job) = rx.recv().await {
             let (host, endpoints, op, cells) = (
                 Rc::clone(&host),
@@ -295,7 +302,11 @@ async fn handle<S: Store + 'static, M: Model + 'static>(
             cell,
             cell_kind: "host",
         };
-        host.start(op, id.clone(), s).await?;
+        if let Err(err) = host.start(op, id.clone(), s).await
+            && host.view(&id).is_err()
+        {
+            return Err(err);
+        }
     }
     let input = Input::Agent {
         from: "a2a".into(),
@@ -340,6 +351,7 @@ impl Peers {
     pub fn new(map: BTreeMap<String, Peer>) -> Result<Self, Error> {
         let tls = (*log10_host::model::client_config()?).clone();
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .use_preconfigured_tls(tls)
             .build()
             .map_err(|e| Error::Config(format!("a2a client: {e}")))?;

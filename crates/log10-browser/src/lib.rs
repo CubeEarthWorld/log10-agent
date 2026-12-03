@@ -39,6 +39,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 
 pub const TOOL: &str = "browser";
+/// The unit's manifest (extensions.md §4.1, §6.5).
+const MANIFEST: &str = include_str!("../../../extensions/browser/extension.toml");
+/// The setting that names the browser the CDP engine drives.
+pub const SETTING: &str = "browser";
 const DOES: [&str; 9] = [
     "open", "read", "click", "type", "key", "scroll", "shot", "back", "tabs",
 ];
@@ -56,6 +60,10 @@ pub struct Pipes {
 /// Starts an engine for a session (one per session, so sessions share no cookies).
 pub trait Launch {
     fn start(&self, session: &SessionId) -> std::io::Result<Pipes>;
+    /// The browsers it can drive that are installed here: the setting's choices.
+    fn browsers(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The Host's gate for a touch a call finds only while it runs (`Host::authorize_touch`).
@@ -157,6 +165,19 @@ impl Extension for Browser {
 
     fn tools(&self) -> Vec<Rc<dyn Tool>> {
         vec![Rc::clone(&self.tool) as Rc<dyn Tool>]
+    }
+
+    /// The manifest, its browser choices narrowed to the installed ones (none: no setting).
+    fn units(&self) -> Vec<log10_host::ext::Manifest> {
+        let Ok(mut m) = log10_host::ext::Manifest::parse(MANIFEST) else {
+            return vec![log10_host::ext::Manifest::builtin(TOOL)];
+        };
+        let have = self.tool.launch.browsers();
+        for s in &mut m.settings {
+            s.choices.retain(|c| have.contains(c));
+        }
+        m.settings.retain(|s| !s.choices.is_empty());
+        vec![m]
     }
 
     fn on_entry(&self, session: &SessionId, entry: &Entry) {

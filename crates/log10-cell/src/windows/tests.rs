@@ -131,6 +131,37 @@ fn enter_refuses_an_untrusted_folder() {
     assert!(trusted_folders(&s.home).expect("list").is_empty());
 }
 
+/// A read-only workspace: nothing is created in it, the in-workspace folders are not named, and
+/// `enter` wants the read record, not the write one (the record itself is tested by the
+/// integration test in log10-local, which grants it).
+#[test]
+fn a_read_only_workspace_is_left_untouched() {
+    let d = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
+    let mut s = spec(d.path());
+    s.read_only = true;
+    s.proxy = true;
+    let host = |k: &str| (k == "LOCALAPPDATA").then(|| OsString::from(r"C:\u\AppData\Local"));
+    let env = cell_env(&s, "log10.cell.unit", host).expect("env");
+    let get = |k: &str| {
+        env.iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(k))
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+    };
+    assert_eq!(
+        get("TEMP").as_deref(),
+        Some(r"C:\u\AppData\Local\Packages\log10.cell.unit\AC\Temp")
+    );
+    for k in ["HOME", "CARGO_HOME"] {
+        assert_eq!(get(k), None, "{k}");
+    }
+    assert!(env.iter().any(|(n, _)| n == PROXY_ENV));
+    assert!(!d.path().join(".log10").exists());
+    s.home = d.path().join("home");
+    let e = enter(&s).expect_err("not granted");
+    assert!(e.to_string().contains("not trusted"), "{e}");
+    assert!(!is_trusted_read(&s.home, d.path()).expect("query"));
+}
+
 // ---------------------------------------------------------------- integration (mutates ACLs)
 
 const SESSION: &str = "it1";

@@ -90,6 +90,50 @@ pub enum Command {
     Put {
         data: Vec<u8>,
     },
+    /// Hands a connection's key to the Host, which keeps it in the secrets store (an empty value
+    /// deletes it). The Host never logs it and never sends it back; a front never reads it.
+    SetSecret {
+        provider: String,
+        value: SecretText,
+    },
+    /// Asks the Host for a connection's model list; answered by [`Event::Models`].
+    Models {
+        provider: String,
+    },
+    /// Asks the Host to place a pinned artifact library in `home/cache/artifact-runtime/<sha256>`
+    /// (extensions.md §6.6): it downloads `npm` from jsDelivr through its egress and keeps the
+    /// bytes only when their SHA-256 is `sha256`. Answered by the reply alone; nothing is logged.
+    Library {
+        npm: String,
+        sha256: String,
+    },
+}
+
+/// A key on its way to the Host: `Debug` never shows it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretText(pub String);
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretText(••••)")
+    }
+}
+
+/// One model a connection offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u32>,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub reasoning: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +178,12 @@ pub enum Event {
         session: SessionId,
         calls: u32,
         groups: u32,
+    },
+    /// The answer to [`Command::Models`]: the list, or why there is none. Never holds a key.
+    Models {
+        provider: String,
+        models: Vec<ModelEntry>,
+        error: Option<String>,
     },
 }
 

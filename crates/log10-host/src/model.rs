@@ -22,11 +22,11 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc::Receiver};
 
 pub use encode::{encode, missing};
-pub use http::{Conn, client_config};
+pub use http::{Conn, client_config, redact, session_header};
 pub use retry::tokio_sleep;
 pub use retry::{Sleep, backoff, classify, parse_retry_after, with_retry, within};
-pub use sse::Decoder;
-pub use table::{Info, Table};
+pub use sse::{Decoder, api_error};
+pub use table::{Embedding, Info, Table};
 
 /// Bytes of a request that holds only the fixed part (`system` and `tools`), as each wire format
 /// encodes it: what a role's prefix costs before the conversation starts. Deferred tools

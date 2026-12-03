@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>log10 ロゴ調整</title>
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;padding:20px;background:#1b1b1b;color:#fff;font:14px/1.6 "Yu Gothic UI","Meiryo UI",system-ui,sans-serif}
+  main{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:20px;max-width:1100px;margin:auto}
+  h1{font-size:16px;margin:0 0 8px}
+  h2{font-size:14px;margin:0}
+  /* checkerboard = transparent */
+  .view{position:sticky;top:0;z-index:1;background:repeating-conic-gradient(#666 0 25%,#777 0 50%) 0 0/16px 16px;border-radius:8px;padding:12px;display:grid;gap:8px;justify-items:center}
+  .big{width:100%;display:grid;justify-items:center}
+  .big svg{display:block;width:min(100%,320px,38vh);height:auto}
+  .small{display:flex;gap:16px;align-items:end;height:64px}
+  fieldset{border:1px solid #555;border-radius:8px;margin:12px 0 0;padding:8px 12px}
+  header{display:flex;justify-content:space-between;align-items:center;gap:8px}
+  label{display:grid;grid-template-columns:8.5em 1fr 5.5em;gap:8px;align-items:center;margin-top:4px}
+  input{accent-color:#fff;width:100%;min-width:0}
+  input[type=checkbox]{width:18px;height:18px;margin:0}
+  output{font-variant-numeric:tabular-nums;text-align:right}
+  .presets{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  button{font:inherit;color:#fff;background:#000;border:1px solid #fff;border-radius:6px;padding:1px 10px;cursor:pointer}
+  .all{margin-top:12px;width:100%}
+</style>
+<main></main>
+<script>
+const CIRCLE = 0.5523, SQUIRCLE = 0.909;   // cubic handle / corner size: circular arc .. n=4 squircle
+const CURVE = "M128 384C135.38 355.16 142.76 336.22 150.14 320.00C163.26 291.16 176.38 272.22 189.50 256.00C212.84 227.16 236.18 208.22 259.51 192.00C301.01 163.16 342.50 144.22 384.00 128.00";
+const HALF = 14;                           // half of the 28 line width
+const f = v => +v.toFixed(2);
+const handle = percent => CIRCLE + (SQUIRCLE - CIRCLE) * percent / 100;
+
+// A frame edge, rounded at top-left and bottom-right. The other two corners, where the curve ends,
+// keep the small radius k (half the line width outside, sharp inside).
+function edge(l, t, r, b, R, h, k) {
+  R = Math.max(0, Math.min(R, r - l - k, b - t - k));
+  const c = R - h * R, arc = (x, y) => k ? `A${k} ${k} 0 0 1 ${f(x)} ${f(y)}` : "";
+  return `M${f(l)} ${f(b - k)}V${f(t + R)}C${f(l)} ${f(t + c)} ${f(l + c)} ${f(t)} ${f(l + R)} ${f(t)}H${f(r - k)}${arc(r, t + k)}` +
+    `V${f(b - R)}C${f(r)} ${f(b - c)} ${f(r - c)} ${f(b)} ${f(r - R)} ${f(b)}H${f(l + k)}${arc(l, b - k)}Z`;
+}
+// affine map of the control points, so the curve stays an exact log10 in any rectangle
+const curve = (l, t, r, b) => CURVE.replace(/([\d.]+) ([\d.]+)/g,
+  (_, x, y) => `${f(l + (x - 128) * (r - l) / 256)} ${f(b - (384 - y) * (b - t) / 256)}`);
+
+// white lines on a transparent background; the frame is the ring between its outer and inner edges
+function svg(v, [l, t, r, b], extra = []) {
+  // the outer corner cannot be longer than the centre-line frame's shorter side
+  const R = Math.min(v.outR, r - l, b - t), h = handle(v.outS);
+  // inner corner: outer size minus the line width, same shape (sharp once the outer is no larger than it)
+  v.inSize = v.inOn ? f(Math.max(R - 2 * HALF, 0)) : 0;
+  const outer = edge(l - HALF, t - HALF, r + HALF, b + HALF, R, h, HALF);
+  const inner = edge(l + HALF, t + HALF, r - HALF, b - HALF, v.inSize, h, 0);
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="log10">
+<path fill="#FFF" fill-rule="evenodd" d="${outer}${inner}"/>
+<g fill="none" stroke="#FFF" stroke-width="28" stroke-linecap="round" stroke-linejoin="round">
+${[...extra, curve(l, t, r, b)].map(d => `<path d="${d}"/>`).join("\n")}
+</g>
+</svg>`;
+}
+
+const num = v => v, pct = v => v + " %";
+// [key, label, min, max, step, default, format]
+const corners = [
+  { name: "外側の角丸", params: [
+    ["outR", "大きさ", 0, 180, 1, 40, num],
+    ["outS", "スクワークル度", 0, 100, 0.1, 50, pct] ] },
+  { name: "内側の角丸（外側の大きさ − 28）", params: [
+    // a checkbox: only the computed size is shown
+    ["inOn", "角丸あり", null, null, null, true, (on, v) => on ? "自動 " + v.inSize : "なし"] ] },
+];
+const logos = [
+  { title: "logo.svg", groups: corners, draw: v => svg(v, [128, 128, 384, 384]) },
+  { title: "logo-10.svg", groups: [
+      { name: "0と1の配置", params: [
+        ["ratio", "0の比率（横:縦）", 1, 2.5, 0.001, 1.429, v => "1 : " + v.toFixed(3)],
+        ["gap", "1の左右（間隔）", 0, 160, 1, 80, num],
+        ["dy", "1の上下（＋で下）", -60, 60, 1, 0, num] ],
+        presets: [["1 : 1", 1], ["1 : √2", 1.414], ["元 7 : 10", 1.429], ["黄金比 1 : 1.618", 1.618], ["1 : 2", 2]] },
+      ...corners ],
+    draw: v => {
+      const width = 280 / v.ratio;                    // height of the 0 stays 280
+      const one = 256 - (v.gap + width) / 2, l = one + v.gap;  // keep "1" + "0" centred
+      return svg(v, [l, 116, l + width, 396], [`M${f(one)} ${116 + v.dy}V${396 + v.dy}`]);
+    } },
+];
+
+for (const logo of logos) {
+  const el = document.createElement("section");
+  const slider = ([k, label, min, max, step, def]) => `<label>${label}` + (typeof def === "boolean"
+    ? `<input type="checkbox" name="${k}"${def ? " checked" : ""}>`
+    : `<input type="range" name="${k}" min="${min}" max="${max}" step="${step}" value="${def}">`) + `<output></output></label>`;
+  el.innerHTML = `<h1>${logo.title}</h1><div class="view"><div class="big"></div><div class="small"></div></div>` +
+    logo.groups.map(g => `<fieldset aria-label="${g.name}"><header><h2>${g.name}</h2><button data-reset aria-label="${g.name}を初期値に戻す">戻す</button></header>` +
+      g.params.map(slider).join("") +
+      (g.presets ? `<div class="presets">${g.presets.map(([n, r]) => `<button data-ratio="${r}">${n}</button>`).join("")}</div>` : "") +
+      `</fieldset>`).join("") +
+    `<button class="all" data-reset>すべて初期値に戻す</button>`;
+  const params = logo.groups.flatMap(g => g.params), inputs = [...el.querySelectorAll("input")];
+  const update = () => {
+    const v = Object.fromEntries(inputs.map(i => [i.name, i.type === "checkbox" ? i.checked : +i.value]));
+    const s = logo.draw(v);
+    inputs.forEach((i, n) => i.nextElementSibling.value = params[n][6](v[i.name], v));
+    el.querySelector(".big").innerHTML = s;
+    el.querySelector(".small").innerHTML = [64, 32, 16].map(px => s.replace("<svg ", `<svg width="${px}" height="${px}" `)).join("");
+  };
+  el.addEventListener("input", update);
+  el.addEventListener("click", e => {
+    if (e.target.dataset.ratio) el.querySelector("[name=ratio]").value = e.target.dataset.ratio;
+    else if ("reset" in e.target.dataset)
+      (e.target.closest("fieldset") || el).querySelectorAll("input").forEach(i =>
+        i.type === "checkbox" ? i.checked = i.defaultChecked : i.value = i.defaultValue);
+    else return;
+    update();
+  });
+  document.querySelector("main").append(el);
+  update();
+}
+</script>
+</html>

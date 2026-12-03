@@ -1,0 +1,63 @@
+(* The connection commands of the front protocol: crates/log10-proto/src/wire.rs
+   (`Command::SetSecret`, `Command::Models`, `Event::Models`) and their dispatch in
+   crates/log10-host/src/transport.rs. A key is handed to the Host and never comes back: no log
+   entry is written for either command, and no event the Host sends for `SetSecret` carries the
+   key. Values are ints; the port's error texts are abstract (`port_err`), with the premise of
+   the port's contract that an error never holds the key it was given.
+   `Command::Library` (extensions.md §6.6): the Host downloads a pinned artifact library through
+   its egress and keeps it in the cache under its hash only when the bytes have that hash
+   (`placed`; `digest` is SHA-256, abstract). *)
+
+module Wire
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+
+  (* mirrors the three kinds dispatch tells apart: the two connection commands and any other *)
+  type cmd = SetSecret int int | Models int | Library int int | Other int
+
+  (* mirrors `Event::Reply`'s result text (None: Ok), `Event::Models` and any other event *)
+  type ev = Reply (option int) | ModelsEv int (list int) (option int) | OtherEv int
+
+  (* the error text the port returned for a SetSecret (None: stored) *)
+  function port_err (provider value: int) : option int
+
+  (* why a library was not placed (None: placed) *)
+  function lib_err (path hash: int) : option int
+
+  (* the hash of some bytes *)
+  function digest (bytes: int) : int
+
+  (* mirrors the Host's check: what the cache keeps under `hash` for the bytes it got *)
+  function placed (hash bytes: int) : option int =
+    if digest bytes = hash then Some bytes else None
+
+  (* mirrors dispatch: what it appends to a session's log *)
+  function logged (c: cmd) : list int =
+    match c with
+    | SetSecret _ _ -> Nil
+    | Models _ -> Nil
+    | Library _ _ -> Nil
+    | Other x -> Cons x Nil
+    end
+
+  (* mirrors dispatch: the events it sends for `c`; `ms`/`err` are the port's model answer *)
+  function events (c: cmd) (ms: list int) (err: option int) : list ev =
+    match c with
+    | SetSecret p v -> Cons (Reply (port_err p v)) Nil
+    | Models p -> Cons (Reply None) (Cons (ModelsEv p ms err) Nil)
+    | Library n h -> Cons (Reply (lib_err n h)) Nil
+    | Other x -> Cons (OtherEv x) Nil
+    end
+
+  (* an event shows the value v *)
+  predicate shows (v: int) (e: ev) =
+    match e with
+    | Reply r -> r = Some v
+    | ModelsEv p ms err -> p = v \/ mem v ms \/ err = Some v
+    | OtherEv x -> x = v
+    end
+
+end

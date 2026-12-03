@@ -1,0 +1,53 @@
+(* Proof scaffolding for StatementsKPin (statements_kernel.mlw): the inductions over the ops
+   and over the tool lists. *)
+
+module LemmasKPin
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use pin.Pin
+
+  lemma record_cur: forall l c. cur (record l c) = Some c
+
+  lemma open_nil:
+    forall nt nr x. array (step Nil (Open nt nr x)) = Some nt /\ role (step Nil (Open nt nr x)) = Some nr
+
+  lemma pinned_kept:
+    forall l t r nt nr. array l = Some t -> role l = Some r -> pinned (cur l) nt nr = (t, r)
+
+  (* one op keeps a recorded array and role data *)
+  let lemma step_keeps (l: list cfg) (o: op) (t r: int) : unit
+    requires { array l = Some t /\ role l = Some r }
+    ensures { array (step l o) = Some t /\ role (step l o) = Some r }
+  = match o with
+    | Open nt nr _ -> assert { pinned (cur l) nt nr = (t, r) }
+    | Refresh _ -> ()
+    | Set _ -> ()
+    end
+
+  let rec lemma run_keeps (l: list cfg) (os: list op) (t r: int) : unit
+    variant { os }
+    requires { array l = Some t /\ role l = Some r }
+    ensures { array (run l os) = Some t /\ role (run l os) = Some r }
+  = match os with Nil -> () | Cons o rest -> run_keeps (step l o) rest t r end
+
+  let rec lemma declared_mem (ts: list tool) (t: tool) : unit
+    variant { ts }
+    ensures { mem t (declared ts) <-> (mem t ts /\ t.t_exp <> Hidden) }
+  = match ts with Nil -> () | Cons _ r -> declared_mem r t end
+
+  lemma effective_none: forall e. effective e None None = e
+
+  let rec lemma rebuild_id (ts: list tool) : unit
+    variant { ts }
+    ensures { rebuild ts = ts }
+  = match ts with Nil -> () | Cons _ r -> rebuild_id r end
+
+  let rec lemma find_name (n: int) (ts: list tool) : unit
+    variant { ts }
+    ensures { match find n ts with Some t -> t.t_name = n | None -> true end }
+  = match ts with Nil -> () | Cons _ r -> find_name n r end
+
+end

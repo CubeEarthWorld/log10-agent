@@ -215,6 +215,25 @@ impl Input<'_> {
 /// The developer's approver: answers one instance of a card, as an Operator it holds.
 pub type ApproveFn = Rc<dyn Fn(&CardView, &InstanceView) -> Option<Answer>>;
 
+/// The tools a session fixed at its start, stored as a blob its `Admin::Config` names: the
+/// catalog after the exposure rules, and each tool's origin (never shown to the model).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Pin {
+    groups: BTreeMap<String, String>,
+    tools: Vec<catalog::Tool>,
+    origins: BTreeMap<String, String>,
+}
+
+/// A session's [`Pin`], role data, their blob digests, and the units whose text a new session
+/// shows the model (empty on resume: the context is in the log already).
+type Pinned = (
+    Pin,
+    crate::roles::RoleData,
+    String,
+    String,
+    std::collections::BTreeSet<String>,
+);
+
 struct Live {
     id: SessionId,
     workspace: PathBuf,
@@ -237,10 +256,18 @@ struct Live {
     /// The cell reached outside through the egress since the last Result: that one is `external`
     /// and records the digests of the rules that allowed it.
     relayed: RefCell<Option<Vec<String>>>,
-    /// The role's tool catalog under the last settings that decided ([`Host::catalog_of`]); the
-    /// role and the registry never change while a session lives, so this is rebuilt only when
-    /// `refresh` swaps the settings.
-    catalog: RefCell<Option<Rc<Catalog>>>,
+    /// The tools the session fixed at its start ([`Pin`]): its array never changes, whatever
+    /// the settings, the registry or a resume do later (design §3.6).
+    catalog: Rc<Catalog>,
+    /// Each tool's origin as recorded: the extension it came from.
+    origins: BTreeMap<String, String>,
+    /// The registry generation the session opened with: a unit installed or approved later
+    /// reaches new sessions only (extensions.md §2.3).
+    registry: Rc<Registry>,
+    /// The role's data as recorded at the start.
+    role: crate::roles::RoleData,
+    /// The units whose text a new session shows the model ([`Pinned`]); empty on resume.
+    shown: std::collections::BTreeSet<String>,
     /// The projection `maybe_compact` just measured, with the log length it was made at; the
     /// round that follows takes it instead of projecting again. Dropped by every change to the
     /// log (`push`) and to the settings (`refresh`), and refused when the length differs.
@@ -261,6 +288,11 @@ impl Live {
     fn config(&self) -> Result<Config, Error> {
         session::config(&self.entries.borrow())
             .ok_or_else(|| Error::Corrupt(format!("session {} has no config", self.id.0)))
+    }
+
+    /// The role its config records (a resumed session's too).
+    pub(super) fn role_name(&self) -> String {
+        self.config().map(|c| c.role.0).unwrap_or_default()
     }
 
     pub(super) fn labels(&self) -> Labels {
@@ -378,8 +410,27 @@ pub struct Host<S: Store, M: Model> {
     model: Rc<M>,
     seal: &'static Seal,
     home: PathBuf,
-    registry: Registry,
-    roles: BTreeMap<RoleName, Role>,
+    /// The generation new sessions take ([`Host::generation`]).
+    registry: RefCell<Rc<Registry>>,
+    /// The extensions every generation shares: built once, they keep their state (schedules,
+    /// agents, MCP servers).
+    shared: Vec<Rc<dyn crate::tool::Extension>>,
+    /// Makes the declared extensions (skills, command tools) of the approved units; `None`: the
+    /// registry never changes.
+    declare: RefCell<Option<Declare>>,
+    /// The state table's hash the current generation was made from.
+    stamp: RefCell<Option<blake3::Hash>>,
+    /// Each generation made here and the unit version folders it reads: a folder no live
+    /// generation (a running session's, or the current) reads may be deleted (§2.2).
+    gens: RefCell<Vec<(std::rc::Weak<Registry>, Vec<String>)>>,
+    /// The built-in units the registered extensions bring (extensions.md §2.1).
+    units: RefCell<Vec<crate::ext::Manifest>>,
+    /// Keys and model lists for the fronts ([`crate::providers`]); `None`: refused.
+    providers: Option<Rc<dyn crate::providers::Providers>>,
+    /// Why a connection's key was not stored (`SetSecret`): the next model list asked for that
+    /// connection answers with it, not with the "no key" that follows from it.
+    key_errors: RefCell<HashMap<String, String>>,
+    roles: RefCell<BTreeMap<RoleName, Role>>,
     developer: Vec<Rule>,
     approve_fn: Option<ApproveFn>,
     sleep: Sleep,
@@ -400,7 +451,7 @@ pub struct Host<S: Store, M: Model> {
     /// Connected fronts, counted by the transport.
     fronts: Flag<usize>,
     /// The roles' data (default mode, rules, exposure, instructions policy...).
-    role_data: BTreeMap<RoleName, crate::roles::RoleData>,
+    role_data: RefCell<BTreeMap<RoleName, crate::roles::RoleData>>,
     /// §3.13 item 2: resend reasoning only where a provider's contract needs it.
     min_reasoning: bool,
     /// §3.13 item 7: at a compaction, show the summarizer short traces for superseded and large
@@ -527,6 +578,101 @@ fn refusal(name: &str, t: &Touch, mode: Mode, by_rule: bool) -> String {
     }
 }
 
+/// Whether a role has `unit`: `Some(false)` when it names it, `Some(true)` when only its `"*"`
+/// brings it (such tools are deferred, whatever they declare), `None` when it does not.
+fn member(role: &crate::roles::RoleData, unit: &str) -> Option<bool> {
+    if role.extensions.iter().any(|x| x == unit) {
+        Some(false)
+    } else {
+        role.extensions.iter().any(|x| x == "*").then_some(true)
+    }
+}
+
+/// The fixed part of a role (its system text and the tools shown whole) over [`PREFIX_LIMIT`]
+/// bytes in some wire format (§3.13: under 2,000 tokens, counted offline at 3 bytes per token):
+/// the reason, naming the largest declarations so the fix is clear. A role with `"*"` is counted
+/// with the bridge, which it always has once any unit is installed.
+fn prefix_over(name: &RoleName, role: &crate::roles::RoleData, tools: &[Value]) -> Option<String> {
+    let mut counted = tools.to_vec();
+    let deferred = |t: &Value| t.get("defer_loading").is_some();
+    if role.extensions.iter().any(|x| x == "*") && !counted.iter().any(deferred) {
+        counted.push(serde_json::json!({"name": "_", "description": "", "input_schema": {}, "defer_loading": true}));
+    }
+    let (format, n) = model::fixed_bytes(&role.system, &counted)
+        .into_iter()
+        .find(|(_, n)| *n > PREFIX_LIMIT)?;
+    let mut big: Vec<(usize, &str)> = tools
+        .iter()
+        .filter(|t| !deferred(t))
+        .map(|t| {
+            let name = t
+                .get("name")
+                .or_else(|| t.pointer("/function/name"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            (t.to_string().len(), name)
+        })
+        .collect();
+    big.sort_unstable_by(|a, b| b.cmp(a));
+    let big: Vec<String> = big
+        .iter()
+        .take(5)
+        .map(|(n, t)| format!("{t} {n}"))
+        .collect();
+    Some(format!(
+        "role `{}` fixes {n} bytes in the {format:?} format, {} over the limit of {PREFIX_LIMIT} (system {}, largest tools: {})",
+        name.0,
+        n - PREFIX_LIMIT,
+        role.system.len(),
+        big.join(", ")
+    ))
+}
+
+/// Makes the declared extensions (skills, command tools) of the approved units given: one call
+/// per registry generation ([`Host::set_declared`]).
+pub type Declare =
+    Rc<dyn Fn(&[crate::ext::Approved]) -> Result<Vec<Rc<dyn crate::tool::Extension>>, String>>;
+
+/// The built-in units the extensions bring, each once; a unit whose extension votes is marked
+/// so (only a person turns it off, §2.4), and one any tool belongs to is marked `tools` (only a
+/// person turns it on).
+pub fn builtin_units(exts: &[Rc<dyn crate::tool::Extension>]) -> Vec<crate::ext::Manifest> {
+    let mut units: Vec<crate::ext::Manifest> = Vec::new();
+    for x in exts {
+        for mut m in x.units() {
+            m.votes |= x.votes();
+            match units.iter_mut().find(|u| u.id == m.id) {
+                Some(u) => u.votes |= m.votes,
+                None => units.push(m),
+            }
+        }
+    }
+    for x in exts {
+        for t in x.tools() {
+            let id = crate::ext::unit_of(t.group(), x.id());
+            if let Some(u) = units.iter_mut().find(|u| u.id == id) {
+                u.tools = true;
+            }
+        }
+    }
+    units
+}
+
+/// The session's rules as the gate reads them before a call's votes: its settings, and its and
+/// its root's answers (§3.5: a child runs under its root's answers).
+fn rules_of(live: &Live, root: &Live) -> log10_kernel::decide::Rules {
+    let mut rules = live.effective.borrow().rules();
+    for a in live.answers.borrow().iter() {
+        rules.add_answer(a.clone());
+    }
+    if root.id != live.id {
+        for a in root.answers.borrow().iter() {
+            rules.add_answer(a.clone());
+        }
+    }
+    rules
+}
+
 fn denied(why: impl Into<String>) -> Output {
     Output {
         status: Outcome::Denied,
@@ -560,13 +706,32 @@ impl<S: Store, M: Model> Host<S, M> {
         roles: Vec<Role>,
     ) -> Result<Self, Error> {
         let models = model::Table::load(&home).map_err(Error::Config)?;
+        let registry = Registry::new(extensions.clone())?;
+        let units = builtin_units(registry.extensions());
+        let mut skipped: Vec<String> = registry
+            .extensions()
+            .iter()
+            .flat_map(|x| x.notices())
+            .collect();
+        skipped.extend(
+            crate::roles::load(&home)
+                .map(|l| l.notices)
+                .unwrap_or_default(),
+        );
         let host = Self {
             store,
             model,
             seal,
             home,
-            registry: Registry::new(extensions)?,
-            roles: roles.into_iter().map(|r| (r.name.clone(), r)).collect(),
+            registry: RefCell::new(Rc::new(registry)),
+            shared: extensions,
+            declare: RefCell::default(),
+            stamp: RefCell::default(),
+            gens: RefCell::default(),
+            units: RefCell::new(units),
+            providers: None,
+            key_errors: RefCell::default(),
+            roles: RefCell::new(roles.into_iter().map(|r| (r.name.clone(), r)).collect()),
             developer: Vec::new(),
             approve_fn: None,
             sleep: model::tokio_sleep(),
@@ -580,7 +745,7 @@ impl<S: Store, M: Model> Host<S, M> {
             models,
             resident: Flag::new(false),
             fronts: Flag::new(0),
-            role_data: BTreeMap::new(),
+            role_data: RefCell::default(),
             min_reasoning: env_flag("LOG10_ABLATE_REASONING"),
             trace_outputs: env_flag("LOG10_ABLATE_PRUNE"),
             effort: None,
@@ -590,7 +755,153 @@ impl<S: Store, M: Model> Host<S, M> {
             clocks: RefCell::default(),
             cold: RefCell::default(),
         };
+        for what in skipped {
+            host.notify(what);
+        }
         Ok(host)
+    }
+
+    /// Where the fronts' keys go and their model lists come from.
+    #[must_use]
+    pub fn with_providers(mut self, p: Rc<dyn crate::providers::Providers>) -> Self {
+        self.providers = Some(p);
+        self
+    }
+
+    /// Stores a connection's key; a failure is also kept for that connection's next model list.
+    pub(crate) async fn set_key(&self, provider: &str, value: &str) -> Result<(), Error> {
+        let r = self.connections()?.set_key(provider, value).await;
+        let mut errs = self.key_errors.borrow_mut();
+        match &r {
+            Ok(()) => errs.remove(provider),
+            Err(e) => errs.insert(provider.to_owned(), e.clone()),
+        };
+        r.map_err(Error::Refused)
+    }
+
+    /// The model list of a connection, or why there is none: the store's own error when its key
+    /// could not be stored just before.
+    pub(crate) async fn models_of(
+        &self,
+        provider: &str,
+    ) -> Result<Vec<log10_proto::ModelEntry>, String> {
+        if let Some(e) = self.key_errors.borrow_mut().remove(provider) {
+            return Err(format!("the key was not stored: {e}"));
+        }
+        self.connections()
+            .map_err(|e| e.to_string())?
+            .models(provider)
+            .await
+    }
+
+    pub(crate) fn connections(&self) -> Result<Rc<dyn crate::providers::Providers>, Error> {
+        self.providers
+            .clone()
+            .ok_or_else(|| Error::Refused("this Host keeps no connections".into()))
+    }
+
+    /// The built-in units of this build, for the extension functions ([`crate::ext`]).
+    pub fn builtin_units(&self) -> Vec<crate::ext::Manifest> {
+        self.units.borrow().clone()
+    }
+
+    /// The declared extensions of the approved units come from `declare` from now on: every
+    /// change of the state table (a unit installed, approved, removed, turned on or off) makes a
+    /// new registry generation for the sessions opened after it, and the roles are read again.
+    /// Running sessions keep the generation they opened with (extensions.md §2.3).
+    pub fn set_declared(&self, declare: Declare) {
+        *self.declare.borrow_mut() = Some(declare);
+        *self.stamp.borrow_mut() = None;
+        self.generation();
+    }
+
+    /// The extensions every generation shares (as given to [`Host::new`]): what a unit's
+    /// check counts as registered besides the declared ones.
+    pub fn shared(&self) -> &[Rc<dyn crate::tool::Extension>] {
+        &self.shared
+    }
+
+    /// The registry a session opening now takes: made again when the state table changed since
+    /// the current one. A unit whose tools clash with a registered name is left out with a
+    /// notice (a log10 update may bring a built-in tool of its name, §2.2).
+    fn generation(&self) -> Rc<Registry> {
+        let Some(declare) = self.declare.borrow().clone() else {
+            return Rc::clone(&self.registry.borrow());
+        };
+        let stamp = blake3::hash(
+            &std::fs::read(self.home.join(crate::ext::STATE_FILE)).unwrap_or_default(),
+        );
+        if *self.stamp.borrow() == Some(stamp) {
+            return Rc::clone(&self.registry.borrow());
+        }
+        let fs = crate::tool::FsHome(self.home.clone());
+        let units = crate::ext::approved(&fs);
+        let dirs: Vec<String> = units.iter().map(|u| u.dir.clone()).collect();
+        let build = |units: &[crate::ext::Approved]| {
+            let mut all = self.shared.clone();
+            all.extend(declare(units)?);
+            Registry::new(all).map_err(|e| e.to_string())
+        };
+        let made = build(&units).or_else(|_| {
+            // One by one, to name the unit that cannot be registered.
+            let mut kept = Vec::new();
+            for u in units {
+                kept.push(u);
+                if let Err(e) = build(&kept) {
+                    let u = kept.pop().map(|u| u.id).unwrap_or_default();
+                    self.notify(format!("extension `{u}` is not used: {e}"));
+                }
+            }
+            build(&kept)
+        });
+        let reg = match made {
+            Ok(r) => Rc::new(r),
+            Err(e) => {
+                self.notify(format!("the extensions could not be loaded again: {e}"));
+                return Rc::clone(&self.registry.borrow());
+            }
+        };
+        match crate::roles::load(&self.home) {
+            Ok(l) => {
+                *self.roles.borrow_mut() =
+                    l.roles.into_iter().map(|r| (r.name.clone(), r)).collect();
+                *self.role_data.borrow_mut() = l.data;
+                for n in l.notices {
+                    self.notify(n);
+                }
+            }
+            Err(e) => self.notify(format!("roles: {e}")),
+        }
+        {
+            let mut units = self.units.borrow_mut();
+            for m in builtin_units(reg.extensions()) {
+                if !units.iter().any(|u| u.id == m.id) {
+                    units.push(m);
+                }
+            }
+        }
+        let shared = self
+            .shared
+            .iter()
+            .flat_map(|x| x.tools())
+            .map(|t| t.spec().name.clone())
+            .collect();
+        if let Err(e) = crate::ext::write_registered(&self.home, &shared) {
+            self.notify(e);
+        }
+        *self.registry.borrow_mut() = Rc::clone(&reg);
+        *self.stamp.borrow_mut() = Some(stamp);
+        // Old versions go once no live generation reads them (at a Host's start, none does).
+        let in_use = {
+            let mut gens = self.gens.borrow_mut();
+            gens.retain(|(g, _)| g.strong_count() > 0);
+            gens.push((Rc::downgrade(&reg), dirs));
+            gens.iter().flat_map(|(_, d)| d.iter().cloned()).collect()
+        };
+        if let Err(e) = crate::ext::prune_versions(&self.home, &in_use) {
+            self.notify(e);
+        }
+        reg
     }
 
     /// The fixed part of every role (its system text and the tools shown whole) must stay under
@@ -598,41 +909,23 @@ impl<S: Store, M: Model> Host<S, M> {
     /// 3 bytes per token). A role over it cannot be registered.
     fn check_prefix(&self) -> Result<(), Error> {
         let home = settings::load_home(&self.home).map_err(Error::Config)?;
-        for role in self.roles.values() {
+        let units = crate::ext::units(&self.home, &self.units.borrow());
+        let (active, shown) = (crate::ext::active(&units), crate::ext::shown(&units));
+        let reg = Rc::clone(&self.registry.borrow());
+        for role in self.roles.borrow().values() {
             let eff = Effective {
                 home: home.clone(),
                 system: role.system.clone(),
                 ..Effective::default()
             };
-            let tools = self.catalog(&eff, &role.name).declared().to_vec();
-            for (format, n) in model::fixed_bytes(&role.system, &tools) {
-                if n > PREFIX_LIMIT {
-                    // Name the biggest declarations so the fix (Deferred, a shorter text) is clear.
-                    let mut big: Vec<(usize, &str)> = tools
-                        .iter()
-                        .filter(|t| t.get("defer_loading").is_none())
-                        .map(|t| {
-                            let name = t
-                                .get("name")
-                                .or_else(|| t.pointer("/function/name"))
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("?");
-                            (t.to_string().len(), name)
-                        })
-                        .collect();
-                    big.sort_unstable_by(|a, b| b.cmp(a));
-                    let big: Vec<String> = big
-                        .iter()
-                        .take(5)
-                        .map(|(n, t)| format!("{t} {n}"))
-                        .collect();
-                    return Err(Error::Config(format!(
-                        "role `{}` fixes {n} bytes in the {format:?} format; the limit is {PREFIX_LIMIT} (system {}, largest tools: {})",
-                        role.name.0,
-                        role.system.len(),
-                        big.join(", ")
-                    )));
-                }
+            let data = self.data_of(role);
+            let tools = self
+                .catalog(&reg, &eff, &data, &active, &shown)
+                .0
+                .declared()
+                .to_vec();
+            if let Some(e) = prefix_over(&role.name, &data, &tools) {
+                return Err(Error::Config(e));
             }
         }
         Ok(())
@@ -739,8 +1032,7 @@ impl<S: Store, M: Model> Host<S, M> {
     /// The tool list as one session sees it (the `/` topic).
     pub fn tool_infos(&self, id: &SessionId) -> Result<Vec<ToolInfo>, Error> {
         let live = self.get(id)?;
-        let c = live.config()?;
-        let cat = self.catalog_of(&live, &c.role);
+        let cat = &live.catalog;
         let loaded: std::collections::BTreeSet<String> = catalog::loaded(&live.entries.borrow());
         let mandate = self.mandate_of(&live)?;
         let rules = live.effective.borrow().rules();
@@ -749,7 +1041,7 @@ impl<S: Store, M: Model> Host<S, M> {
         // What the tool declares it touches before any argument is known, judged like a call:
         // "may ask" for the list, not a decision (the real call is judged on its arguments).
         let asks = |name: &str| {
-            self.registry.get(name).is_some_and(|tool| {
+            live.registry.get(name).is_some_and(|tool| {
                 tool.touches(&serde_json::json!({}))
                     .into_iter()
                     .map(widen)
@@ -797,14 +1089,18 @@ impl<S: Store, M: Model> Host<S, M> {
     /// The data of the roles ([`crate::roles::load`]): their default mode, approver, rules and
     /// exposure apply to the sessions that run them.
     #[must_use]
-    pub fn with_role_data(mut self, data: BTreeMap<RoleName, crate::roles::RoleData>) -> Self {
-        self.role_data = data;
+    pub fn with_role_data(self, data: BTreeMap<RoleName, crate::roles::RoleData>) -> Self {
+        *self.role_data.borrow_mut() = data;
         self
     }
 
     /// A role's data; the empty one for a role given as code.
     pub fn role_data(&self, role: &RoleName) -> crate::roles::RoleData {
-        self.role_data.get(role).cloned().unwrap_or_default()
+        self.role_data
+            .borrow()
+            .get(role)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Switches the two token optimizations (both default on; the environment variables
@@ -838,14 +1134,89 @@ impl<S: Store, M: Model> Host<S, M> {
             .map(|l| Rc::clone(&l.cell))
     }
 
-    fn effective(&self, role: &Role, workspace: &std::path::Path) -> Result<Effective, Error> {
+    fn effective(
+        &self,
+        role: &crate::roles::RoleData,
+        workspace: &std::path::Path,
+    ) -> Result<Effective, Error> {
         Ok(Effective {
             developer: self.developer.clone(),
             home: settings::load_home(&self.home).map_err(Error::Config)?,
             project: settings::load_project(workspace).map_err(Error::Config)?,
             system: role.system.clone(),
-            role_rules: self.role_data(&role.name).rules,
+            role_rules: role.rules.clone(),
         })
+    }
+
+    /// A role's data with the system text and extensions of the role itself (a role given as
+    /// code has no data file).
+    fn data_of(&self, role: &Role) -> crate::roles::RoleData {
+        crate::roles::RoleData {
+            system: role.system.clone(),
+            extensions: role.extensions.clone(),
+            ..self.role_data(&role.name)
+        }
+    }
+
+    /// A blob a Config names by its digest, parsed.
+    async fn pinned<T: serde::de::DeserializeOwned>(&self, digest: &str) -> Result<T, Error> {
+        let h =
+            blake3::Hash::from_hex(digest).map_err(|_| Error::Corrupt("config digest".into()))?;
+        let body = self.store.get_blob(&Blob(*h.as_bytes())).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// The tools array and role data of a session: the ones its last Config recorded, else
+    /// (a new session, or a log from before the fields) built now and stored.
+    async fn pin(
+        &self,
+        reg: &Registry,
+        before: Option<&Config>,
+        role: &RoleName,
+        workspace: &std::path::Path,
+    ) -> Result<Pinned, Error> {
+        if let Some(c) = before
+            && let (Some(t), Some(r)) = (&c.tools, &c.role_data)
+        {
+            return Ok((
+                self.pinned(t).await?,
+                self.pinned(r).await?,
+                t.clone(),
+                r.clone(),
+                std::collections::BTreeSet::new(),
+            ));
+        }
+        let no_role = || Error::Refused(format!("no role `{}`", role.0));
+        let role = self.roles.borrow().get(role).cloned().ok_or_else(no_role)?;
+        let data = self.data_of(&role);
+        let units = crate::ext::units(&self.home, &self.units.borrow());
+        let (active, shown) = (crate::ext::active(&units), crate::ext::shown(&units));
+        if data.unit.as_ref().is_some_and(|u| !active.contains(u)) {
+            return Err(no_role());
+        }
+        let (cat, origins) = self.catalog(
+            reg,
+            &self.effective(&data, workspace)?,
+            &data,
+            &active,
+            &shown,
+        );
+        // A role a person edited since the Host started may no longer fit (§2.3).
+        if let Some(e) = prefix_over(&role.name, &data, cat.declared()) {
+            return Err(Error::Refused(e));
+        }
+        let here = shown
+            .into_iter()
+            .filter(|u| member(&data, u).is_some())
+            .collect();
+        let pin = Pin {
+            groups: cat.groups().clone(),
+            tools: cat.tools().to_vec(),
+            origins,
+        };
+        let t = self.store.put_blob(&serde_json::to_vec(&pin)?).await?;
+        let r = self.store.put_blob(&serde_json::to_vec(&data)?).await?;
+        Ok((pin, data, settings::hex(&t.0), settings::hex(&r.0), here))
     }
 
     /// Starts or resumes a session: a floor command, so only an Operator can give it. Its mode and
@@ -856,25 +1227,27 @@ impl<S: Store, M: Model> Host<S, M> {
 
     /// [`Host::start`] without the Operator: also a child's start ([`Host::start_child`]).
     async fn open(&self, id: SessionId, s: Start) -> Result<(), Error> {
-        let role = self
-            .roles
-            .get(&s.role)
-            .ok_or_else(|| Error::Refused(format!("no role `{}`", s.role.0)))?;
-        let eff = self.effective(role, &s.workspace)?;
         if self.live.borrow().get(&id).is_some_and(|l| l.busy.get()) {
             return Err(Error::Refused(format!("session {} is running", id.0)));
         }
         let entries = self.store.read(&id, log10_proto::Seq(0)).await?;
         let before = session::config(&entries);
+        // A resumed session keeps its role: its tools array and role data belong to it.
+        let role = before.as_ref().map_or(s.role, |c| c.role.clone());
+        let registry = self.generation();
+        let (pin, data, tools_d, role_d, here) = self
+            .pin(&registry, before.as_ref(), &role, &s.workspace)
+            .await?;
+        let eff = self.effective(&data, &s.workspace)?;
         let mode = s
             .mode
             .or(before.as_ref().map(|c| c.mode))
-            .or(self.role_data(&s.role).mode)
+            .or(data.mode)
             .unwrap_or(Mode::Normal);
         let approver = s
             .approver
             .or(before.as_ref().map(|c| c.approver))
-            .or(self.role_data(&s.role).approver)
+            .or(data.approver)
             .unwrap_or(Approver::None);
         if s.front == Front::Exec {
             let cap = eff.home.exec;
@@ -920,7 +1293,19 @@ impl<S: Store, M: Model> Host<S, M> {
             model_ms: Flag::new(0),
             opened: std::time::Instant::now(),
             relayed: RefCell::new(None),
-            catalog: RefCell::new(None),
+            // The recorded exposures are final: no rule applies again.
+            catalog: Rc::new(Catalog::new(
+                pin.groups,
+                pin.tools,
+                &catalog::Settings {
+                    direct_budget: 0,
+                    ..catalog::Settings::default()
+                },
+            )),
+            origins: pin.origins,
+            registry,
+            role: data,
+            shown: here.clone(),
             request: RefCell::new(None),
             in_flight: RefCell::default(),
             in_nested: Flag::new(0),
@@ -950,21 +1335,29 @@ impl<S: Store, M: Model> Host<S, M> {
             ];
             // The deferred tools by group: without it the model guesses group names (R1).
             let bridge = self.model.search_schemas();
-            let index = catalog::index(&self.catalog(&eff, &s.role), catalog::INDEX_BUDGET, bridge);
+            let index = catalog::index(&live.catalog, catalog::INDEX_BUDGET, bridge);
             if !index.is_empty() {
                 parts.push(Part::Text(format!("<tools>\n{index}</tools>")));
             }
-            let data = self.role_data(&s.role);
             let cx = crate::tool::SessionCx {
                 session: &live.id,
-                role: &s.role,
-                data: &data,
+                role: &role,
+                data: &live.role,
                 workspace: &s.workspace,
                 cell: live.cell.as_ref(),
                 home: &crate::tool::FsHome(self.home.clone()),
+                shown: &here,
             };
-            for x in self.registry.extensions() {
-                parts.extend(x.session_context(&cx).await);
+            // Only the extensions with a unit shown in this session add text (§2.3); one that
+            // carries installed units' text is asked when such a unit is shown.
+            let units = self.units.borrow().clone();
+            let installed = here.iter().any(|u| !units.iter().any(|m| m.id == *u));
+            for x in live.registry.extensions() {
+                if x.units().iter().any(|u| here.contains(&u.id))
+                    || (installed && x.carries_units())
+                {
+                    parts.extend(x.session_context(&cx).await);
+                }
             }
             let env = Entry::Said {
                 speaker: Speaker::System {
@@ -982,13 +1375,15 @@ impl<S: Store, M: Model> Host<S, M> {
         let cfg = Config {
             mode,
             approver,
-            role: s.role,
+            role,
             model: s.model,
             workspace: s.workspace.to_string_lossy().into_owned(),
             digest: eff.digest(),
             course: before.as_ref().map_or(Course::Running, |c| c.course),
             effort: before.as_ref().and_then(|c| c.effort.clone()),
             provider: before.as_ref().and_then(|c| c.provider.clone()),
+            tools: Some(tools_d),
+            role_data: Some(role_d),
         };
         self.record(&live, before, cfg).await
     }
@@ -1040,6 +1435,8 @@ impl<S: Store, M: Model> Host<S, M> {
             course: c.course,
             effort: c.effort,
             provider: c.provider,
+            tools: c.tools,
+            role_data: c.role_data,
         };
         self.push(live, Entry::Admin(Box::new(admin))).await?;
         let view = SettingsView {
@@ -1057,6 +1454,48 @@ impl<S: Store, M: Model> Host<S, M> {
         Ok(())
     }
 
+    /// Before the session's first utterance: the shown extensions' text cued by it (§6.2's
+    /// recall), logged as one System Said with the labels they give (only tightening). Only
+    /// `<env>` precedes it, so it stays out of the fixed prefix and the tools array.
+    async fn first_said(&self, live: &Live, said: &Entry) -> Result<(), Error> {
+        let first = !live.entries.borrow().iter().any(|e| {
+            matches!(e, Entry::Said { speaker, .. } if !matches!(speaker, Speaker::System { .. }))
+        });
+        if !first || live.shown.is_empty() {
+            return Ok(());
+        }
+        let (gate, mandate) = self.gate_of(live).map_err(Error::Refused)?;
+        let role = live.role_name();
+        let cx = Cx {
+            session: &live.id,
+            cell: live.cell.as_ref(),
+            cancel: live.cancel.subscribe(),
+            rules: &gate,
+            mandate: &mandate,
+            labels: live.labels(),
+            role: &role,
+        };
+        let (mut parts, mut labels) = (Vec::new(), Labels::default());
+        for x in live.registry.extensions() {
+            if x.units().iter().any(|u| live.shown.contains(&u.id)) {
+                let (p, l) = x.first_said(&cx, said).await;
+                parts.extend(p);
+                labels = labels.join(&l);
+            }
+        }
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let note = Entry::Said {
+            speaker: Speaker::System {
+                from: "host".into(),
+            },
+            parts,
+            labels,
+        };
+        self.push(live, note).await
+    }
+
     /// A System Said from the Host at the end of the log (the tools array never changes).
     async fn say_host(&self, live: &Live, text: &str) -> Result<(), Error> {
         let note = Entry::Said {
@@ -1070,19 +1509,15 @@ impl<S: Store, M: Model> Host<S, M> {
     }
 
     /// Re-reads the settings files; a change is a new `Admin::Config` with the new digest, so
-    /// every decision is made under a config the log names.
+    /// every decision is made under a config the log names. Only the rules change: the tools
+    /// array and the role data stay as recorded.
     async fn refresh(&self, live: &Live) -> Result<(), Error> {
         let c = live.config()?;
-        let role = self
-            .roles
-            .get(&c.role)
-            .ok_or_else(|| Error::Refused(format!("no role `{}`", c.role.0)))?;
-        let eff = self.effective(role, &live.workspace)?;
+        let eff = self.effective(&live.role, &live.workspace)?;
         let digest = eff.digest();
         if digest != c.digest {
             self.store.put_blob(&eff.bytes()).await?;
             *live.effective.borrow_mut() = eff;
-            *live.catalog.borrow_mut() = None;
             live.request.borrow_mut().take();
             let new = Config {
                 digest,
@@ -1179,7 +1614,7 @@ impl<S: Store, M: Model> Host<S, M> {
         }
         live.request.borrow_mut().take();
         if let Some(e) = live.entries.borrow().last() {
-            for x in self.registry.extensions() {
+            for x in live.registry.extensions() {
                 x.on_entry(&live.id, e);
             }
         }
@@ -1253,6 +1688,7 @@ impl<S: Store, M: Model> Host<S, M> {
                     if !self.maybe_compact(&live, entry_bytes(&entry)).await? {
                         return Ok(TurnEnd::Cancelled);
                     }
+                    self.first_said(&live, &entry).await?;
                     self.push(&live, entry).await?;
                 }
             }
@@ -1338,60 +1774,130 @@ impl<S: Store, M: Model> Host<S, M> {
 
     /// The role's tools under the exposure table. Nothing becomes direct by size: only what the
     /// developer and the Operator made direct is shown whole (the fixed-prefix budget, §3.6).
-    fn catalog(&self, eff: &Effective, role: &RoleName) -> Catalog {
-        let mine = |g: &str| {
-            self.roles
-                .get(role)
-                .is_some_and(|r| r.extensions.iter().any(|x| x == g))
-        };
-        let tools = self
-            .registry
-            .tools()
-            .filter(|(_, g)| mine(g))
-            .map(|(t, ext)| {
-                let s = t.spec();
-                catalog::Tool {
-                    name: s.name.clone(),
-                    group: t.group().unwrap_or(ext).to_owned(),
-                    description: s.summary.clone(),
-                    schema: serde_json::from_str(&s.schema.0)
-                        .unwrap_or_else(|_| serde_json::json!({"type": "object"})),
-                    exposure: t.exposure(),
-                }
+    /// With each tool's origin. Only the working units (`active`) of the role (named, or through
+    /// its `"*"`) are in it; a `"*"` unit's tools are deferred, and a unit not `shown` to the
+    /// model is hidden (a person still calls it by `/name`).
+    fn catalog(
+        &self,
+        reg: &Registry,
+        eff: &Effective,
+        role: &crate::roles::RoleData,
+        active: &std::collections::BTreeSet<String>,
+        shown: &std::collections::BTreeSet<String>,
+    ) -> (Catalog, BTreeMap<String, String>) {
+        let st = crate::ext::state(&crate::tool::FsHome(self.home.clone()));
+        let mut origins = BTreeMap::new();
+        let mut tools = Vec::new();
+        // The project layer only tightens: it carries the `"*"` and `model = false` limits, so
+        // no exposure rule of the person's can lift them.
+        let mut limits = Vec::new();
+        for (t, ext) in reg.tools() {
+            let unit = crate::ext::unit_of(t.group(), ext);
+            let Some(star) = member(role, unit) else {
+                continue;
+            };
+            if !active.contains(unit) {
+                continue;
+            }
+            let s = t.spec();
+            let limit = if !shown.contains(unit) {
+                Some(log10_proto::Exposure::Hidden)
+            } else {
+                star.then_some(log10_proto::Exposure::Deferred)
+            };
+            if let Some(exposure) = limit {
+                limits.push(log10_proto::ExposureRule {
+                    pattern: s.name.clone(),
+                    exposure,
+                });
+            }
+            origins.insert(s.name.clone(), self.origin(unit, ext, t.group(), &st));
+            tools.push(catalog::Tool {
+                name: s.name.clone(),
+                group: t.group().unwrap_or(ext).to_owned(),
+                description: s.summary.clone(),
+                schema: serde_json::from_str(&s.schema.0)
+                    .unwrap_or_else(|_| serde_json::json!({"type": "object"})),
+                exposure: t.exposure(),
             });
-        let groups = self
-            .registry
+        }
+        let groups = reg
             .extensions()
             .iter()
-            .filter(|x| mine(x.id()))
+            .filter(|x| {
+                x.units()
+                    .iter()
+                    .any(|u| member(role, &u.id).is_some() && shown.contains(&u.id))
+            })
             .flat_map(|x| x.groups());
         let s = catalog::Settings {
             direct_budget: 0,
-            user: self
-                .role_data(role)
+            user: role
                 .exposure
-                .into_iter()
-                .chain(eff.home.exposure.iter().cloned())
+                .iter()
+                .chain(&eff.home.exposure)
+                .cloned()
                 .collect(),
-            project: eff.project.exposure.clone(),
+            project: eff.project.exposure.iter().cloned().chain(limits).collect(),
             ..catalog::Settings::default()
         };
-        Catalog::new(groups, tools.collect(), &s)
+        (Catalog::new(groups, tools, &s), origins)
     }
 
-    /// [`Host::catalog`] as the session's cache: the same settings and role decide the same list,
-    /// so the schema parses and exposure tables run only when `refresh` swapped the settings.
-    fn catalog_of(&self, live: &Live, role: &RoleName) -> Rc<Catalog> {
-        if let Some(c) = live.catalog.borrow().as_ref() {
-            return Rc::clone(c);
+    /// Where a tool comes from (never shown to the model): the extension and group of a
+    /// built-in unit; an installed unit's id and the id made when it was installed, so a unit
+    /// removed and installed again under the same id is another origin.
+    fn origin(&self, unit: &str, ext: &str, group: Option<&str>, st: &crate::ext::State) -> String {
+        if self.units.borrow().iter().any(|m| m.id == unit) {
+            return format!("{ext}/{}", group.unwrap_or(ext));
         }
-        let c = Rc::new(self.catalog(&live.effective.borrow(), role));
-        *live.catalog.borrow_mut() = Some(Rc::clone(&c));
-        c
+        let install = st
+            .get(unit)
+            .and_then(|r| r.install.as_deref())
+            .unwrap_or("");
+        format!("unit:{unit}:{install}")
+    }
+
+    /// The tool `name` of the session's recorded list, if the registry still has it with the
+    /// definition and origin recorded; else why not (removed, installed again, changed).
+    fn check(&self, live: &Live, name: &str) -> Result<Rc<dyn Tool>, String> {
+        let Some((t, ext)) = live.registry.entry(name) else {
+            return Err(format!(
+                "`{name}` is no longer available: it was removed after this session started. A new session shows the current tools."
+            ));
+        };
+        let unit = crate::ext::unit_of(t.group(), ext);
+        let builtin = self.units.borrow().iter().any(|m| m.id == unit);
+        let st = if builtin {
+            crate::ext::State::default()
+        } else {
+            crate::ext::state(&crate::tool::FsHome(self.home.clone()))
+        };
+        if !builtin && st.get(unit).is_some_and(|r| r.removing) {
+            return Err(format!(
+                "the extension `{unit}` that brought `{name}` is being removed"
+            ));
+        }
+        if live.origins.get(name) != Some(&self.origin(unit, ext, t.group(), &st)) {
+            return Err(if !builtin && !st.contains_key(unit) {
+                format!("the extension `{unit}` that brought `{name}` was removed")
+            } else {
+                format!(
+                    "`{name}` now comes from another installation of `{unit}`; a new session uses it"
+                )
+            });
+        }
+        let s = t.spec();
+        if !live.catalog.same(name, &s.summary, &s.schema.0) {
+            return Err(format!(
+                "`{name}` changed since this session started; a new session uses the new version"
+            ));
+        }
+        Ok(Rc::clone(t))
     }
 
     /// The request the log projects to under the session's role and settings.
-    fn request(&self, live: &Live, c: &Config) -> Request {
+    fn request(&self, live: &Live) -> Request {
         let len = live.entries.borrow().len();
         if let Some((at, req)) = live.request.borrow_mut().take()
             && at == len
@@ -1401,7 +1907,7 @@ impl<S: Store, M: Model> Host<S, M> {
         let system = live.effective.borrow().system.clone();
         let cfg = Cfg {
             system,
-            tools: self.catalog_of(live, &c.role).declared().to_vec(),
+            tools: live.catalog.declared().to_vec(),
         };
         let mut req = project(&live.entries.borrow(), &cfg);
         if self.min_reasoning {
@@ -1554,7 +2060,7 @@ impl<S: Store, M: Model> Host<S, M> {
         lowered: bool,
     ) -> Result<Option<(Vec<Call>, bool, bool)>, Error> {
         let c = live.config()?;
-        let mut req = self.request(live, &c);
+        let mut req = self.request(live);
         // The goal goes last, outside the log: it survives a Fold and never moves the prefix.
         if let Some(g) = crate::session::goal(&live.entries.borrow()) {
             req.messages.push(KMessage {
@@ -1604,9 +2110,9 @@ impl<S: Store, M: Model> Host<S, M> {
         if info.window == 0 || live.compact_off.get() {
             return Ok(true);
         }
-        let req = self.request(live, &c);
+        let req = self.request(live);
         self.load(live, &req).await?;
-        let tools_bytes = self.catalog_of(live, &c.role).declared_bytes();
+        let tools_bytes = live.catalog.declared_bytes();
         let bytes = request_bytes(&req, tools_bytes, &live.blobs.borrow()) + extra;
         if bytes.div_ceil(BYTES_PER_TOKEN) < compact_at(info.window, info.tier_boundary) {
             // The next request is this one unless the log changes before the round (mail).
@@ -1623,7 +2129,7 @@ impl<S: Store, M: Model> Host<S, M> {
     /// `false` when cancelled.
     async fn compact(&self, live: &Live, forced: bool) -> Result<bool, Error> {
         let c = live.config()?;
-        let mut req = self.request(live, &c);
+        let mut req = self.request(live);
         if forced {
             Self::drop_older(&mut req);
         }
@@ -1736,7 +2242,8 @@ impl<S: Store, M: Model> Host<S, M> {
     }
 
     /// Resolves a call through the catalog (and its bridge) to the tool it reaches.
-    fn prepare(&self, c: &Call, cat: &Catalog, loaded: &mut Vec<String>) -> Prep {
+    fn prepare(&self, c: &Call, live: &Live, loaded: &mut Vec<String>) -> Prep {
+        let cat = &live.catalog;
         // The decoders pass on arguments that are not JSON only from an answer cut at the
         // output limit (S2): nothing ran; the model is told to send less at once.
         let Ok(args) = serde_json::from_str::<Value>(&c.args.0) else {
@@ -1773,15 +2280,16 @@ impl<S: Store, M: Model> Host<S, M> {
             Ok(x) => x,
             Err(e) => return Prep::Done(Output::error(format!("error: {e}"))),
         };
-        let Some(tool) = self.registry.get(&name) else {
-            return Prep::Done(Output::error(format!("error: unknown tool `{name}`")));
+        let tool = match self.check(live, &name) {
+            Ok(t) => t,
+            Err(why) => return Prep::Done(Output::error(format!("error: {why}"))),
         };
         if tool.spec().callers == log10_proto::Callers::Operator {
             return Prep::Done(denied(format!("denied: only a person may call `{name}`")));
         }
         Prep::Run {
-            tool: Rc::clone(tool),
             touches: tool.touches(&args).into_iter().map(widen).collect(),
+            tool,
             name,
             args,
         }
@@ -1792,15 +2300,13 @@ impl<S: Store, M: Model> Host<S, M> {
     async fn calls(&self, live: &Live, calls: &[Call]) -> Result<bool, Error> {
         let mut end = false;
         let mut shown: Vec<ResultFiles> = Vec::new();
-        let role = live.config()?.role;
-        let cat = self.catalog_of(live, &role);
         let mut loaded: Vec<String> = catalog::loaded(&live.entries.borrow())
             .into_iter()
             .collect();
         let before = loaded.len();
         let preps: Vec<Prep> = calls
             .iter()
-            .map(|c| self.prepare(c, &cat, &mut loaded))
+            .map(|c| self.prepare(c, live, &mut loaded))
             .collect();
         let touches: Vec<Vec<Touch>> = preps
             .iter()
@@ -1938,10 +2444,19 @@ impl<S: Store, M: Model> Host<S, M> {
         }
         rules.sort();
         rules.dedup();
+        let (gate, mandate) = match self.gate_of(live) {
+            Ok(g) => g,
+            Err(why) => return (denied(why), Vec::new()),
+        };
+        let role = live.role_name();
         let cx = Cx {
             session: &live.id,
             cell: live.cell.as_ref(),
             cancel: live.cancel.subscribe(),
+            rules: &gate,
+            mandate: &mandate,
+            labels: live.labels(),
+            role: &role,
         };
         let run = run_tool(
             live.cancelled(),
@@ -2014,10 +2529,6 @@ impl<S: Store, M: Model> Host<S, M> {
         command: impl std::future::Future<Output = Output>,
         done: &mut Vec<(String, Output)>,
     ) -> Output {
-        let Ok(role) = live.config().map(|c| c.role) else {
-            return command.await;
-        };
-        let cat = self.catalog_of(live, &role);
         // A nested call never loads a tool into the model's list, so one snapshot of the loaded
         // names serves every nested call instead of a log rev-scan per call.
         let loaded: Vec<String> = catalog::loaded(&live.entries.borrow())
@@ -2034,10 +2545,9 @@ impl<S: Store, M: Model> Host<S, M> {
                         live.cell.answer(k, e, true);
                         continue;
                     }
-                    let cat = &cat;
                     let mut loaded = loaded.clone();
                     busy.push(async move {
-                        let o = self.nested_call(live, cat, &tool, args, &mut loaded).await;
+                        let o = self.nested_call(live, &tool, args, &mut loaded).await;
                         (k, tool, o)
                     });
                 }
@@ -2056,7 +2566,6 @@ impl<S: Store, M: Model> Host<S, M> {
     async fn nested_call(
         &self,
         live: &Live,
-        cat: &Catalog,
         name: &str,
         args: Value,
         loaded: &mut [String],
@@ -2067,7 +2576,7 @@ impl<S: Store, M: Model> Host<S, M> {
             args: Json(args.to_string()),
         };
         let mut loaded = loaded.to_vec();
-        let (tool, name, args, touches) = match self.prepare(&c, cat, &mut loaded) {
+        let (tool, name, args, touches) = match self.prepare(&c, live, &mut loaded) {
             Prep::Done(o) => return o,
             Prep::Run {
                 tool,
@@ -2133,10 +2642,19 @@ impl<S: Store, M: Model> Host<S, M> {
         }
         live.in_nested.set(live.in_nested.get() + 1);
         let _nest = NestGuard(&live.in_nested);
+        let (gate, mandate) = match self.gate_of(live) {
+            Ok(g) => g,
+            Err(why) => return denied(why),
+        };
+        let role = live.role_name();
         let cx = Cx {
             session: &live.id,
             cell: live.cell.as_ref(),
             cancel: live.cancel.subscribe(),
+            rules: &gate,
+            mandate: &mandate,
+            labels: live.labels(),
+            role: &role,
         };
         let mut out = run_tool(
             live.cancelled(),
@@ -2187,15 +2705,10 @@ impl<S: Store, M: Model> Host<S, M> {
     /// unknown and never re-run (§3.3).
     async fn recover(&self, live: &Live) -> Result<(), Error> {
         let open = recover(&live.entries.borrow(), |c| {
-            self.registry
+            live.registry
                 .get(&c.tool)
                 .is_some_and(|t| t.spec().retryable)
         });
-        let role = live
-            .config()
-            .map(|c| c.role)
-            .unwrap_or(RoleName(String::new()));
-        let cat = self.catalog_of(live, &role);
         for (c, how) in open {
             let (out, rules) = match how {
                 Recovery::Unknown => (
@@ -2208,7 +2721,7 @@ impl<S: Store, M: Model> Host<S, M> {
                     Vec::new(),
                 ),
                 Recovery::Retry => {
-                    let p = self.prepare(&c, &cat, &mut Vec::new());
+                    let p = self.prepare(&c, live, &mut Vec::new());
                     self.exec(live, &c, &p).await
                 }
             };
@@ -2398,21 +2911,13 @@ impl<S: Store, M: Model> Host<S, M> {
         // root's (§3.5: approvals never go up the owner chain).
         let root = self.root_live(live).map_err(|e| e.to_string())?;
         let cfg = root.config().map_err(|e| e.to_string())?;
-        let mut rules = live.effective.borrow().rules();
-        for a in live.answers.borrow().iter() {
-            rules.add_answer(a.clone());
-        }
-        if root.id != live.id {
-            for a in root.answers.borrow().iter() {
-                rules.add_answer(a.clone());
-            }
-        }
+        let mut rules = rules_of(live, &root);
         let call = Call {
             id: CallId(String::new()),
             tool: name.to_owned(),
             args: args_json.clone(),
         };
-        for x in self.registry.extensions() {
+        for x in live.registry.extensions() {
             if let Some(v) = x.vote(touch, &call) {
                 rules.votes.push(Rule {
                     tool: log10_proto::Pattern::Exact(name.to_owned()),
@@ -2460,6 +2965,13 @@ impl<S: Store, M: Model> Host<S, M> {
         self.ask(live, cfg.approver, instance, pending, by, (name, args))
             .await
             .map(|g| (g, used))
+    }
+
+    /// What a call's [`Cx`] carries of its gate: the session's rules and its mandate's rules.
+    fn gate_of(&self, live: &Live) -> Result<(log10_kernel::decide::Rules, Vec<Rule>), String> {
+        let root = self.root_live(live).map_err(|e| e.to_string())?;
+        let mandate = self.mandate_of(live).map_err(|e| e.to_string())?;
+        Ok((rules_of(live, &root), mandate.rules))
     }
 
     async fn ask(

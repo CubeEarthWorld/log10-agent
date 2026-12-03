@@ -309,7 +309,9 @@ module LemmasCore
     | Some p -> match b with None -> false | Some q -> subset q p end
     end
 
-  goal roles_le_refl: forall a: option (list int). roles_le a a
+  let lemma roles_le_refl (a: option (list int))
+    ensures { roles_le a a }
+  = match a with None -> () | Some _ -> () end
 
 
   let rec lemma max_spec_ge (l: list rule) (m: list int)

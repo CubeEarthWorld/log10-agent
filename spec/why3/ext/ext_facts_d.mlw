@@ -1,0 +1,42 @@
+(* The lemmas about act / needs, about refusing an approve on a name clash and about calling a tool: kept in a small module with a small
+   context, because the provers lose them in a big one. *)
+
+module ExtFactsD
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+
+  lemma act_cons: forall s g x u. act s (Cons x g) u <-> (base_active s u /\ (forall n. mem n (adecl s u).d_needs -> act s g n))
+  lemma active_def: forall s u. active s u <-> act s (Cons 0 (Cons 0 (Cons 0 (Cons 0 Nil)))) u
+  lemma act_nil_any: forall s u g x. (adecl s u).d_needs = Nil -> (act s (Cons x g) u <-> base_active s u)
+  lemma act_nil: forall s u. (adecl s u).d_needs = Nil -> (active s u <-> base_active s u)
+  lemma act0: forall s u. not (act s Nil u)
+  lemma act_step1: forall s u v g x. (adecl s u).d_needs = Cons v Nil -> (act s (Cons x g) u <-> (base_active s u /\ act s g v))
+  lemma act_one: forall s u n. (adecl s u).d_needs = Cons n Nil -> (adecl s n).d_needs = Nil ->
+    (active s u <-> (base_active s u /\ base_active s n))
+  lemma call_front_done: forall s i u n. (s.sess[i]).live -> (s.units[u]).present -> (s.units[u]).epoch = (s.sess[i]).sep[u] ->
+    ((s.units[u]).builtin \/ ver_ok s u (aid (s.sess[i]).sapr[u])) ->
+    (s.units[u]).epoch = (s.sess[i]).saep[u] -> (s.sess[i]).sarr[u][n] <> None -> find (utools_v s u (aid (s.sess[i]).sapr[u])) n <> None ->
+    (tool_of (find (utools_v s u (aid (s.sess[i]).sapr[u])) n)).tdef = (tool_of (s.sess[i]).sarr[u][n]).tdef -> op_call s Front i u n = Done s
+  lemma call_front_changed: forall s i u n. (s.sess[i]).live -> (s.units[u]).present -> (s.units[u]).epoch = (s.sess[i]).sep[u] ->
+    (s.sess[i]).sarr[u][n] <> None -> (find (utools_v s u (aid (s.sess[i]).sapr[u])) n = None \/
+    (tool_of (find (utools_v s u (aid (s.sess[i]).sapr[u])) n)).tdef <> (tool_of (s.sess[i]).sarr[u][n]).tdef) -> op_call s Front i u n = Refused Tab
+  lemma cyc2_a: forall s u v. (adecl s u).d_needs = Cons v Nil -> (adecl s v).d_needs = Cons u Nil -> not (active s u)
+  lemma cyc2_b: forall s u v. (adecl s u).d_needs = Cons v Nil -> (adecl s v).d_needs = Cons u Nil -> not (active s v)
+  lemma call_tampered: forall s a i u n. (s.sess[i]).live -> (s.units[u]).present -> (s.units[u]).epoch = (s.sess[i]).sep[u] ->
+    not (s.units[u]).builtin -> not (ver_ok s u (aid (s.sess[i]).sapr[u])) -> op_call s a i u n = Refused Tab
+  lemma sclash_intro: forall s self d v. d.d_srv >= 0 -> v <> self -> other_t s v -> (adecl s v).d_srv = d.d_srv -> sclash s self d
+  lemma clash_apr_srv: forall s self d. sclash s self d -> clash_apr s self d
+  lemma approve_refused_by_clash: forall s id h. (s.units[id]).present -> not (s.units[id]).builtin ->
+    h = (s.units[id]).newest -> (s.fl[id][h]).vin -> (s.fl[id][h]).vdisk = h -> clash_apr s id (s.fl[id][h]).vdecl ->
+    step s Person (Approve id h) = Refused Tab
+  lemma approve_srv_refused: forall s id h v. (s.units[id]).present -> not (s.units[id]).builtin ->
+    h = (s.units[id]).newest -> (s.fl[id][h]).vin -> (s.fl[id][h]).vdisk = h -> v <> id -> other_t s v ->
+    (s.fl[id][h]).vdecl.d_srv >= 0 -> (adecl s v).d_srv = (s.fl[id][h]).vdecl.d_srv ->
+    step s Person (Approve id h) = Refused Tab
+end

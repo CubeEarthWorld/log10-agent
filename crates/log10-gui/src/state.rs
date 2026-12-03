@@ -19,6 +19,13 @@ pub(crate) struct GuiState {
     pub window: Option<Place>,
     #[serde(default)]
     pub page: Option<String>,
+    /// Folders the person picked in the OS dialog: the page may see inside them. The shell
+    /// alone writes this (the page's part is `page`).
+    #[serde(default)]
+    pub roots: Vec<String>,
+    /// The workspaces of the stored sessions, as last listed (not saved).
+    #[serde(skip)]
+    pub seen: Vec<String>,
 }
 
 pub(crate) fn path(home: &Path) -> std::path::PathBuf {
@@ -89,6 +96,8 @@ mod tests {
                 maximized: false,
             }),
             page: Some(r#"{"drafts":{"g1":"下書き"}}"#.into()),
+            roots: vec!["C:/picked".into()],
+            seen: Vec::new(),
         };
         save(&p, &s).unwrap();
         assert_eq!(load(&p), s);

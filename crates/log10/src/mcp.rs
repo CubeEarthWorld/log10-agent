@@ -17,33 +17,6 @@ pub(crate) struct CellPlatform {
     pub session: String,
 }
 
-/// `p` without the `\\?\` prefix that `canonicalize` adds on Windows.
-fn plain(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
-}
-
-fn find(command: &str) -> Option<PathBuf> {
-    let p = Path::new(command);
-    if p.is_absolute() || p.components().count() > 1 {
-        return p.canonicalize().ok();
-    }
-    let exts: Vec<String> = if cfg!(windows) {
-        std::env::var("PATHEXT")
-            .unwrap_or(".EXE;.CMD;.BAT;.COM".into())
-            .split(';')
-            .map(str::to_owned)
-            .collect()
-    } else {
-        vec![String::new()]
-    };
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .flat_map(|d| exts.iter().map(move |e| d.join(format!("{command}{e}"))))
-        .find(|c| c.is_file())
-        .and_then(|c| c.canonicalize().ok())
-}
-
 impl CellPlatform {
     /// For a process that serves many sessions (the resident Host, the TUI, `ext`): an OS cell
     /// when `workspace` is trusted and the platform has one, otherwise no cell, and then no MCP
@@ -68,11 +41,7 @@ impl CellPlatform {
 
 impl Platform for CellPlatform {
     fn resolve(&self, command: &str) -> Option<(String, String)> {
-        let found = find(command)?;
-        let hash = blake3::hash(&std::fs::read(&found).ok()?)
-            .to_hex()
-            .to_string();
-        Some((plain(&found), hash))
+        log10_ext::mcp::resolve(command)
     }
 
     fn spawn(

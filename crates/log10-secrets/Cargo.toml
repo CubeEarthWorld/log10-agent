@@ -1,0 +1,33 @@
+[package]
+name = "log10-secrets"
+version = "0.1.0"
+description = "log10's default Secrets: the OS credential store (keyring-core), and the move of home/keys into it"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+log10-host = { path = "../log10-host" }
+futures-util = { workspace = true }
+blake3 = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+# Pure Rust on every OS (spec/v2/prototypes/secrets.md §1).
+keyring-core = "1.1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1.0.1", features = ["rt-async-io-crypto-rust"] }
+linux-keyutils-keyring-store = "1.0.0"
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

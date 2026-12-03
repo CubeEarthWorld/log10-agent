@@ -1,0 +1,519 @@
+(* Proof scaffolding for canon.mlw (N2, N3): lowercase and colon splits, `cell`, `net`, `web`,
+   the wildcard replacement. *)
+
+(* ---- lowercase, the first colon, and cell ---- *)
+module LemmasKNorm1
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use name.Name
+  use canon.Canon
+
+  let rec lemma lower_idem (x: list int) : unit
+    variant { x }
+    ensures { lower (lower x) = lower x }
+  = match x with Nil -> () | Cons _ r -> lower_idem r end
+
+  let rec lemma lower_colon (x: list int) : unit
+    variant { x }
+    ensures { mem colon (lower x) <-> mem colon x }
+  = match x with Nil -> () | Cons _ r -> lower_colon r end
+
+  let rec lemma before_colon_none (t: list int) : unit
+    variant { t }
+    ensures { not (mem colon (before_colon t)) }
+  = match t with Nil -> () | Cons _ r -> before_colon_none r end
+
+  let rec lemma colon_split (ns x: list int) : unit
+    variant { ns }
+    requires { not (mem colon ns) }
+    ensures { mem colon (ns ++ Cons colon x) /\ before_colon (ns ++ Cons colon x) = ns
+      /\ after_colon (ns ++ Cons colon x) = x }
+  = match ns with Nil -> () | Cons _ r -> colon_split r x end
+
+  (* ---- cell ---- *)
+
+  predicate nosep (s: list int) = not (mem slash s) /\ not (mem 92 s)
+
+  let rec lemma segs_app (s y cur: list int) : unit
+    variant { s }
+    requires { nosep s }
+    ensures { segs_go cur (s ++ y) = segs_go (cur ++ s) y }
+  = match s with Nil -> () | Cons c r -> segs_app r y (cur ++ Cons c Nil) end
+
+  let rec lemma segs_nosep (x cur: list int) : unit
+    variant { x }
+    requires { nosep cur }
+    ensures { forall s. mem s (segs_go cur x) -> nosep s }
+  = match x with
+    | Nil -> ()
+    | Cons c r -> if c = slash || c = 92 then segs_nosep r Nil else segs_nosep r (cur ++ Cons c Nil)
+    end
+
+  predicate all_nosep (m: list (list int)) =
+    match m with Nil -> true | Cons s r -> nosep s /\ all_nosep r end
+
+  predicate all_keep (m: list (list int)) =
+    match m with Nil -> true | Cons s r -> keep s /\ all_keep r end
+
+  let rec lemma segs_join (m: list (list int)) : unit
+    variant { m }
+    requires { all_nosep m /\ all_keep m }
+    ensures { segs_go Nil (join_slash m) = (match m with Nil -> Cons Nil Nil | _ -> m end) }
+  = match m with
+    | Nil -> ()
+    | Cons s Nil -> segs_app s Nil Nil
+    | Cons s r -> segs_app s (Cons slash (join_slash r)) Nil; segs_join r
+    end
+
+  let rec lemma keep_same (l: list (list int)) : unit
+    variant { l }
+    requires { all_keep l }
+    ensures { keep_segs l = l }
+  = match l with Nil -> () | Cons _ r -> keep_same r end
+
+  (* a joined list of whole segments is a fixpoint of `cell_core` *)
+  let lemma cell_core_join (m: list (list int)) : unit
+    requires { all_nosep m /\ all_keep m }
+    ensures { cell_core (join_slash m) = join_slash m }
+  = segs_join m; keep_same m
+
+  let rec lemma keep_segs_props (m: list (list int)) : unit
+    variant { m }
+    requires { all_nosep m }
+    ensures { all_nosep (keep_segs m) /\ all_keep (keep_segs m) }
+  = match m with Nil -> () | Cons _ r -> keep_segs_props r end
+
+  let rec lemma segs_all_nosep (x cur: list int) : unit
+    variant { x }
+    requires { nosep cur }
+    ensures { all_nosep (segs_go cur x) }
+  = match x with
+    | Nil -> ()
+    | Cons c r -> if c = slash || c = 92 then segs_all_nosep r Nil else segs_all_nosep r (cur ++ Cons c Nil)
+    end
+
+  let lemma cell_core_idem (x: list int) : unit
+    ensures { cell_core (cell_core x) = cell_core x }
+  = segs_all_nosep x Nil;
+    keep_segs_props (segs_go Nil x);
+    cell_core_join (keep_segs (segs_go Nil x))
+
+end
+
+(* ---- cell on Windows, host, net, web, canonical_target ---- *)
+module LemmasKNorm2
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use name.Name
+  use canon.Canon
+  use LemmasKNorm1
+  use lemmas_k_name.LemmasKName
+  use lemmas_k_name.LemmasKHost
+
+  (* what `str::to_lowercase` must satisfy for the Windows `cell`: it acts per segment,
+     is idempotent, and keeps separators, emptiness and the "." segment (hypothesis of the
+     goal, never an axiom) *)
+  predicate lw_ok =
+    (forall x. lw (lw x) = lw x)
+    /\ (forall a b. nosep a -> lw (a ++ Cons slash b) = lw a ++ Cons slash (lw b))
+    /\ (forall s. nosep s -> nosep (lw s))
+    /\ (forall s. lw s = Nil <-> s = Nil)
+    /\ (forall s. lw s = Cons dot Nil <-> s = Cons dot Nil)
+
+  function map_lw (m: list (list int)) : list (list int) =
+    match m with Nil -> Nil | Cons s r -> Cons (lw s) (map_lw r) end
+
+  let rec lemma lw_join (m: list (list int)) : unit
+    variant { m }
+    requires { lw_ok /\ all_nosep m }
+    ensures { lw (join_slash m) = join_slash (map_lw m) }
+  = match m with
+    | Nil -> ()
+    | Cons _ Nil -> ()
+    | Cons _ r -> lw_join r
+    end
+
+  let rec lemma map_lw_props (m: list (list int)) : unit
+    variant { m }
+    requires { lw_ok /\ all_nosep m /\ all_keep m }
+    ensures { all_nosep (map_lw m) /\ all_keep (map_lw m) }
+  = match m with Nil -> () | Cons _ r -> map_lw_props r end
+
+  let lemma cell_fix (win: bool) (x: list int) : unit
+    requires { win = True -> lw_ok }
+    ensures { cell win (cell win x) = cell win x }
+  = cell_core_idem x;
+    match win with
+    | False -> ()
+    | True ->
+      let l = keep_segs (segs_go Nil x) in
+      segs_all_nosep x Nil;
+      keep_segs_props (segs_go Nil x);
+      lw_join l;
+      map_lw_props l;
+      cell_core_join (map_lw l)
+    end
+
+  (* ---- host, net ---- *)
+
+  (* a host as `net` and `web` leave it: none of / @ ? #, and no port suffix *)
+  predicate plain (s: list int) =
+    not (mem slash s \/ mem 64 s \/ mem 63 s \/ mem 35 s) /\ not (port_suffix s)
+
+  predicate host_idem = forall h x. host h = Some x -> host x = Some x
+
+  predicate ip_plain = forall h s. host_parse h = HIp s -> plain s
+
+  predicate u16_ok =
+    (forall n. 0 <= n /\ n <= 65535 -> port_str n <> Nil /\ all_digits (port_str n)
+      /\ parse_u16 (port_str n) = Some n)
+    /\ (forall p n. parse_u16 p = Some n -> 0 <= n /\ n <= 65535)
+
+  let lemma domain_plain (d: list int) : unit
+    requires { labels_ok d }
+    ensures { plain d }
+  = labels_chars d False;
+    labels_ok_props d
+
+  let lemma host_plain (h: list int) (x: list int) : unit
+    requires { ip_plain /\ host h = Some x }
+    ensures { plain x }
+  = match host_parse h with
+    | HFail -> ()
+    | HIp _ -> ()
+    | HDomain d -> domain_plain (strip_dot1 d)
+    end
+
+  let lemma net_fix (rest x: list int) : unit
+    requires { host_idem /\ ip_plain /\ u16_ok /\ net rest = Some x }
+    ensures { net x = Some x }
+  = if port_suffix rest then
+      (match parse_u16 (after_last_colon rest) with
+       | None -> ()
+       | Some pv ->
+         (match host (before_last_colon rest) with
+          | None -> ()
+          | Some h ->
+            host_plain (before_last_colon rest) h;
+            let ps = port_str pv in
+            all_digits_mem ps;
+            last_colon_app h ps;
+            assert { x = h ++ Cons colon ps };
+            assert { not (mem slash x \/ mem 64 x \/ mem 63 x \/ mem 35 x) };
+            assert { port_suffix x /\ after_last_colon x = ps /\ before_last_colon x = h };
+            assert { host h = Some h };
+            assert { net x = Some x }
+          end)
+       end)
+    else
+      (match host rest with
+       | None -> ()
+       | Some h ->
+         host_plain rest h;
+         assert { x = h };
+         assert { host x = Some x }
+       end)
+
+  (* ---- web ---- *)
+
+  predicate url_idem_at (rest: list int) (u: urlv) (hs h: list int) =
+    url_parse rest = Some u -> not (url_refused u) ->
+      url_host_str u = Some hs -> host hs = Some h ->
+      exists u2. url_parse (web_render u h) = Some u2 /\ not (url_refused u2)
+        /\ (exists hs2. url_host_str u2 = Some hs2 /\ host hs2 = Some h)
+        /\ url_port u2 = url_port u /\ url_scheme u2 = url_scheme u
+        /\ url_path u2 = url_path u
+
+  predicate url_idem = forall rest u hs h. url_idem_at rest u hs h
+
+  let lemma url_idem_inst (rest: list int) (u: urlv) (hs h: list int) : unit
+    requires { url_idem }
+    ensures { url_idem_at rest u hs h }
+  = ()
+
+  let lemma web_some (rest x: list int) : unit
+    requires { web rest = Some x }
+    ensures { exists u hs h. url_parse rest = Some u /\ not (url_refused u)
+      /\ url_host_str u = Some hs /\ host hs = Some h /\ x = web_render u h }
+  = match url_parse rest with
+    | None -> ()
+    | Some u -> (match url_host_str u with
+      | None -> ()
+      | Some hs -> (match host hs with None -> () | Some _ -> () end)
+      end)
+    end
+
+  let lemma web_idem_apply (rest: list int) (u: urlv) (hs h: list int) : unit
+    requires { url_idem_at rest u hs h /\ url_parse rest = Some u /\ not (url_refused u) }
+    requires { url_host_str u = Some hs /\ host hs = Some h }
+    ensures { web (web_render u h) = Some (web_render u h) }
+  = match url_parse (web_render u h) with
+    | None -> ()
+    | Some u2 ->
+      (match url_host_str u2 with
+       | None -> ()
+       | Some hs2 -> assert { host hs2 = Some h /\ web_render u2 h = web_render u h }
+       end)
+    end
+
+  let lemma web_fix (rest x: list int) : unit
+    requires { url_idem /\ web rest = Some x }
+    ensures { web x = Some x }
+  = match url_parse rest with
+    | None -> ()
+    | Some u -> (match url_host_str u with
+      | None -> ()
+      | Some hs -> (match host hs with
+        | None -> ()
+        | Some h -> url_idem_inst rest u hs h; web_idem_apply rest u hs h
+        end)
+      end)
+    end
+
+  (* ---- canonical_target ---- *)
+
+  predicate is_cell (ns: list int) = ns = ns_cell
+  predicate is_net (ns: list int) = ns = ns_net
+  predicate is_web (ns: list int) = ns = ns_web
+
+  let lemma canonical_target_fixpoint (win: bool) (t c: list int) : unit
+    requires { win = True -> lw_ok }
+    requires { host_idem /\ ip_plain /\ u16_ok /\ url_idem }
+    requires { canonical_target win t = Some c }
+    ensures { canonical_target win c = Some c }
+  = if mem colon t then begin
+      let ns = lower (before_colon t) in
+      let rest = after_colon t in
+      before_colon_none t;
+      lower_colon (before_colon t);
+      lower_idem (before_colon t);
+      if is_cell ns then (cell_fix win rest; colon_split ns (cell win rest))
+      else if is_net ns then
+        (match net rest with
+         | None -> ()
+         | Some x -> net_fix rest x; colon_split ns x
+         end)
+      else if is_web ns then
+        (match web rest with
+         | None -> ()
+         | Some x -> web_fix rest x; colon_split ns x
+         end)
+      else colon_split ns rest
+    end
+
+end
+
+(* ---- N3 and N7: the wildcard mark ---- *)
+module LemmasKNorm3
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use name.Name
+  use canon.Canon
+  use lemmas_k_name.LemmasKName
+
+  let rec lemma count_nonneg (m x: list int) : unit
+    variant { x }
+    ensures { count_sub m x >= 0 }
+  = match x with Nil -> () | Cons _ r -> count_nonneg m r end
+
+  (* the mark occurs in a ++ mark ++ b *)
+  let rec lemma count_ge1 (m x y: list int) : unit
+    variant { x }
+    requires { m <> Nil }
+    ensures { count_sub m (x ++ (m ++ y)) >= 1 }
+  = match x with
+    | Nil -> strip_prefix_intro m y; count_nonneg m y
+    | Cons _ r -> count_ge1 m r y
+    end
+
+  (* a mark that occurs exactly once is the one replaced *)
+  let rec lemma replace_unique (m a b rep: list int) : unit
+    variant { a }
+    requires { m <> Nil /\ count_sub m (a ++ (m ++ b)) = 1 }
+    ensures { replace_first m (a ++ (m ++ b)) rep = a ++ (rep ++ b) }
+  = match a with
+    | Nil -> strip_prefix_intro m b
+    | Cons _ r -> count_ge1 m r b; replace_unique m r b rep
+    end
+
+  (* where the first occurrence of m is *)
+  function pre_of (m x: list int) : list int =
+    match x with
+    | Nil -> Nil
+    | Cons h r -> (match strip_prefix m x with Some _ -> Nil | None -> Cons h (pre_of m r) end)
+    end
+
+  function post_of (m x: list int) : list int =
+    match x with
+    | Nil -> Nil
+    | Cons _ r -> (match strip_prefix m x with Some t -> t | None -> post_of m r end)
+    end
+
+  let rec lemma occurs_decomp (m x: list int) : unit
+    variant { x }
+    requires { count_sub m x >= 1 }
+    ensures { x = pre_of m x ++ (m ++ post_of m x) }
+  = match x with
+    | Nil -> ()
+    | Cons _ r ->
+      (match strip_prefix m x with
+       | Some t -> strip_prefix_elim m x t
+       | None -> count_nonneg m r; occurs_decomp m r
+       end)
+    end
+
+  let lemma mark_nonempty (n: int) : unit
+    ensures { mark_k n <> Nil }
+  = ()
+
+  let rec lemma zeros_snoc (n: int) : unit
+    variant { n }
+    requires { n >= 0 }
+    ensures { zeros_k (n + 1) = zeros_k n ++ Cons 48 Nil }
+  = if n > 0 then zeros_snoc (n - 1)
+
+  let lemma mark_succ (n: int) : unit
+    requires { n >= 0 }
+    ensures { mark_k (n + 1) = mark_k n ++ Cons 48 Nil }
+  = zeros_snoc n
+
+  (* a head without `*.` followed by `*.` : the split is where it was put *)
+  let rec lemma star_app (a cd: list int) : unit
+    variant { a }
+    requires { not (has_star a) }
+    ensures { has_star (a ++ Cons star (Cons dot cd))
+      /\ star_head (a ++ Cons star (Cons dot cd)) = a
+      /\ star_dom (a ++ Cons star (Cons dot cd)) = cd }
+  = match a with Nil -> () | Cons _ r -> star_app r cd end
+
+  let lemma under_refl (p: list int) : unit
+    ensures { under p p }
+  = strip_prefix_intro p Nil
+
+  predicate eq_l (a b: list int) = a = b
+
+  (* the search ends on a size n at which starred(n) = starred(n + 1) = Some c *)
+  let rec lemma cw_witness (win: bool) (p: list int) (ns: list int) (c: list int) : unit
+    variant { ns }
+    requires { cw_list win p ns = Some c }
+    ensures { exists n. starred win p n = Some c /\ starred win p (n + 1) = Some c }
+  = match ns with
+    | Nil -> ()
+    | Cons n r -> (match starred win p n with
+      | None -> cw_witness win p r c
+      | Some c0 -> (match starred win p (n + 1) with
+        | None -> cw_witness win p r c
+        | Some c1 -> if eq_l c0 c1 then (assert { starred win p n = Some c /\ starred win p (n + 1) = Some c }) else cw_witness win p r c
+        end)
+      end)
+    end
+
+  let lemma canonical_wildcard_witness (win: bool) (p c: list int) : unit
+    requires { canonical_wildcard win p = Some c }
+    ensures { exists n. starred win p n = Some c /\ starred win p (n + 1) = Some c }
+  = if has_star p then cw_witness win p (nums 0 (length p)) c
+
+  let lemma starred_unfold (win: bool) (p: list int) (n: int) (c x: list int) : unit
+    requires { starred win p n = Some c }
+    requires { canonical_target win (star_head p ++ (mark_k n ++ Cons dot (star_dom p))) = Some x }
+    ensures { count_sub (mark_k n) x = 1 /\ c = replace_first (mark_k n) x (Cons star Nil) }
+  = ()
+
+  (* N3 for the mark of size n *)
+  let lemma n3_covers (win: bool) (p l c t a cd: list int) (n: int) : unit
+    requires { has_star p /\ labels_ok l }
+    requires { starred win p n = Some c }
+    requires { canonical_target win (star_head p ++ (mark_k n ++ Cons dot (star_dom p)))
+      = Some (a ++ (mark_k n ++ Cons dot cd)) }
+    requires { not (has_star a) }
+    requires { forall l' t'. labels_ok l' ->
+      canonical_target win (star_head p ++ (l' ++ Cons dot (star_dom p))) = Some t' ->
+      t' = a ++ (l' ++ Cons dot cd) }
+    requires { canonical_target win (star_head p ++ (l ++ Cons dot (star_dom p))) = Some t }
+    ensures { covers c t }
+  = mark_nonempty n;
+    starred_unfold win p n c (a ++ (mark_k n ++ Cons dot cd));
+    replace_unique (mark_k n) a (Cons dot cd) (Cons star Nil);
+    star_app a cd;
+    slash_split cd;
+    before_slash_nos cd;
+    under_refl (after_slash cd);
+    if not (mem slash cd) then slash_none cd;
+    assert { c = a ++ Cons star (Cons dot cd) };
+    assert { t = a ++ (l ++ Cons dot cd) };
+    assert { star_head c = a /\ star_dom c = cd };
+    assert { before_slash cd ++ tail_of cd = cd };
+    assert { dpath_ok cd (after_slash (tail_of cd)) };
+    wild_if c t l (tail_of cd)
+
+
+  (* the mark carried at (a, b): the star goes there *)
+  let lemma n7_shared (win: bool) (p c x: list int) (n: int) (a b: list int) : unit
+    requires { starred win p n = Some c }
+    requires { canonical_target win (star_head p ++ (mark_k n ++ Cons dot (star_dom p))) = Some x }
+    requires { x = a ++ (mark_k n ++ b) }
+    ensures { c = a ++ (Cons star Nil ++ b) }
+  = mark_nonempty n; starred_unfold win p n c x;
+    replace_unique (mark_k n) a b (Cons star Nil)
+
+  (* the same text for two sizes of mark cannot give the same starred text *)
+  let lemma n7_same_text (win: bool) (p c x: list int) (n: int) : unit
+    requires { n >= 0 }
+    requires { starred win p n = Some c /\ starred win p (n + 1) = Some c }
+    requires { canonical_target win (star_head p ++ (mark_k n ++ Cons dot (star_dom p))) = Some x }
+    requires { canonical_target win (star_head p ++ (mark_k (n + 1) ++ Cons dot (star_dom p)))
+      = Some x }
+    ensures { false }
+  = mark_nonempty n;
+    mark_nonempty (n + 1);
+    mark_succ n;
+    starred_unfold win p n c x;
+    starred_unfold win p (n + 1) c x;
+    count_nonneg (mark_k (n + 1)) x;
+    occurs_decomp (mark_k (n + 1)) x;
+    let a = pre_of (mark_k (n + 1)) x in
+    let b1 = post_of (mark_k (n + 1)) x in
+    replace_unique (mark_k (n + 1)) a b1 (Cons star Nil);
+    assert { x = a ++ (mark_k n ++ Cons 48 b1) };
+    replace_unique (mark_k n) a (Cons 48 b1) (Cons star Nil)
+
+  (* N7: when the search succeeds, the star stands exactly where the written label stood.
+     `x`, `x'` are the foldings with the marks of size n and n + 1; the premise is the one
+     shape the canonicaliser may give them: the same text, or the mark carried at one
+     position `a`, `b` that does not depend on its size. *)
+  (* the shape the canonicaliser may give the foldings with marks of size n and n + 1: the
+     same text, or the mark carried at one position (a, b) that does not depend on its size *)
+  predicate shape_ok (n: int) (x x': list int) =
+    x = x' \/ (exists a b. x = a ++ (mark_k n ++ b) /\ x' = a ++ (mark_k (n + 1) ++ b))
+
+  (* the star of c stands where the mark stood *)
+  predicate star_at_mark (n: int) (c x x': list int) =
+    exists a b. x = a ++ (mark_k n ++ b) /\ x' = a ++ (mark_k (n + 1) ++ b)
+      /\ c = a ++ (Cons star Nil ++ b)
+
+  let lemma n7_core (win: bool) (p c x x': list int) (n: int) : unit
+    requires { n >= 0 }
+    requires { starred win p n = Some c /\ starred win p (n + 1) = Some c }
+    requires { canonical_target win (star_head p ++ (mark_k n ++ Cons dot (star_dom p))) = Some x }
+    requires { canonical_target win (star_head p ++ (mark_k (n + 1) ++ Cons dot (star_dom p)))
+      = Some x' }
+    requires { shape_ok n x x' }
+    ensures { star_at_mark n c x x' }
+  = if eq_l x x' then n7_same_text win p c x n
+
+end

@@ -1,0 +1,77 @@
+(* Facts about who counts as other (unit name, role, server uniqueness) and about inv_fresh under disable and end. *)
+
+module ExtFactsC
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_a.ExtFactsA
+
+  (* ---- uniqueness invariants: operations that change who counts as "other" ---- *)
+  lemma ot_or: forall s u. other_t s u -> other_r s u
+  lemma inst_other_t: forall s id d h u. not (s.units[id]).present -> (other_t (res_install s id d h) u <-> other_t s u)
+  lemma inst_other_r: forall s id d h u. not (s.units[id]).present -> (other_r (res_install s id d h) u <-> other_r s u)
+  lemma inst_adecl: forall s id d h u. not (s.units[id]).present -> other_r s u -> adecl (res_install s id d h) u = adecl s u
+  lemma view_install: forall s id d h. not (s.units[id]).present -> view_eq s (res_install s id d h)
+
+  lemma uniq_t_mono: forall s s'. (forall u. other_t s' u -> other_t s u) -> (forall u. other_t s' u -> adecl s' u = adecl s u) ->
+    inv_uniq_t s -> inv_uniq_t s'
+  lemma uniq_srv_mono: forall s s'. (forall u. other_t s' u -> other_t s u) -> (forall u. other_t s' u -> adecl s' u = adecl s u) ->
+    inv_uniq_srv s -> inv_uniq_srv s'
+  lemma uniq_r_same: forall s s'. (forall u. other_r s' u <-> other_r s u) -> (forall u. other_r s u -> adecl s' u = adecl s u) ->
+    inv_uniq_r s -> inv_uniq_r s'
+  lemma uniq_r_mono: forall s s'. (forall u. other_r s' u -> other_r s u) -> (forall u. other_r s' u -> adecl s' u = adecl s u) ->
+    inv_uniq_r s -> inv_uniq_r s'
+
+  lemma dis_flags: forall s id u. (other_t (res_disable s id) u -> other_t s u) /\ (other_r (res_disable s id) u <-> other_r s u) /\
+    adecl (res_disable s id) u = adecl s u
+  lemma rem_flags: forall s id u. (other_t (res_remove s id) u -> other_t s u) /\ (other_r (res_remove s id) u -> other_r s u) /\
+    (u <> id -> adecl (res_remove s id) u = adecl s u) /\ (other_r (res_remove s id) u -> u <> id)
+  lemma en_flags: forall s id u. (other_t (res_enable s id) u <-> (other_t s u \/ (u = id /\ (s.units[id]).present /\
+    ((s.units[id]).builtin \/ (s.units[id]).approved <> None)))) /\ (other_r (res_enable s id) u <-> other_r s u) /\
+    adecl (res_enable s id) u = adecl s u
+  lemma ap_units: forall s id h u. ((res_approve s id h).units[u]) = (if u = id then { (s.units[id]) with approved = Some h; enabled = true } else s.units[u])
+  lemma ot_def: forall s u. other_t s u <-> ((s.units[u]).present /\ ((s.units[u]).builtin \/ ((s.units[u]).enabled /\ (s.units[u]).approved <> None)))
+  lemma or_def: forall s u. other_r s u <-> ((s.units[u]).present /\ ((s.units[u]).builtin \/ (s.units[u]).approved <> None))
+  lemma ap_approved_some: forall s id h. ((res_approve s id h).units[id]).approved <> None
+  lemma ap_fields: forall s id h. ((res_approve s id h).units[id]).present = (s.units[id]).present /\
+    ((res_approve s id h).units[id]).builtin = (s.units[id]).builtin /\ ((res_approve s id h).units[id]).enabled /\
+    ((res_approve s id h).units[id]).approved = Some h
+  lemma ap_ot_id: forall s id h. not (s.units[id]).builtin -> (s.units[id]).present -> other_t (res_approve s id h) id
+  lemma ap_ot_other: forall s id h u. u <> id -> (other_t (res_approve s id h) u <-> other_t s u)
+  lemma ap_other_t: forall s id h u. not (s.units[id]).builtin -> (s.units[id]).present ->
+    (other_t (res_approve s id h) u <-> (other_t s u \/ u = id))
+  lemma ap_other_r: forall s id h u. not (s.units[id]).builtin -> (s.units[id]).present ->
+    (other_r (res_approve s id h) u <-> (other_r s u \/ u = id))
+  lemma ap_adecl: forall s id h u. not (s.units[id]).builtin -> (adecl (res_approve s id h) u = (if u = id then (s.fl[id][h]).vdecl else adecl s u))
+  lemma ap_flags: forall s id h u. not (s.units[id]).builtin -> (s.units[id]).present ->
+    (other_t (res_approve s id h) u <-> (other_t s u \/ u = id)) /\ (other_r (res_approve s id h) u <-> (other_r s u \/ u = id)) /\
+    adecl (res_approve s id h) u = (if u = id then (s.fl[id][h]).vdecl else adecl s u)
+
+  lemma en_uniq_t: forall s id. inv_uniq_t s -> not (tclash s id (adecl s id)) -> inv_uniq_t (res_enable s id)
+  lemma en_uniq_srv: forall s id. inv_uniq_srv s -> not (sclash s id (adecl s id)) -> inv_uniq_srv (res_enable s id)
+  lemma ap_uniq_t: forall s id h. not (s.units[id]).builtin -> (s.units[id]).present -> inv_uniq_t s ->
+    not (tclash s id (s.fl[id][h]).vdecl) -> inv_uniq_t (res_approve s id h)
+  lemma ap_uniq_r: forall s id h. not (s.units[id]).builtin -> (s.units[id]).present -> inv_uniq_r s ->
+    not (rclash_u s id (s.fl[id][h]).vdecl) -> inv_uniq_r (res_approve s id h)
+  lemma ap_srv_id_vs_other: forall s id h v. not (s.units[id]).builtin -> (s.units[id]).present -> v <> id -> other_t s v ->
+    not (sclash s id (s.fl[id][h]).vdecl) -> (s.fl[id][h]).vdecl.d_srv >= 0 -> (adecl s v).d_srv <> (s.fl[id][h]).vdecl.d_srv
+  let lemma ap_srv_pt (s: st) (id h u v: int) : unit
+    requires { not (s.units[id]).builtin /\ (s.units[id]).present /\ inv_uniq_srv s /\ not (sclash s id (s.fl[id][h]).vdecl) }
+    requires { u <> v /\ other_t (res_approve s id h) u /\ other_t (res_approve s id h) v /\ (adecl (res_approve s id h) u).d_srv >= 0 }
+    ensures { (adecl (res_approve s id h) v).d_srv <> (adecl (res_approve s id h) u).d_srv }
+  = if u = id then (if v <> id then ap_srv_id_vs_other s id h v)
+    else if v = id then (if (s.fl[id][h]).vdecl.d_srv >= 0 then ap_srv_id_vs_other s id h u)
+  lemma ap_uniq_srv: forall s id h. not (s.units[id]).builtin -> (s.units[id]).present -> inv_uniq_srv s ->
+    not (sclash s id (s.fl[id][h]).vdecl) -> inv_uniq_srv (res_approve s id h)
+
+  lemma same_units_fresh: forall s s'. (forall u h. decl_v s' u h = decl_v s u h) -> s'.mcp_live = s.mcp_live -> inv_fresh s -> inv_fresh s'
+  lemma dis_fresh: forall s id. inv_fresh s -> inv_fresh (res_disable s id)
+  lemma end_pre_fresh: forall s i. inv_fresh s -> inv_fresh { s with sess = s.sess[i <- { (s.sess[i]) with live = false }] }
+  lemma end_fresh: forall s i. inv_fresh s -> inv_fresh (res_end s i)
+end

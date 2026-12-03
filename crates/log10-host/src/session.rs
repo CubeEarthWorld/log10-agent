@@ -15,6 +15,9 @@ pub struct Config {
     pub course: Course,
     pub effort: Option<String>,
     pub provider: Option<String>,
+    /// The blobs of the tools array and of the role data the session fixed at its start.
+    pub tools: Option<String>,
+    pub role_data: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,6 +40,8 @@ pub fn config(entries: &[Entry]) -> Option<Config> {
             course,
             effort,
             provider,
+            tools,
+            role_data,
         }) => Some(Config {
             mode: *mode,
             approver: *approver,
@@ -47,6 +52,8 @@ pub fn config(entries: &[Entry]) -> Option<Config> {
             course: *course,
             effort: effort.clone(),
             provider: provider.clone(),
+            tools: tools.clone(),
+            role_data: role_data.clone(),
         }),
         _ => None,
     })

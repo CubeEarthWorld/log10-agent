@@ -34,7 +34,15 @@ impl Editor {
     }
 
     pub fn set(&mut self, s: &str) {
-        self.buf = s.chars().take(CAP).collect();
+        let mut room = CAP;
+        self.buf.clear();
+        for c in s.chars().filter(|c| !c.is_control() || *c == '\n') {
+            if c.len_utf8() > room {
+                break;
+            }
+            room -= c.len_utf8();
+            self.buf.push(c);
+        }
         self.cur = self.buf.len();
         self.rev += 1;
     }
@@ -68,9 +76,11 @@ impl Editor {
             add.push(c);
         }
         let n = add.len();
-        self.buf.splice(self.cur..self.cur, add);
-        self.cur += n;
-        self.rev += 1;
+        if n > 0 {
+            self.buf.splice(self.cur..self.cur, add);
+            self.cur += n;
+            self.rev += 1;
+        }
         s.chars().filter(|c| !c.is_control() || *c == '\n').count() == n
     }
 
@@ -277,5 +287,17 @@ mod tests {
         assert_eq!(e.text().len(), CAP - 1, "whole chars only");
         assert!(!e.insert("あ"), "no room for another");
         assert!(ed("ok").insert("\n"));
+    }
+
+    #[test]
+    fn set_caps_utf8_bytes_and_noop_insert_keeps_rev() {
+        let mut e = Editor::default();
+        e.set(&"あ".repeat(CAP));
+        assert!(e.text().len() <= CAP);
+        let rev = e.rev;
+        assert!(!e.insert("あ"));
+        assert_eq!(e.rev, rev, "no-op insert must not bump rev");
+        assert!(e.insert(""));
+        assert_eq!(e.rev, rev);
     }
 }

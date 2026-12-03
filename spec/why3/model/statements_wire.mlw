@@ -1,0 +1,23 @@
+(* ---- WIRE: the artifact library command (wire.rs `Command::Library`, transport.rs) ---- *)
+module StatementsWire
+
+  use int.Int
+  use list.List
+  use option.Option
+  use wire.Wire
+
+  (* W3: asking for a library writes nothing to any session's log and is answered by one reply
+     and nothing else (the bytes go to the cache, never over the wire) *)
+  goal w3_library_not_logged_one_reply:
+    forall n h ms err. logged (Library n h) = Nil
+      /\ events (Library n h) ms err = Cons (Reply (lib_err n h)) Nil
+
+  (* W3: the cache keeps under a hash only bytes that have that hash *)
+  goal w3_cache_holds_only_the_pinned_bytes:
+    forall h b v. placed h b = Some v -> v = b /\ digest v = h
+
+  (* W3: bytes with another hash are not kept *)
+  goal w3_other_bytes_are_refused:
+    forall h b. digest b <> h -> placed h b = None
+
+end

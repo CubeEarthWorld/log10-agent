@@ -119,12 +119,12 @@ pub fn encode(
         Format::Chat => chat(req, settings, provider, &caps, resolve),
         Format::Responses => responses(req, settings, provider, &caps, resolve),
     };
-    let mut out = Vec::with_capacity(4096);
+    let mut out = Vec::with_capacity((items.len().saturating_mul(256)).max(4096));
     out.push(b'{');
     for (k, v) in head {
         serde_json::to_writer(&mut out, k).ok();
         out.push(b':');
-        serde_json::to_writer(&mut out, &v).ok();
+        write_sorted(&mut out, &v);
         out.push(b',');
     }
     serde_json::to_writer(&mut out, key).ok();
@@ -133,10 +133,69 @@ pub fn encode(
         if i > 0 {
             out.push(b',');
         }
-        serde_json::to_writer(&mut out, m).ok();
+        write_sorted(&mut out, m);
     }
     out.extend(b"]}");
     out
+}
+
+/// Compact JSON with every object's keys sorted: the bytes a request is cached by must not
+/// depend on serde_json's `preserve_order`, which any crate in a build can turn on (genai does).
+/// Without that feature this is exactly `serde_json::to_writer`'s output.
+pub(super) fn write_sorted(out: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Object(m) => {
+            out.push(b'{');
+            let sorted = m.len() <= 1 || {
+                let mut prev: Option<&str> = None;
+                m.keys().all(|k| {
+                    let ok = prev.is_none_or(|p| p <= k.as_str());
+                    prev = Some(k.as_str());
+                    ok
+                })
+            };
+            if sorted {
+                for (i, (k, x)) in m.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut *out, k).ok();
+                    out.push(b':');
+                    write_sorted(out, x);
+                }
+            } else {
+                let mut pairs: Vec<_> = m.iter().collect();
+                pairs.sort_unstable_by_key(|(k, _)| *k);
+                for (i, (k, x)) in pairs.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut *out, k).ok();
+                    out.push(b':');
+                    write_sorted(out, x);
+                }
+            }
+            out.push(b'}');
+        }
+        Value::Array(a) => {
+            out.push(b'[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_sorted(out, x);
+            }
+            out.push(b']');
+        }
+        _ => drop(serde_json::to_writer(&mut *out, v)),
+    }
+}
+
+/// `v` as `write_sorted` writes it.
+pub(super) fn sorted_string(v: &Value) -> String {
+    let mut out = Vec::new();
+    write_sorted(&mut out, v);
+    String::from_utf8(out).unwrap_or_default()
 }
 
 type Parts = (Vec<(&'static str, Value)>, &'static str, Vec<Value>);
@@ -237,7 +296,15 @@ fn references(req: &Request, body: &str) -> Option<Value> {
 fn cache_key(req: &Request) -> String {
     let mut h = blake3::Hasher::new();
     h.update(req.system.as_bytes()).update(&[0]);
-    serde_json::to_writer(&mut h, &req.tools).ok();
+    let mut tools = vec![b'['];
+    for (i, t) in req.tools.iter().enumerate() {
+        if i > 0 {
+            tools.push(b',');
+        }
+        write_sorted(&mut tools, t);
+    }
+    tools.push(b']');
+    h.update(&tools);
     h.finalize().to_hex().chars().take(32).collect()
 }
 
@@ -935,6 +1002,29 @@ mod media_tests {
             "{r}"
         );
         assert!(body(Format::Responses, "application/pdf").contains(r#""type":"input_file""#));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod sorted_tests {
+    use super::*;
+
+    /// The wire and the cache key do not follow the order keys were inserted in, whether or not
+    /// a crate in the build turned on serde_json's `preserve_order` (genai does).
+    #[test]
+    fn keys_are_written_sorted_at_every_depth() {
+        let mut inner = serde_json::Map::new();
+        inner.insert("z".into(), json!(1));
+        inner.insert("a".into(), json!([{"y": 1, "b": 2}]));
+        let mut outer = serde_json::Map::new();
+        outer.insert("q".into(), Value::Object(inner));
+        outer.insert("c".into(), json!("x"));
+        let s = sorted_string(&Value::Object(outer));
+        assert_eq!(s, r#"{"c":"x","q":{"a":[{"b":2,"y":1}],"z":1}}"#);
+        // The same value parsed back is the same JSON.
+        let back: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(sorted_string(&back), s);
     }
 }
 

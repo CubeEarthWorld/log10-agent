@@ -216,6 +216,8 @@ pub fn capability_sid(name: &str) -> io::Result<Sid> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
     Tree,
+    /// Like `Tree`, read and execute only: a folder the cell may read but never change.
+    Read,
     Here,
     Hide,
     Label,
@@ -722,6 +724,7 @@ impl Entry {
     fn line(&self) -> String {
         let s = match self.scope {
             Scope::Tree => "tree".into(),
+            Scope::Read => "read".into(),
             Scope::Here => "here".into(),
             Scope::Hide => format!("hide={}", self.saved),
             Scope::Label => format!("label={}", self.saved),
@@ -740,6 +743,7 @@ pub(crate) fn read_manifest(m: &Path) -> io::Result<Vec<Entry>> {
             let mut f = l.splitn(3, '\t');
             let (scope, saved) = match f.next() {
                 Some("tree") => (Scope::Tree, ""),
+                Some("read") => (Scope::Read, ""),
                 Some("here") => (Scope::Here, ""),
                 Some(k) => match k.strip_prefix("hide=") {
                     Some(s) => (Scope::Hide, s),
@@ -796,7 +800,13 @@ pub(crate) fn grant(
     if !read_manifest(m)?.contains(e) {
         append(m, e)?;
     }
-    set_ace(&e.path, sid, mask, mode, e.scope == Scope::Tree)
+    set_ace(
+        &e.path,
+        sid,
+        mask,
+        mode,
+        matches!(e.scope, Scope::Tree | Scope::Read),
+    )
 }
 
 fn append(m: &Path, e: &Entry) -> io::Result<()> {
@@ -832,8 +842,8 @@ fn undo(e: &Entry) -> io::Result<()> {
         Scope::Hide => restore(e),
         Scope::Label => restore_label(e),
         Scope::Here => revoke_here(e),
-        // Tree entries only ever hold allow ACEs (workspace M, toolchain RX).
-        Scope::Tree => {
+        // Tree entries only ever hold allow ACEs (workspace M, toolchain and read-only RX).
+        Scope::Tree | Scope::Read => {
             Sid::parse(&e.sid).and_then(|sid| set_ace(&e.path, &sid, 0, REVOKE_ACCESS, true))
         }
     };
@@ -1082,10 +1092,16 @@ mod tests {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
         let m = dir.path().join("x.acl");
         assert!(read_manifest(&m).expect("missing is empty").is_empty());
-        let mut e = [Scope::Tree, Scope::Here, Scope::Hide, Scope::Label]
-            .map(|scope| Entry::new(scope, "S-1-15-3-1", r"C:\w s\x".into()));
-        e[2].saved = "D:PAI(A;OICI;FA;;;SY)".into();
-        e[3].saved = "S:(ML;OICI;NW;;;ME)".into();
+        let mut e = [
+            Scope::Tree,
+            Scope::Read,
+            Scope::Here,
+            Scope::Hide,
+            Scope::Label,
+        ]
+        .map(|scope| Entry::new(scope, "S-1-15-3-1", r"C:\w s\x".into()));
+        e[3].saved = "D:PAI(A;OICI;FA;;;SY)".into();
+        e[4].saved = "S:(ML;OICI;NW;;;ME)".into();
         write_manifest(&m, &e).expect("write");
         assert_eq!(read_manifest(&m).expect("read"), e);
         write_manifest(&m, &[]).expect("empty removes");

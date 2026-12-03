@@ -7,9 +7,21 @@ const OVERSCAN: usize = 6;
 
 /// The window of rows `[first, last)` to draw for a scroll position.
 pub(crate) fn window(count: usize, row_h: f64, top: f64, view_h: f64) -> (usize, usize) {
-    let at = |px: f64| (px.max(0.) / row_h) as usize;
+    if count == 0 || !row_h.is_finite() || row_h <= 0. {
+        return (0, 0);
+    }
+    let at = |px: f64| {
+        if !px.is_finite() || px <= 0. {
+            0
+        } else {
+            (px / row_h) as usize
+        }
+    };
     let first = at(top).saturating_sub(OVERSCAN).min(count);
-    let last = (at(top + view_h) + OVERSCAN + 1).min(count);
+    let last = at(top + view_h.max(0.))
+        .saturating_add(OVERSCAN)
+        .saturating_add(1)
+        .min(count);
     (first, last.max(first))
 }
 
@@ -27,8 +39,16 @@ pub(crate) fn VirtualList(
             class: "g-list",
             role: "list",
             onscroll: move |e| {
-                top.set(e.data().scroll_top());
-                view_h.set(f64::from(e.data().client_height()));
+                let next_top = e.data().scroll_top();
+                let next_h = f64::from(e.data().client_height());
+                let cur_win = window(count, row_h, *top.peek(), *view_h.peek());
+                let next_win = window(count, row_h, next_top, next_h);
+                if next_win != cur_win {
+                    top.set(next_top);
+                    if (*view_h.peek() - next_h).abs() > f64::EPSILON {
+                        view_h.set(next_h);
+                    }
+                }
             },
             div { class: "g-rows", height: "{count as f64 * row_h}px",
                 for i in first..last {
@@ -57,5 +77,9 @@ mod tests {
         assert_eq!(window(1000, 28., 1e9, 280.), (1000, 1000));
         assert_eq!(window(0, 28., 0., 280.), (0, 0));
         assert_eq!(window(5, 28., -50., 280.), (0, 5));
+        assert_eq!(window(10, 0., 0., 280.), (0, 0));
+        assert_eq!(window(10, f64::NAN, 0., 280.), (0, 0));
+        assert_eq!(window(10, 28., f64::INFINITY, 280.), (0, 7));
+        assert_eq!(window(10, 28., 1e20, 280.), (10, 10));
     }
 }

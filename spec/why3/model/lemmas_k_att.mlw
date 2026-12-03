@@ -1,0 +1,1130 @@
+(* Proof scaffolding for attention.mlw: the verdict join (A2, A3), the instances inside a card
+   (`add_inst`), and then the queue (`ask_found`, `answer_in`, `withdraw`). *)
+
+(* ---- verdicts ---- *)
+module LemmasKAttV
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use verdict.Verdict
+  use attention.Attention
+
+  let rec lemma mem_inter (y x: list int) (z: int) : unit
+    variant { x }
+    ensures { mem z (inter x y) <-> (mem z x /\ mem z y) }
+  = match x with Nil -> () | Cons _ r -> mem_inter y r z end
+
+  let rec lemma meet_nonempty (x y: list int) : unit
+    variant { x }
+    requires { not (disjoint x y) }
+    ensures { not (inter x y = Nil) }
+  = match x with
+    | Nil -> ()
+    | Cons h r -> if mem h y then () else meet_nonempty r y
+    end
+
+  let lemma dominates_refl (v: verdict) : unit
+    ensures { dominates v v }
+  = match v.v_roles with None -> () | Some _ -> () end
+
+  let lemma dominates_trans (v w h: verdict) : unit
+    requires { dominates v w /\ dominates w h }
+    ensures { dominates v h }
+  = match h.v_roles with
+    | None -> ()
+    | Some _ -> (match w.v_roles with
+      | None -> ()
+      | Some _ -> (match v.v_roles with None -> () | Some _ -> () end)
+      end)
+    end
+
+  let lemma finish_ask_none (d: decision) (fl: bool) : unit
+    requires { d = AskD \/ d = AskHuman }
+    ensures { (finish d None fl).dec = d /\ (finish d None fl).v_roles = None
+      /\ (finish d None fl).flr = fl }
+  = match d with AskD -> () | AskHuman -> () | _ -> () end
+
+  let lemma finish_ask_some (d: decision) (rs: list int) (fl: bool) : unit
+    requires { d = AskD \/ d = AskHuman }
+    requires { rs <> Nil }
+    ensures { (finish d (Some rs) fl).dec = AskHuman /\ (finish d (Some rs) fl).v_roles = Some rs
+      /\ (finish d (Some rs) fl).flr = fl }
+  = match d with AskD -> () | AskHuman -> () | _ -> () end
+
+  let lemma join_dec_asks (x y: decision) : unit
+    requires { x = AskD \/ x = AskHuman }
+    requires { y = AskD \/ y = AskHuman }
+    ensures { decision_join x y = AskD \/ decision_join x y = AskHuman }
+  = ()
+
+  (* A2 and A3 on the verdict: the join of two asking verdicts whose roles are not disjoint
+     asks, is at least as strict as each, keeps the role restrictions of each, and ORs the
+     floors *)
+  let lemma join_ok (a b: verdict) : unit
+    requires { wf_v a /\ wf_v b /\ not (clash a b) }
+    ensures { wf_v (join_verdict a b) /\ dominates (join_verdict a b) a
+      /\ dominates (join_verdict a b) b
+      /\ (join_verdict a b).flr = (a.flr || b.flr)
+      /\ (join_verdict a b).dec <> DenyD }
+  = join_dec_asks a.dec b.dec;
+    let d = decision_join a.dec b.dec in
+    let fl = a.flr || b.flr in
+    match a.v_roles with
+    | Some x -> (match b.v_roles with
+      | Some y -> meet_nonempty x y; finish_ask_some d (inter x y) fl
+      | None -> finish_ask_some d x fl
+      end)
+    | None -> (match b.v_roles with
+      | Some y -> finish_ask_some d y fl
+      | None -> finish_ask_none d fl
+      end)
+    end
+
+  let rec lemma flr_in_snoc (hs: list verdict) (v: verdict) : unit
+    variant { hs }
+    ensures { flr_in (hs ++ Cons v Nil) <-> (flr_in hs \/ v.flr = True) }
+  = match hs with Nil -> () | Cons _ r -> flr_in_snoc r v end
+
+  let lemma new_inst_fields (p: pending) : unit
+    ensures { (new_inst p).i_hist = Cons p.p_verdict Nil
+      /\ (new_inst p).i_verdict = p.p_verdict /\ (new_inst p).i_waiters = Cons p.p_waiter Nil }
+  = ()
+
+  let lemma flr_in_single (v: verdict) : unit
+    ensures { flr_in (Cons v Nil) <-> v.flr = True }
+  = ()
+
+  let lemma mem_single (v h: verdict) : unit
+    ensures { mem h (Cons v Nil) -> h = v }
+  = ()
+
+  let lemma new_inst_good (p: pending) : unit
+    requires { wf_p p }
+    ensures { good_inst (new_inst p) }
+  = new_inst_fields p; flr_in_single p.p_verdict; mem_single p.p_verdict p.p_verdict;
+    dominates_refl p.p_verdict
+
+  let lemma join_inst_good (i: instance) (p: pending) : unit
+    requires { good_inst i /\ wf_p p /\ not (clash i.i_verdict p.p_verdict) }
+    ensures { good_inst (join_inst i p) }
+  = join_ok i.i_verdict p.p_verdict;
+    flr_in_snoc i.i_hist p.p_verdict;
+    assert { forall h. mem h (i.i_hist ++ Cons p.p_verdict Nil) -> mem h i.i_hist \/ h = p.p_verdict }
+
+end
+
+(* ---- add_inst ---- *)
+module LemmasKAttI
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use verdict.Verdict
+  use attention.Attention
+  use LemmasKAttV
+
+  predicate has_ik (is: list instance) (ik: int) =
+    exists i. mem i is /\ i.i_subj.sj_ik = ik
+
+  let rec lemma add_inst_none (is: list instance) (p: pending) : unit
+    variant { is }
+    requires { add_inst is p = None }
+    ensures { exists i. mem i is /\ i.i_subj.sj_ik = p.p_subj.sj_ik
+      /\ clash i.i_verdict p.p_verdict }
+  = match is with
+    | Nil -> ()
+    | Cons i r -> if i.i_subj.sj_ik = p.p_subj.sj_ik then () else add_inst_none r p
+    end
+
+  (* the other instances are those that were there *)
+  let rec lemma add_inst_others (is: list instance) (p: pending) (is': list instance) : unit
+    variant { is }
+    requires { add_inst is p = Some is' }
+    ensures { forall j. mem j is' -> j.i_subj.sj_ik <> p.p_subj.sj_ik -> mem j is }
+    ensures { forall i. mem i is -> i.i_subj.sj_ik <> p.p_subj.sj_ik -> mem i is' }
+  = match is with
+    | Nil -> ()
+    | Cons i r ->
+      if i.i_subj.sj_ik = p.p_subj.sj_ik then ()
+      else match add_inst r p with
+        | None -> ()
+        | Some r' -> add_inst_others r p r'
+        end
+    end
+
+  (* the instances after a join: good, unique keys *)
+  let rec lemma add_inst_good (is: list instance) (p: pending) (is': list instance) : unit
+    variant { is }
+    requires { wf_p p /\ uniq_ik is /\ (forall i. mem i is -> good_inst i) }
+    requires { add_inst is p = Some is' }
+    ensures { is' <> Nil /\ uniq_ik is' /\ (forall j. mem j is' -> good_inst j) }
+  = match is with
+    | Nil -> new_inst_good p
+    | Cons i r ->
+      if i.i_subj.sj_ik = p.p_subj.sj_ik then join_inst_good i p
+      else match add_inst r p with
+        | None -> ()
+        | Some r' -> add_inst_good r p r'; add_inst_others r p r'
+        end
+    end
+
+  let rec lemma add_inst_counts (is: list instance) (p: pending) (is': list instance) : unit
+    variant { is }
+    requires { add_inst is p = Some is' }
+    ensures { n_waiters_i is' = n_waiters_i is + 1 }
+    ensures { has_ik is p.p_subj.sj_ik -> length is' = length is }
+    ensures { not (has_ik is p.p_subj.sj_ik) -> length is' = length is + 1 }
+  = match is with
+    | Nil -> ()
+    | Cons i r ->
+      if i.i_subj.sj_ik = p.p_subj.sj_ik then
+        assert { has_ik is p.p_subj.sj_ik /\ length (i.i_waiters ++ Cons p.p_waiter Nil) = length i.i_waiters + 1 }
+      else match add_inst r p with
+        | None -> ()
+        | Some r' -> add_inst_counts r p r';
+          assert { has_ik is p.p_subj.sj_ik <-> has_ik r p.p_subj.sj_ik }
+        end
+    end
+
+  (* the instance of p's key after the call holds p's verdict and waiter *)
+  let rec lemma add_inst_witness (is: list instance) (p: pending) (is': list instance) : unit
+    variant { is }
+    requires { add_inst is p = Some is' }
+    ensures { match find_inst is' p.p_subj.sj_ik with
+      | Some j -> mem p.p_verdict j.i_hist /\ mem p.p_waiter j.i_waiters
+      | None -> false
+      end }
+  = match is with
+    | Nil -> ()
+    | Cons i r ->
+      if i.i_subj.sj_ik = p.p_subj.sj_ik then
+        (if clash i.i_verdict p.p_verdict then ()
+         else assert { mem p.p_verdict (i.i_hist ++ Cons p.p_verdict Nil)
+           /\ mem p.p_waiter (i.i_waiters ++ Cons p.p_waiter Nil) })
+      else match add_inst r p with
+        | None -> ()
+        | Some r' -> add_inst_witness r p r'
+        end
+    end
+
+end
+
+
+(* ---- the queue: ask ---- *)
+module LemmasKAttQ
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use verdict.Verdict
+  use attention.Attention
+  use LemmasKAttV
+  use LemmasKAttI
+
+  predicate same_key (c d: card) =
+    c.c_root = d.c_root /\ c.c_scope = d.c_scope /\ c.c_labels = d.c_labels
+
+  (* a card with other instances *)
+  function upd (c: card) (is: list instance) : card =
+    { c_req = c.c_req; c_root = c.c_root; c_scope = c.c_scope; c_labels = c.c_labels;
+      c_insts = is }
+
+  let lemma inv_cons (c: card) (r: list card) : unit
+    ensures { inv (Cons c r) <-> (card_ok c
+      /\ (forall d. mem d r -> c.c_req <> d.c_req /\ not (same_key c d)) /\ inv r) }
+  = ()
+
+  let lemma inv_nil (u: unit) : unit
+    ensures { inv Nil }
+  = ()
+
+  (* what ask_found does to the cards: the same requests and keys *)
+  let rec lemma ask_found_keys (q: list card) (p: pending) (id: int) (q': list card) : unit
+    variant { q }
+    requires { ask_found q p = Found id q' }
+    ensures { forall d. mem d q' -> exists d0. mem d0 q /\ d.c_req = d0.c_req /\ same_key d d0 }
+    ensures { exists c. mem c q /\ card_matches c p /\ c.c_req = id }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      if card_matches c p then
+        (match add_inst c.c_insts p with None -> () | Some _ -> () end)
+      else match ask_found r p with
+        | Found id2 r2 -> ask_found_keys r p id2 r2
+        | _ -> ()
+        end
+    end
+
+  let rec lemma ask_found_missing (q: list card) (p: pending) : unit
+    variant { q }
+    requires { ask_found q p = Missing }
+    ensures { forall c. mem c q -> not (card_matches c p) }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      if card_matches c p then
+        (match add_inst c.c_insts p with None -> () | Some _ -> () end)
+      else match ask_found r p with Missing -> ask_found_missing r p | _ -> () end
+    end
+
+  let rec lemma ask_found_err (q: list card) (p: pending) : unit
+    variant { q }
+    requires { ask_found q p = FoundErr }
+    ensures { exists c i. mem c q /\ card_matches c p /\ mem i c.c_insts
+      /\ i.i_subj.sj_ik = p.p_subj.sj_ik /\ clash i.i_verdict p.p_verdict }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      if card_matches c p then (match add_inst c.c_insts p with None -> add_inst_none c.c_insts p | Some _ -> () end)
+      else match ask_found r p with FoundErr -> ask_found_err r p | _ -> () end
+    end
+
+  let rec lemma ask_found_inv (q: list card) (p: pending) (id: int) (q': list card) : unit
+    variant { q }
+    requires { inv q /\ wf_p p /\ ask_found q p = Found id q' }
+    ensures { inv q' }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      inv_cons c r;
+      if card_matches c p then
+        (match add_inst c.c_insts p with
+         | None -> ()
+         | Some is' -> add_inst_good c.c_insts p is'; inv_cons (upd c is') r
+         end)
+      else match ask_found r p with
+        | Found id2 r2 -> ask_found_inv r p id2 r2; ask_found_keys r p id2 r2; inv_cons c r2
+        | _ -> ()
+        end
+    end
+
+  (* counts: one more waiter; an instance joined or added; the card stays *)
+  let rec lemma ask_found_counts (q: list card) (p: pending) (id: int) (q': list card) : unit
+    variant { q }
+    requires { ask_found q p = Found id q' }
+    ensures { n_waiters q' = n_waiters q + 1 /\ length q' = length q }
+    ensures { n_insts q' = n_insts q \/ n_insts q' = n_insts q + 1 }
+    ensures { exists c. mem c q /\ card_matches c p /\ c.c_req = id
+      /\ (has_ik c.c_insts p.p_subj.sj_ik -> n_insts q' = n_insts q)
+      /\ (not (has_ik c.c_insts p.p_subj.sj_ik) -> n_insts q' = n_insts q + 1) }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      if card_matches c p then
+        (match add_inst c.c_insts p with
+         | None -> ()
+         | Some is' -> add_inst_counts c.c_insts p is'
+         end)
+      else match ask_found r p with
+        | Found id2 r2 -> ask_found_counts r p id2 r2
+        | _ -> ()
+        end
+    end
+
+  function find_card (q: list card) (id: int) : option card =
+    match q with
+    | Nil -> None
+    | Cons c r -> if c.c_req = id then Some c else find_card r id
+    end
+
+  (* the instance of p after the call: in the card `id`, with p's verdict and waiter *)
+  let rec lemma ask_found_witness (q: list card) (p: pending) (id: int) (q': list card) : unit
+    variant { q }
+    requires { uniq_req q /\ ask_found q p = Found id q' }
+    ensures { match find_card q' id with
+      | Some c' -> (match find_inst c'.c_insts p.p_subj.sj_ik with
+          | Some j -> mem p.p_verdict j.i_hist /\ mem p.p_waiter j.i_waiters
+          | None -> false
+          end)
+      | None -> false
+      end }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      if card_matches c p then
+        (match add_inst c.c_insts p with
+         | None -> ()
+         | Some is' -> add_inst_witness c.c_insts p is'
+         end)
+      else match ask_found r p with
+        | Found id2 r2 -> ask_found_witness r p id2 r2; ask_found_keys r p id2 r2
+        | _ -> ()
+        end
+    end
+
+end
+
+(* ---- the queue: uniqueness, appending a card, the whole of ask ---- *)
+module LemmasKAttQ2
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use verdict.Verdict
+  use attention.Attention
+  use LemmasKAttV
+  use LemmasKAttI
+  use LemmasKAttQ
+
+  let rec lemma uniq_key_unique (q: list card) (c d: card) : unit
+    variant { q }
+    requires { uniq_key q /\ mem c q /\ mem d q /\ same_key c d }
+    ensures { c = d }
+  = match q with
+    | Nil -> ()
+    | Cons _ r -> if mem c r then (if mem d r then uniq_key_unique r c d)
+    end
+
+  let rec lemma uniq_req_unique (q: list card) (c d: card) : unit
+    variant { q }
+    requires { uniq_req q /\ mem c q /\ mem d q /\ c.c_req = d.c_req }
+    ensures { c = d }
+  = match q with
+    | Nil -> ()
+    | Cons _ r -> if mem c r then (if mem d r then uniq_req_unique r c d)
+    end
+
+  let rec lemma uniq_ik_unique (is: list instance) (i j: instance) : unit
+    variant { is }
+    requires { uniq_ik is /\ mem i is /\ mem j is /\ i.i_subj.sj_ik = j.i_subj.sj_ik }
+    ensures { i = j }
+  = match is with
+    | Nil -> ()
+    | Cons _ r -> if mem i r then (if mem j r then uniq_ik_unique r i j)
+    end
+
+  let rec lemma find_inst_mem (is: list instance) (ik: int) (i: instance) : unit
+    variant { is }
+    requires { find_inst is ik = Some i }
+    ensures { mem i is /\ i.i_subj.sj_ik = ik }
+  = match is with
+    | Nil -> ()
+    | Cons h r -> if h.i_subj.sj_ik = ik then () else find_inst_mem r ik i
+    end
+
+  let rec lemma find_inst_none (is: list instance) (ik: int) : unit
+    variant { is }
+    requires { find_inst is ik = None }
+    ensures { forall i. mem i is -> i.i_subj.sj_ik <> ik }
+  = match is with
+    | Nil -> ()
+    | Cons h r -> if h.i_subj.sj_ik = ik then () else find_inst_none r ik
+    end
+
+  let rec lemma find_card_mem (q: list card) (id: int) (c: card) : unit
+    variant { q }
+    requires { find_card q id = Some c }
+    ensures { mem c q /\ c.c_req = id }
+  = match q with
+    | Nil -> ()
+    | Cons h r -> if h.c_req = id then () else find_card_mem r id c
+    end
+
+  let lemma new_card_ok (req: int) (p: pending) : unit
+    requires { wf_p p }
+    ensures { card_ok (new_card req p) }
+  = new_inst_good p
+
+  let rec lemma inv_snoc (q: list card) (x: card) : unit
+    variant { q }
+    requires { inv q /\ card_ok x }
+    requires { forall c. mem c q -> c.c_req <> x.c_req /\ not (same_key c x) }
+    ensures { inv (q ++ Cons x Nil) }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      inv_cons c r;
+      assert { c.c_req <> x.c_req /\ not (same_key c x) };
+      assert { forall d. mem d r -> d.c_req <> x.c_req /\ not (same_key d x) };
+      inv_snoc r x;
+      assert { forall d. mem d (r ++ Cons x Nil) -> c.c_req <> d.c_req /\ not (same_key c d) };
+      inv_cons c (r ++ Cons x Nil)
+    end
+
+  let rec lemma find_card_snoc (q: list card) (x: card) : unit
+    variant { q }
+    requires { forall c. mem c q -> c.c_req <> x.c_req }
+    ensures { find_card (q ++ Cons x Nil) x.c_req = Some x }
+  = match q with Nil -> () | Cons _ r -> find_card_snoc r x end
+
+  let rec lemma counts_snoc (q: list card) (x: card) : unit
+    variant { q }
+    ensures { n_insts (q ++ Cons x Nil) = n_insts q + length x.c_insts }
+    ensures { n_waiters (q ++ Cons x Nil) = n_waiters q + n_waiters_i x.c_insts }
+    ensures { length (q ++ Cons x Nil) = length q + 1 }
+  = match q with Nil -> () | Cons _ r -> counts_snoc r x end
+
+  (* the whole of `ask`: the invariant, the waiter, p's instance, and which of the two ways
+     it went *)
+  let lemma ask_ok (q: list card) (req: int) (p: pending) (id: int) (q': list card) : unit
+    requires { inv q /\ wf_p p /\ ask q req p = AskOk id q' }
+    ensures { inv q' /\ n_waiters q' = n_waiters q + 1 }
+    ensures { match find_card q' id with
+      | Some c' -> (match find_inst c'.c_insts p.p_subj.sj_ik with
+          | Some j -> mem p.p_verdict j.i_hist /\ mem p.p_waiter j.i_waiters
+          | None -> false
+          end)
+      | None -> false
+      end }
+    ensures { (exists c. mem c q /\ card_matches c p /\ c.c_req = id
+        /\ (has_ik c.c_insts p.p_subj.sj_ik -> n_insts q' = n_insts q /\ length q' = length q)
+        /\ (not (has_ik c.c_insts p.p_subj.sj_ik) ->
+              n_insts q' = n_insts q + 1 /\ length q' = length q))
+      \/ ((forall c. mem c q -> not (card_matches c p) /\ c.c_req <> req)
+        /\ id = req /\ n_insts q' = n_insts q + 1 /\ length q' = length q + 1) }
+  = match ask_found q p with
+    | Found id2 q2 ->
+      ask_found_inv q p id2 q2; ask_found_counts q p id2 q2; ask_found_witness q p id2 q2
+    | FoundErr -> ()
+    | Missing ->
+      ask_found_missing q p;
+      new_card_ok req p;
+      inv_snoc q (new_card req p);
+      counts_snoc q (new_card req p);
+      find_card_snoc q (new_card req p)
+    end
+
+end
+
+(* ---- the queue: answer ---- *)
+module LemmasKAttA
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use verdict.Verdict
+  use seal.Seal
+  use attention.Attention
+  use LemmasKAttV
+  use LemmasKAttI
+  use LemmasKAttQ
+  use LemmasKAttQ2
+
+  let rec lemma remove_inst_spec (is: list instance) (ik: int) : unit
+    variant { is }
+    requires { uniq_ik is }
+    ensures { forall j. mem j (remove_inst is ik) -> mem j is /\ j.i_subj.sj_ik <> ik }
+    ensures { forall j. mem j is -> j.i_subj.sj_ik <> ik -> mem j (remove_inst is ik) }
+    ensures { uniq_ik (remove_inst is ik) }
+  = match is with
+    | Nil -> ()
+    | Cons i r -> if i.i_subj.sj_ik = ik then () else remove_inst_spec r ik
+    end
+
+  let rec lemma remove_inst_counts (is: list instance) (ik: int) (i: instance) : unit
+    variant { is }
+    requires { find_inst is ik = Some i }
+    ensures { length (remove_inst is ik) + 1 = length is }
+    ensures { n_waiters_i (remove_inst is ik) + length i.i_waiters = n_waiters_i is }
+  = match is with
+    | Nil -> ()
+    | Cons h r -> if h.i_subj.sj_ik = ik then () else remove_inst_counts r ik i
+    end
+
+  let rec lemma repeat_subj_spec (x: subj) (n: int) : unit
+    variant { n }
+    ensures { length (repeat_subj x n) = (if n <= 0 then 0 else n) }
+    ensures { forall g. mem g (repeat_subj x n) -> g = x }
+  = if n > 0 then repeat_subj_spec x (n - 1)
+
+  (* the card queue after a successful answer on card c *)
+  function after_card (c: card) (r: list card) (ik: int) : list card =
+    match remove_inst c.c_insts ik with
+    | Nil -> r
+    | rest -> Cons (upd c rest) r
+    end
+
+  (* what a successful `act` means *)
+  let lemma act_ok (c: card) (r: list card) (a: answer) (i: instance) (res: resolved)
+      (q': list card) : unit
+    requires { act c r a = AnsOk res q' /\ find_inst c.c_insts a.a_inst = Some i }
+    ensures { mem a.a_scope (offered i.i_verdict) /\ allowed_by i.i_verdict a.a_by }
+    ensures { res = resolved_of c i a /\ q' = after_card c r a.a_inst }
+  = if mem a.a_scope (offered i.i_verdict) then
+      (if allowed_by i.i_verdict a.a_by then
+         (match remove_inst c.c_insts a.a_inst with Nil -> () | _ -> () end)
+       else ())
+    else ()
+
+  let lemma act_err (c: card) (r: list card) (a: answer) (e: anserr) (q': list card) : unit
+    requires { act c r a = AnsErr e q' }
+    ensures { q' = Cons c r }
+  = match find_inst c.c_insts a.a_inst with
+    | None -> ()
+    | Some i -> if mem a.a_scope (offered i.i_verdict) then (if allowed_by i.i_verdict a.a_by then () else ()) else ()
+    end
+
+  let rec lemma answer_err_same (q: list card) (a: answer) : unit
+    variant { q }
+    ensures { match answer_in q a with AnsErr _ q' -> q' = q | AnsOk _ _ -> true end }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      if c.c_req = a.a_req && has_inst c a.a_inst then
+        (match act c r a with
+         | AnsErr e q' -> act_err c r a e q'
+         | AnsOk _ _ -> ()
+         end)
+      else answer_err_same r a
+    end
+
+  predicate derived (d: card) (q: list card) =
+    exists d0. mem d0 q /\ d.c_req = d0.c_req /\ same_key d d0
+
+  let lemma derived_self (d: card) (q: list card) : unit
+    requires { mem d q }
+    ensures { derived d q }
+  = ()
+
+  let lemma derived_upd (c: card) (is: list instance) (q: list card) : unit
+    requires { mem c q }
+    ensures { derived (upd c is) q }
+  = ()
+
+  let lemma derived_tail (d c: card) (r: list card) : unit
+    requires { derived d r }
+    ensures { derived d (Cons c r) }
+  = ()
+
+  let rec lemma answer_keys (q: list card) (a: answer) (res: resolved) (q': list card) : unit
+    variant { q }
+    requires { answer_in q a = AnsOk res q' }
+    ensures { forall d. mem d q' -> derived d q }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      if c.c_req = a.a_req && has_inst c a.a_inst then
+        (match find_inst c.c_insts a.a_inst with
+         | None -> ()
+         | Some i ->
+           act_ok c r a i res q';
+           assert { forall d. mem d r -> derived d q };
+           (match remove_inst c.c_insts a.a_inst with
+            | Nil -> ()
+            | rest -> derived_upd c rest q
+            end)
+         end)
+      else match answer_in r a with
+        | AnsOk res2 r2 ->
+          answer_keys r a res2 r2;
+          assert { forall d. mem d r2 -> derived d q };
+          derived_self c q
+        | AnsErr _ _ -> ()
+        end
+    end
+
+  (* which instance was answered, with what checks passed *)
+  let rec lemma answer_located (q: list card) (a: answer) (res: resolved) (q': list card) : unit
+    variant { q }
+    requires { answer_in q a = AnsOk res q' }
+    ensures { exists c. mem c q /\ c.c_req = a.a_req /\ find_inst c.c_insts a.a_inst = Some res.rs_inst
+      /\ res = resolved_of c res.rs_inst a }
+    ensures { mem a.a_scope (offered res.rs_inst.i_verdict)
+      /\ allowed_by res.rs_inst.i_verdict a.a_by }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      if c.c_req = a.a_req && has_inst c a.a_inst then
+        (match find_inst c.c_insts a.a_inst with
+         | None -> ()
+         | Some i -> act_ok c r a i res q'
+         end)
+      else match answer_in r a with
+        | AnsOk res2 r2 -> answer_located r a res2 r2
+        | AnsErr _ _ -> ()
+        end
+    end
+
+  let rec lemma answer_inv (q: list card) (a: answer) (res: resolved) (q': list card) : unit
+    variant { q }
+    requires { inv q /\ answer_in q a = AnsOk res q' }
+    ensures { inv q' }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      inv_cons c r;
+      if c.c_req = a.a_req && has_inst c a.a_inst then
+        (match find_inst c.c_insts a.a_inst with
+         | None -> ()
+         | Some i ->
+           act_ok c r a i res q';
+           remove_inst_spec c.c_insts a.a_inst;
+           (match remove_inst c.c_insts a.a_inst with
+            | Nil -> ()
+            | rest ->
+              assert { card_ok (upd c rest) };
+              assert { q' = Cons (upd c rest) r };
+              assert { forall d. mem d r -> (upd c rest).c_req <> d.c_req
+                /\ not (same_key (upd c rest) d) };
+              inv_cons (upd c rest) r
+            end)
+         end)
+      else match answer_in r a with
+        | AnsOk res2 r2 ->
+          answer_inv r a res2 r2;
+          answer_keys r a res2 r2;
+          assert { forall d. mem d r2 -> c.c_req <> d.c_req /\ not (same_key c d) };
+          inv_cons c r2
+        | AnsErr _ _ -> ()
+        end
+    end
+
+  let rec lemma answer_counts (q: list card) (a: answer) (res: resolved) (q': list card) : unit
+    variant { q }
+    requires { answer_in q a = AnsOk res q' }
+    ensures { n_insts q' + 1 = n_insts q /\ n_waiters q' + length res.rs_waiters = n_waiters q }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      if c.c_req = a.a_req && has_inst c a.a_inst then
+        (match find_inst c.c_insts a.a_inst with
+         | None -> ()
+         | Some i ->
+           act_ok c r a i res q';
+           remove_inst_counts c.c_insts a.a_inst i;
+           (match remove_inst c.c_insts a.a_inst with Nil -> () | _ -> () end)
+         end)
+      else match answer_in r a with
+        | AnsOk res2 r2 -> answer_counts r a res2 r2
+        | AnsErr _ _ -> ()
+        end
+    end
+
+
+  (* the instance i' of card c' was already there, and is not the answered one *)
+  predicate origin (c': card) (i': instance) (q: list card) (a: answer) =
+    exists c. mem c q /\ c.c_req = c'.c_req /\ mem i' c.c_insts
+      /\ not (c.c_req = a.a_req /\ i'.i_subj.sj_ik = a.a_inst)
+
+  let lemma origin_tail (c': card) (i': instance) (c: card) (r: list card) (a: answer) : unit
+    requires { origin c' i' r a }
+    ensures { origin c' i' (Cons c r) a }
+  = ()
+
+  let lemma origin_kept (c': card) (i': instance) (c: card) (r: list card) (a: answer) : unit
+    requires { mem c' r /\ mem i' c'.c_insts /\ c'.c_req <> a.a_req }
+    ensures { origin c' i' (Cons c r) a }
+  = ()
+
+  let lemma origin_head (c: card) (i': instance) (r: list card) (a: answer) : unit
+    requires { mem i' c.c_insts /\ not (c.c_req = a.a_req /\ i'.i_subj.sj_ik = a.a_inst) }
+    ensures { origin c i' (Cons c r) a }
+  = ()
+
+  let lemma origin_upd (c: card) (rest: list instance) (i': instance) (r: list card)
+      (a: answer) : unit
+    requires { mem i' rest /\ mem i' c.c_insts /\ i'.i_subj.sj_ik <> a.a_inst }
+    ensures { origin (upd c rest) i' (Cons c r) a }
+  = ()
+
+  (* the other instances stay, and nothing new appears *)
+  let rec lemma answer_others (q: list card) (a: answer) (res: resolved) (q': list card) : unit
+    variant { q }
+    requires { inv q /\ answer_in q a = AnsOk res q' }
+    ensures { forall c i. mem c q -> mem i c.c_insts ->
+      not (c.c_req = a.a_req /\ i.i_subj.sj_ik = a.a_inst) ->
+      exists c'. mem c' q' /\ c'.c_req = c.c_req /\ mem i c'.c_insts }
+    ensures { forall c' i'. mem c' q' -> mem i' c'.c_insts -> origin c' i' q a }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      inv_cons c r;
+      if c.c_req = a.a_req && has_inst c a.a_inst then
+        (match find_inst c.c_insts a.a_inst with
+         | None -> ()
+         | Some i ->
+           act_ok c r a i res q';
+           remove_inst_spec c.c_insts a.a_inst;
+           assert { forall d. mem d r -> d.c_req <> a.a_req };
+           (match remove_inst c.c_insts a.a_inst with
+            | Nil -> ()
+            | rest ->
+              assert { mem (upd c rest) q' };
+              assert { forall i'. mem i' rest -> mem i' c.c_insts /\ i'.i_subj.sj_ik <> a.a_inst };
+              assert { forall c' i'. mem c' r -> mem i' c'.c_insts -> origin c' i' q a };
+              assert { forall i'. mem i' rest -> origin (upd c rest) i' q a }
+            end)
+         end)
+      else begin
+        (match find_inst c.c_insts a.a_inst with
+         | None -> find_inst_none c.c_insts a.a_inst
+         | Some _ -> ()
+         end);
+        match answer_in r a with
+        | AnsOk res2 r2 ->
+          answer_others r a res2 r2;
+          assert { forall i'. mem i' c.c_insts -> origin c i' q a }
+        | AnsErr _ _ -> ()
+        end
+      end
+    end
+
+end
+
+(* ---- the queue: withdraw ---- *)
+module LemmasKAttW
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use verdict.Verdict
+  use attention.Attention
+  use LemmasKAttV
+  use LemmasKAttI
+  use LemmasKAttQ
+
+  let rec lemma drop_spec (w: int) (ws: list int) : unit
+    variant { ws }
+    ensures { forall x. mem x (drop_waiter w ws) <-> (mem x ws /\ x <> w) }
+    ensures { forall x. occ_l x (drop_waiter w ws) = (if x = w then 0 else occ_l x ws) }
+  = match ws with Nil -> () | Cons _ r -> drop_spec w r end
+
+  let rec lemma drop_nil_only (w: int) (ws: list int) : unit
+    variant { ws }
+    requires { drop_waiter w ws = Nil }
+    ensures { forall x. mem x ws -> x = w }
+  = match ws with Nil -> () | Cons _ r -> drop_nil_only w r end
+
+  function first_other (w: int) (ws: list int) : int =
+    match ws with
+    | Nil -> w
+    | Cons y r -> if y = w then first_other w r else y
+    end
+
+  let rec lemma first_other_spec (w: int) (ws: list int) : unit
+    variant { ws }
+    requires { drop_waiter w ws <> Nil }
+    ensures { mem (first_other w ws) ws /\ first_other w ws <> w }
+  = match ws with Nil -> () | Cons y r -> if y = w then first_other_spec w r end
+
+  let lemma drop_nil_if (w: int) (ws: list int) : unit
+    requires { forall x. mem x ws -> x = w }
+    ensures { drop_waiter w ws = Nil }
+  = match drop_waiter w ws with Nil -> () | _ -> first_other_spec w ws end
+
+  let lemma drop_nil (w: int) (ws: list int) : unit
+    ensures { drop_waiter w ws = Nil <-> (forall x. mem x ws -> x = w) }
+  = ()
+
+  (* the instances after withdrawing w *)
+  let rec lemma withdraw_insts_spec (w: int) (is: list instance) : unit
+    variant { is }
+    ensures { forall j. mem j (withdraw_insts w is) ->
+      j.i_waiters <> Nil /\ not (mem w j.i_waiters)
+      /\ (exists i. mem i is /\ j.i_subj = i.i_subj /\ j.i_verdict = i.i_verdict
+          /\ j.i_hist = i.i_hist /\ j.i_waiters = drop_waiter w i.i_waiters) }
+    ensures { forall i. mem i is -> drop_waiter w i.i_waiters <> Nil ->
+      exists j. mem j (withdraw_insts w is) /\ j.i_subj = i.i_subj /\ j.i_verdict = i.i_verdict
+        /\ j.i_hist = i.i_hist /\ j.i_waiters = drop_waiter w i.i_waiters }
+    ensures { forall x. occ_i x (withdraw_insts w is) = (if x = w then 0 else occ_i x is) }
+    ensures { withdraw_insts w is = Nil <->
+      (forall i. mem i is -> forall x. mem x i.i_waiters -> x = w) }
+    ensures { uniq_ik is -> uniq_ik (withdraw_insts w is) }
+    ensures { (forall i. mem i is -> good_inst i) ->
+      (forall j. mem j (withdraw_insts w is) -> good_inst j) }
+  = match is with
+    | Nil -> ()
+    | Cons i r ->
+      drop_spec w i.i_waiters;
+      withdraw_insts_spec w r;
+      (match drop_waiter w i.i_waiters with Nil -> () | _ -> () end)
+    end
+
+  let rec lemma withdraw_keys (q: list card) (w: int) : unit
+    variant { q }
+    ensures { forall d. mem d (withdraw q w).w_q ->
+      exists c. mem c q /\ d.c_req = c.c_req /\ same_key d c
+        /\ d.c_insts = withdraw_insts w c.c_insts /\ d.c_insts <> Nil }
+    ensures { forall id. mem id (withdraw q w).w_gone <->
+      (exists c. mem c q /\ c.c_req = id /\ withdraw_insts w c.c_insts = Nil) }
+    ensures { forall x. occ x (withdraw q w).w_q = (if x = w then 0 else occ x q) }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      withdraw_insts_spec w c.c_insts;
+      withdraw_keys r w;
+      (match withdraw_insts w c.c_insts with Nil -> () | _ -> () end)
+    end
+
+  let rec lemma withdraw_inv (q: list card) (w: int) : unit
+    variant { q }
+    requires { inv q }
+    ensures { inv (withdraw q w).w_q }
+  = match q with
+    | Nil -> ()
+    | Cons c r ->
+      inv_cons c r;
+      withdraw_insts_spec w c.c_insts;
+      withdraw_inv r w;
+      withdraw_keys r w;
+      (match withdraw_insts w c.c_insts with
+       | Nil -> ()
+       | is -> inv_cons (upd c is) (withdraw r w).w_q
+       end)
+    end
+
+end
+
+(* ---- the statements' shapes, assembled from the lemmas above ---- *)
+module LemmasKAttS
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use verdict.Verdict
+  use seal.Seal
+  use attention.Attention
+  use LemmasKAttV
+  use LemmasKAttI
+  use LemmasKAttQ
+  use LemmasKAttQ2
+  use LemmasKAttA
+  use LemmasKAttW
+
+  let lemma finish_wf_l (d: decision) (roles: option (list int)) (fl: bool) : unit
+    ensures { asks (finish d roles fl) -> wf_v (finish d roles fl) }
+  = match roles with
+    | None -> ()
+    | Some rs -> (match rs with Nil -> () | _ -> () end)
+    end
+
+  let rec lemma flr_in_iff (hs: list verdict) : unit
+    variant { hs }
+    ensures { flr_in hs <-> (exists h. mem h hs /\ h.flr = True) }
+  = match hs with Nil -> () | Cons _ r -> flr_in_iff r end
+
+  let lemma roles_dom_exists (v h: verdict) : unit
+    requires { dominates v h }
+    ensures { forall rh. h.v_roles = Some rh -> exists rv. v.v_roles = Some rv /\ subset rv rh }
+  = match h.v_roles with
+    | None -> ()
+    | Some _ -> (match v.v_roles with None -> () | Some _ -> () end)
+    end
+
+  let lemma join_ok_exists (a b: verdict) : unit
+    requires { wf_v a /\ wf_v b /\ not (clash a b) }
+    ensures { let v = join_verdict a b in
+      decision_rank a.dec <= decision_rank v.dec /\ decision_rank b.dec <= decision_rank v.dec
+      /\ (forall ra. a.v_roles = Some ra -> exists rv. v.v_roles = Some rv /\ subset rv ra)
+      /\ (forall rb. b.v_roles = Some rb -> exists rv. v.v_roles = Some rv /\ subset rv rb)
+      /\ v.flr = (a.flr || b.flr) }
+  = join_ok a b; roles_dom_exists (join_verdict a b) a; roles_dom_exists (join_verdict a b) b
+
+  let rec lemma all_ok_mem (q: list card) : unit
+    variant { q }
+    requires { all_ok q }
+    ensures { forall c. mem c q -> card_ok c }
+  = match q with Nil -> () | Cons _ r -> all_ok_mem r end
+
+  let lemma inv_listed (q: list card) : unit
+    requires { inv q }
+    ensures { uniq_req q /\ uniq_key q
+      /\ (forall c. mem c q -> c.c_insts <> Nil /\ uniq_ik c.c_insts
+          /\ (forall i. mem i c.c_insts -> i.i_waiters <> Nil /\ asks i.i_verdict)) }
+  = all_ok_mem q
+
+  let lemma matching_unique (q: list card) (p: pending) (c d: card) : unit
+    requires { inv q /\ mem c q /\ mem d q /\ card_matches c p /\ card_matches d p }
+    ensures { c = d }
+  = uniq_key_unique q c d
+
+  let lemma a1_only (q: list card) (req: int) (p: pending) (id: int) (q': list card) : unit
+    requires { inv q /\ wf_p p /\ ask q req p = AskOk id q' /\ n_insts q' = n_insts q }
+    ensures { exists c i. mem c q /\ mem i c.c_insts /\ card_matches c p
+      /\ i.i_subj.sj_ik = p.p_subj.sj_ik /\ c.c_req = id }
+  = ask_ok q req p id q'
+
+  let lemma a1_when (q: list card) (req: int) (p: pending) (id: int) (q': list card)
+      (c: card) (i: instance) : unit
+    requires { inv q /\ wf_p p /\ ask q req p = AskOk id q' }
+    requires { mem c q /\ mem i c.c_insts /\ card_matches c p
+      /\ i.i_subj.sj_ik = p.p_subj.sj_ik }
+    ensures { n_insts q' = n_insts q /\ length q' = length q /\ n_waiters q' = n_waiters q + 1 }
+  = ask_ok q req p id q';
+    all_ok_mem q;
+    match ask_found q p with
+    | Found id2 q2 -> ask_found_counts q p id2 q2; ask_found_keys q p id2 q2
+    | _ -> ()
+    end
+
+  (* A2 at the queue *)
+  let lemma a2_after_ask (q: list card) (req: int) (p: pending) (id: int) (q': list card) : unit
+    requires { inv q /\ wf_p p /\ ask q req p = AskOk id q' }
+    ensures { match find_card q' id with
+      | Some c' -> (match find_inst c'.c_insts p.p_subj.sj_ik with
+          | Some j -> mem p.p_waiter j.i_waiters /\ mem p.p_verdict j.i_hist
+              /\ (forall h. mem h j.i_hist ->
+                    decision_rank h.dec <= decision_rank j.i_verdict.dec
+                    /\ (forall rh. h.v_roles = Some rh ->
+                          exists rv. j.i_verdict.v_roles = Some rv /\ subset rv rh)
+                    /\ (h.flr = True -> j.i_verdict.flr = True))
+              /\ (j.i_verdict.flr = True <-> exists h. mem h j.i_hist /\ h.flr = True)
+          | None -> false
+          end)
+      | None -> false
+      end }
+  = ask_ok q req p id q';
+    match find_card q' id with
+    | None -> ()
+    | Some c' ->
+      find_card_mem q' id c';
+      all_ok_mem q';
+      (match find_inst c'.c_insts p.p_subj.sj_ik with
+       | None -> ()
+       | Some j ->
+         find_inst_mem c'.c_insts p.p_subj.sj_ik j;
+         flr_in_iff j.i_hist;
+         assert { forall h. mem h j.i_hist -> dominates j.i_verdict h };
+         assert { forall h. mem h j.i_hist -> forall rh. h.v_roles = Some rh ->
+           exists rv. j.i_verdict.v_roles = Some rv /\ subset rv rh }
+       end)
+    end
+
+  (* A5, A6 *)
+  let lemma resolved_fields (c: card) (i: instance) (a: answer) : unit
+    ensures { let r = resolved_of c i a in
+      r.rs_waiters = i.i_waiters /\ r.rs_inst = i /\ r.rs_root = c.c_root
+      /\ (a.a_choice = CAllow -> length r.rs_grants = length i.i_waiters
+          /\ (forall g. mem g r.rs_grants -> g = i.i_subj))
+      /\ (a.a_choice = CDeny -> r.rs_grants = Nil)
+      /\ (match a.a_scope with
+          | Once -> r.rs_rule = None
+          | sc -> r.rs_rule = Some { sc_scope = sc;
+                                     sc_rule = answer_rule c.c_scope c.c_labels a.a_choice }
+          end)
+      /\ r.rs_record = { ad_req = c.c_req; ad_inst = i.i_subj.sj_ik; ad_key = c.c_scope;
+                         ad_labels = c.c_labels; ad_choice = a.a_choice; ad_scope = a.a_scope;
+                         ad_by = a.a_by } }
+  = repeat_subj_spec i.i_subj (length i.i_waiters)
+
+  let lemma answered_good (q: list card) (a: answer) (res: resolved) (q': list card) : unit
+    requires { inv q /\ answer_in q a = AnsOk res q' }
+    ensures { exists c. mem c q /\ c.c_req = a.a_req /\ mem res.rs_inst c.c_insts
+      /\ res.rs_inst.i_subj.sj_ik = a.a_inst /\ good_inst res.rs_inst
+      /\ res = resolved_of c res.rs_inst a }
+    ensures { mem a.a_scope (offered res.rs_inst.i_verdict)
+      /\ allowed_by res.rs_inst.i_verdict a.a_by }
+  = answer_located q a res q';
+    all_ok_mem q
+
+  let lemma floor_or_roles_once (v: verdict) (sc: scp) : unit
+    requires { mem sc (offered v) /\ (v.flr = True \/ v.v_roles <> None) }
+    ensures { sc = Once }
+  = ()
+
+  let lemma operator_in_every_restriction (i: instance) (r: int) : unit
+    requires { good_inst i /\ allowed_by i.i_verdict (Operator r) }
+    ensures { forall h. mem h i.i_hist -> (match h.v_roles with
+      | Some rh -> mem r rh
+      | None -> true
+      end) }
+  = assert { forall h. mem h i.i_hist -> dominates i.i_verdict h };
+    assert { forall h. mem h i.i_hist -> (match h.v_roles with
+      | Some rh -> (match i.i_verdict.v_roles with Some rv -> subset rv rh | None -> false end)
+      | None -> true
+      end) }
+
+  let lemma hist_floor_or_roles (i: instance) : unit
+    requires { good_inst i }
+    requires { exists h. mem h i.i_hist /\ (h.flr = True \/ h.v_roles <> None) }
+    ensures { i.i_verdict.flr = True \/ i.i_verdict.v_roles <> None }
+  = assert { forall h. mem h i.i_hist -> dominates i.i_verdict h };
+    assert { forall h. mem h i.i_hist -> h.v_roles <> None ->
+      (match h.v_roles with
+       | Some _ -> (match i.i_verdict.v_roles with Some _ -> true | None -> false end)
+       | None -> true
+       end) }
+
+end
+
+(* ---- concrete flows for the witnesses ---- *)
+module LemmasKAttWit
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use verdict.Verdict
+  use seal.Seal
+  use attention.Attention
+
+  function key0 : scope_key = { k_tool = Nil; k_target = Nil; k_cls = 0 }
+  function subj0 : subj = { sj_key = key0; sj_ik = 5 }
+  function v0 : verdict = { dec = AskD; v_roles = None; flr = False }
+  function pend1 : pending =
+    { p_root = 1; p_waiter = 1; p_subj = subj0; p_labels = Nil; p_verdict = v0 }
+  function pend2 : pending =
+    { p_root = 1; p_waiter = 2; p_subj = subj0; p_labels = Nil; p_verdict = v0 }
+  function q1 : list card = Cons (new_card 7 pend1) Nil
+  function card2 : card =
+    { c_req = 7; c_root = 1; c_scope = key0; c_labels = Nil;
+      c_insts = Cons (join_inst (new_inst pend1) pend2) Nil }
+
+  let lemma lw_join (u: unit) : unit
+    ensures { ask q1 8 pend2 = AskOk 7 (Cons card2 Nil) }
+  = assert { card_matches (new_card 7 pend1) pend2 };
+    assert { not (clash v0 v0) };
+    assert { add_inst (new_card 7 pend1).c_insts pend2
+      = Some (Cons (join_inst (new_inst pend1) pend2) Nil) };
+    assert { ask_found q1 pend2 = Found 7 (Cons card2 Nil) }
+
+  let lemma lw_join_counts (u: unit) : unit
+    ensures { n_insts (Cons card2 Nil) = 1 /\ n_waiters (Cons card2 Nil) = 2 }
+  = assert { (join_inst (new_inst pend1) pend2).i_waiters = Cons 1 (Cons 2 Nil) }
+
+  let lemma lw_answer (u: unit) : unit
+    ensures { match answer_in (Cons card2 Nil) (operator_answer 3 7 5 CAllow Once) with
+      | AnsOk res q' -> length res.rs_grants = 2 /\ q' = Nil
+      | AnsErr _ _ -> false
+      end }
+  = assert { find_inst card2.c_insts 5 = Some (join_inst (new_inst pend1) pend2) };
+    assert { remove_inst card2.c_insts 5 = Nil };
+    assert { (join_inst (new_inst pend1) pend2).i_waiters = Cons 1 (Cons 2 Nil) };
+    assert { (join_inst (new_inst pend1) pend2).i_verdict = v0 };
+    assert { offered v0 = Cons Once (Cons Session (Cons Run (Cons Always Nil))) };
+    assert { grants_of (join_inst (new_inst pend1) pend2) CAllow = Cons subj0 (Cons subj0 Nil) }
+
+  let lemma lw_reviewer (u: unit) : unit
+    ensures { match answer_in q1 (reviewer_answer 7 5 CDeny) with
+      | AnsOk res _ -> res.rs_grants = Nil
+      | AnsErr _ _ -> false
+      end }
+  = assert { find_inst (new_card 7 pend1).c_insts 5 = Some (new_inst pend1) };
+    assert { remove_inst (new_card 7 pend1).c_insts 5 = Nil };
+    assert { offered v0 = Cons Once (Cons Session (Cons Run (Cons Always Nil))) }
+
+  let lemma lw_withdraw (u: unit) : unit
+    ensures { (withdraw (Cons card2 Nil) 1).w_gone = Nil
+      /\ n_waiters (withdraw (Cons card2 Nil) 1).w_q = 1
+      /\ (withdraw q1 1).w_gone = Cons 7 Nil }
+  = assert { drop_waiter 1 (Cons 1 (Cons 2 Nil)) = Cons 2 Nil };
+    assert { drop_waiter 1 (Cons 1 Nil) = Nil };
+    assert { withdraw_insts 1 card2.c_insts
+      = Cons { i_subj = subj0; i_verdict = v0; i_waiters = Cons 2 Nil;
+               i_hist = Cons v0 (Cons v0 Nil) } Nil };
+    assert { withdraw_insts 1 (new_card 7 pend1).c_insts = Nil }
+
+end

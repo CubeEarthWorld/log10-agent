@@ -135,9 +135,9 @@ pub fn strictness(m: Mode) -> u8 {
 }
 
 pub fn digest(r: &Rule) -> String {
-    let mut buf = Vec::new();
-    if serde_json::to_value(r).is_ok_and(|v| canonical(&v, &mut buf).is_ok()) {
-        blake3::hash(&buf).to_hex().to_string()
+    let mut h = blake3::Hasher::new();
+    if serde_json::to_value(r).is_ok_and(|v| canonical(&v, &mut h).is_ok()) {
+        h.finalize().to_hex().to_string()
     } else {
         blake3::hash(format!("{r:?}").as_bytes())
             .to_hex()
@@ -160,9 +160,12 @@ fn name_matches(p: &Pattern, s: &str) -> bool {
 fn covers_touch(r: &Rule, s: &Subject, forms: &[String]) -> bool {
     let t = &s.touch().target.0;
     if r.value == Permit::Allow {
-        name_matches(&r.target, t) && s.touch().class <= r.class
+        s.touch().class <= r.class && name_matches(&r.target, t)
     } else {
-        let hit = match &r.target {
+        if s.touch().class < r.class {
+            return false;
+        }
+        match &r.target {
             Pattern::Any => true,
             Pattern::Prefix(x) => {
                 let c = canonical_pattern(x);
@@ -172,8 +175,7 @@ fn covers_touch(r: &Rule, s: &Subject, forms: &[String]) -> bool {
                 let c = canonical_pattern(x);
                 c.as_ref() == *t || forms.iter().any(|h| h == c.as_ref())
             }
-        };
-        hit && s.touch().class >= r.class
+        }
     }
 }
 
@@ -192,10 +194,31 @@ fn int(v: &Value) -> Option<i128> {
         .or_else(|| v.as_u64().map(i128::from))
 }
 
+/// Exact comparison of a finite `f64` against an `i64` (avoids `n as f64` rounding above 2^53).
+fn cmp_f64_i64(x: f64, n: i64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if x.is_nan() {
+        return None;
+    }
+    const MIN_I64: f64 = -9_223_372_036_854_775_808.0; // -2^63 (exact)
+    const MAX_I64_PLUS1: f64 = 9_223_372_036_854_775_808.0; // +2^63 (exact)
+    if x < MIN_I64 {
+        return Some(Ordering::Less);
+    }
+    if x >= MAX_I64_PLUS1 {
+        return Some(Ordering::Greater);
+    }
+    let t = x.trunc();
+    match (t as i64).cmp(&n) {
+        Ordering::Equal => x.partial_cmp(&t),
+        ord => Some(ord),
+    }
+}
+
 fn cmp(v: &Value, n: i64, le: bool) -> Option<bool> {
     let ord = match int(v) {
         Some(x) => Some(x.cmp(&i128::from(n))),
-        None => v.as_f64()?.partial_cmp(&(n as f64)),
+        None => cmp_f64_i64(v.as_f64()?, n),
     }?;
     Some(if le { ord.is_le() } else { ord.is_ge() })
 }
@@ -207,7 +230,10 @@ fn scalar_eq(s: &Scalar, v: &Value) -> Option<bool> {
         (Scalar::Bool(a), Value::Bool(b)) => Some(a == b),
         (Scalar::Int(a), Value::Number(_)) => match int(v) {
             Some(x) => Some(x == i128::from(*a)),
-            None => v.as_f64().map(|x| x == *a as f64),
+            None => v
+                .as_f64()
+                .and_then(|x| cmp_f64_i64(x, *a))
+                .map(|o| o.is_eq()),
         },
         (Scalar::Str(a), Value::String(b)) => Some(a == b),
         _ => None,
@@ -268,6 +294,9 @@ fn unjudged(r: &Rule, s: &Subject, forms: &[String]) -> bool {
 
 type Spec = ((u8, usize), (u8, usize), usize);
 
+/// What a layer says: the value, the roles that may answer it, and the rules that won.
+type Won<'a> = (Permit, Option<BTreeSet<RoleName>>, Vec<&'a Rule>);
+
 fn spec(r: &Rule) -> Spec {
     let p = |p: &Pattern| match p {
         Pattern::Any => (0, 0),
@@ -287,16 +316,30 @@ fn layer<'a>(
     labels: &Labels,
     forms: &[String],
     digests: bool,
-) -> Option<(Permit, Option<BTreeSet<RoleName>>, Vec<&'a Rule>)> {
-    let mut best: Option<(Spec, Permit, Option<BTreeSet<RoleName>>, Vec<&'a Rule>)> = None;
+) -> Option<Won<'a>> {
+    let mut best: Option<(Spec, Won<'a>)> = None;
     for r in rules {
+        let sp = spec(r);
+        if let Some((top, (v, _, _))) = &best
+            && (sp, r.value) < (*top, *v)
+        {
+            continue;
+        }
         if !(matches(r, s, forms) && (r.value != Permit::Allow || labels.is_subset(&r.labels))) {
             continue;
         }
-        let sp = spec(r);
         match &mut best {
-            None => best = Some((sp, r.value, roles_of(r), if digests { vec![r] } else { Vec::new() })),
-            Some((top, v, roles, win)) => {
+            None => {
+                best = Some((
+                    sp,
+                    (
+                        r.value,
+                        roles_of(r),
+                        if digests { vec![r] } else { Vec::new() },
+                    ),
+                ))
+            }
+            Some((top, (v, roles, win))) => {
                 if sp > *top || (sp == *top && r.value > *v) {
                     *top = sp;
                     *v = r.value;
@@ -306,7 +349,7 @@ fn layer<'a>(
                         win.push(r);
                     }
                 } else if sp == *top && r.value == *v {
-                    *roles = meet(roles.take(), roles_of(r));
+                    meet_rule(roles, r);
                     if digests {
                         win.push(r);
                     }
@@ -314,7 +357,7 @@ fn layer<'a>(
             }
         }
     }
-    best.map(|(_, v, roles, win)| (v, roles, win))
+    best.map(|(_, won)| won)
 }
 
 fn meet(
@@ -322,9 +365,22 @@ fn meet(
     b: Option<BTreeSet<RoleName>>,
 ) -> Option<BTreeSet<RoleName>> {
     match (a, b) {
-        (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+        (Some(mut a), Some(b)) => {
+            a.retain(|x| b.contains(x));
+            Some(a)
+        }
         (a, None) => a,
         (None, b) => b,
+    }
+}
+
+fn meet_rule(roles: &mut Option<BTreeSet<RoleName>>, r: &Rule) {
+    if r.value != Permit::Ask || r.roles.is_empty() {
+        return;
+    }
+    match roles {
+        Some(a) => a.retain(|x| r.roles.contains(x)),
+        None => *roles = Some(r.roles.iter().cloned().collect()),
     }
 }
 
@@ -384,6 +440,10 @@ fn run(s: &Subject, rules: &Rules, labels: &Labels, mandate: &Mandate, digests: 
         // 0. A target that has no canonical form (userinfo, query, fragment, bad host).
         return finish(Decision::Deny, None, fl, Vec::new());
     }
+    if !digests && !fl && mandate.mode == Mode::ReadOnly && s.touch().class > Class::Read {
+        // Step 4 forces Deny regardless of steps 2-3, and step 6 / finish keep Deny.
+        return finish(Decision::Deny, None, fl, Vec::new());
+    }
     // The deny/ask name forms of this call's target: one derivation, every rule scan reuses it.
     let forms = host_forms(&s.touch().target.0);
     let mut used: Vec<&Rule> = Vec::new();
@@ -440,11 +500,19 @@ fn run(s: &Subject, rules: &Rules, labels: &Labels, mandate: &Mandate, digests: 
         .chain(&rules.votes)
         .chain(&rules.labels)
         .chain(&mandate.rules);
-    for r in tight.filter(|r| r.labels.is_subset(labels) && matches(r, s, &forms)) {
+    for r in tight {
+        if !digests && r.value == Permit::Allow {
+            continue;
+        }
+        if !(r.labels.is_subset(labels) && matches(r, s, &forms)) {
+            continue;
+        }
         d = d.max(r.value.into());
-        roles = meet(roles, roles_of(r));
+        meet_rule(&mut roles, r);
         if digests {
             used.push(r);
+        } else if d == Decision::Deny || roles.as_ref().is_some_and(BTreeSet::is_empty) {
+            break;
         }
     }
     // A rule whose argument conditions cannot be judged here never lets the call through unasked.
@@ -965,6 +1033,25 @@ pub(crate) mod tests {
             assert_eq!(at(a), Ask, "{a}");
         }
         // Integers compare exactly beyond f64 precision.
+        let mut big = exact("t", "svc:x", Permit::Allow);
+        big.args = vec![Cond {
+            field: "/n".into(),
+            op: Op::Le(9_007_199_254_740_995),
+        }];
+        let mut b = Rules::default();
+        b.operator.push(big);
+        let n = |j: &str| {
+            d(
+                &subject("t", "svc:x", Class::Read, j),
+                &b,
+                &none(),
+                Mode::Normal,
+            )
+        };
+        assert_eq!(n(r#"{"n":9007199254740996.0}"#), Ask);
+        assert_eq!(n(r#"{"n":9223372036854775808.0}"#), Ask);
+        assert_eq!(n(r#"{"n":9007199254740994.0}"#), Allow);
+
         let mut big = exact("t", "svc:x", Permit::Allow);
         big.args = vec![Cond {
             field: "/n".into(),

@@ -13,12 +13,12 @@ use log10_host::config::ConfiguredModel;
 use log10_host::model::{Format, Model, Provider, Settings};
 use log10_host::store::FsStore;
 use serde_json::json;
+use std::cell::Cell;
 use std::io::Write;
 use std::path::PathBuf;
-use std::cell::Cell;
 use std::rc::Rc;
 
-pub const HELP: &str = "log10-bench run --size 30|300|1000|all --arm direct|deferred|auto|all --tasks all|single|two|none|ID,ID \\\n  --out DIR [--model ID] [--format chat|anthropic|responses] [--scripted [follow|confused|no-search]] \\\n  [--price IN,CACHED,OUT] [--effort E] [--rounds N]\n\n\
+pub const HELP: &str = "log10-bench run --size 30|300|1000|all --arm direct|deferred|auto|all --tasks all|single|two|none|ID,ID \\\n  --out DIR [--model ID] [--format chat|anthropic|responses] [--scripted [follow|confused|no-search]] \\\n  [--price IN,CACHED,OUT] [--effort E] [--rounds N] [--wire own|genai|alternate]\n\n\
 Provider: LOG10_PROVIDER, LOG10_BASE_URL, LOG10_MODEL, LOG10_API_KEY_ENV (as log10). The key is\nread from the variable that names, at send time, and is never printed or stored.\n";
 
 pub struct Opts {
@@ -32,6 +32,9 @@ pub struct Opts {
     pub formats: Vec<Format>,
     pub effort: Option<String>,
     pub rounds: Option<usize>,
+    /// Which chat implementation answers: the own wire, genai (extensions §6.1 gate 5), or both
+    /// in turn on every task (the order flips from one task to the next).
+    pub wires: Vec<&'static str>,
 }
 
 fn formats(s: &str) -> Result<Vec<Format>, String> {
@@ -51,7 +54,7 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
         &[],
         &[
             "size", "arm", "tasks", "model", "out", "scripted", "price", "format", "effort",
-            "rounds",
+            "rounds", "wire",
         ],
     )?;
     let sizes = match a.or("size", "300") {
@@ -77,6 +80,12 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
             .get("rounds")
             .map(|r| r.parse().map_err(|_| "bad --rounds".to_string()))
             .transpose()?,
+        wires: match a.or("wire", "own") {
+            "own" => vec!["own"],
+            "genai" => vec!["genai"],
+            "alternate" => vec!["own", "genai"],
+            w => return Err(format!("unknown --wire `{w}` (own, genai, alternate)")),
+        },
     })
 }
 
@@ -140,6 +149,21 @@ fn row(f: Format, w: &World, t: &Task, tr: &Trace, model: &str, price: &Price) -
     }
 }
 
+/// The same connection through genai. The key comes from the variable the config names, as the
+/// own wire reads it, and stays in memory.
+fn genai_model(
+    f: Format,
+    cfg: &log10_host::config::ProviderConfig,
+) -> Result<log10_genai::GenaiModel, String> {
+    let key = match cfg.api_key_env.as_str() {
+        "" => String::new(),
+        k => std::env::var(k).map_err(|_| format!("environment variable {k} is not set"))?,
+    };
+    let p = Provider::new(f, &cfg.base_url, &key, &cfg.model);
+    log10_genai::GenaiModel::new(p).map_err(|e| e.to_string())
+}
+
+#[derive(Clone)]
 struct Ctx<'a> {
     o: &'a Opts,
     store: Rc<FsStore>,
@@ -147,6 +171,8 @@ struct Ctx<'a> {
     name: &'a str,
     base_url: &'a str,
     key_env: &'a str,
+    /// Added to each row's format (`chat/genai`) when both wires run.
+    wire: &'a str,
 }
 
 async fn run_cell<M: Model>(
@@ -193,7 +219,10 @@ async fn run_cell_with_bytes<M: Model>(
             rows.len()
         );
         let tr = drive(&rig, w, &id, t.text, rounds).await;
-        let r = row(c.f, w, t, &tr, c.name, &c.o.price);
+        let mut r = row(c.f, w, t, &tr, c.name, &c.o.price);
+        if !c.wire.is_empty() {
+            r.format = format!("{}/{}", r.format, c.wire);
+        }
         let line = serde_json::to_string(&r).map_err(|e| e.to_string())?;
         append_line(&c.o.out.join("results.jsonl"), &line, c.key_env)?;
         rows.push(r);
@@ -260,6 +289,7 @@ pub fn execute(o: &Opts) -> Result<(Vec<Row>, String), String> {
                     name: &name,
                     base_url: base,
                     key_env: &key_env,
+                    wire: "",
                 };
                 let res = rt.block_on(async {
                     if let Some(v) = o.scripted {
@@ -283,14 +313,32 @@ pub fn execute(o: &Opts) -> Result<(Vec<Row>, String), String> {
                     } else {
                         let mut cfg = env.as_ref().map(|e| e.cfg.clone()).ok_or("no provider")?;
                         cfg.model = name.clone();
-                        run_cell(
-                            Rc::new(ConfiguredModel::new(cfg)),
-                            &c,
-                            &w,
-                            &o.tasks,
-                            &mut rows,
-                        )
-                        .await
+                        if o.wires == ["own"] {
+                            let m = Rc::new(ConfiguredModel::new(cfg));
+                            return run_cell(m, &c, &w, &o.tasks, &mut rows).await;
+                        }
+                        let tagged = o.wires.len() > 1;
+                        for (i, t) in o.tasks.iter().enumerate() {
+                            let mut order = o.wires.clone();
+                            if i % 2 == 1 {
+                                order.reverse();
+                            }
+                            for wire in order {
+                                let c = Ctx {
+                                    wire: if tagged { wire } else { "" },
+                                    ..c.clone()
+                                };
+                                let one = std::slice::from_ref(t);
+                                if wire == "genai" {
+                                    let m = genai_model(f, &cfg)?;
+                                    run_cell(Rc::new(m), &c, &w, one, &mut rows).await?;
+                                } else {
+                                    let m = ConfiguredModel::new(cfg.clone());
+                                    run_cell(Rc::new(m), &c, &w, one, &mut rows).await?;
+                                }
+                            }
+                        }
+                        Ok(())
                     }
                 });
                 if let Err(e) = res {
@@ -330,6 +378,7 @@ mod tests {
             formats: vec![f],
             effort: None,
             rounds: None,
+            wires: vec!["own"],
         }
     }
 

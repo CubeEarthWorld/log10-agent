@@ -1,0 +1,132 @@
+(* recover.mlw reads the log through a small copy of project.mlw's entries (`pent`), because
+   importing project.mlw (and core.mlw with it) makes every goal of recover.mlw time out. This
+   module ties the copy back to project.mlw: `find_res` is `find_result`, and `spec_go_p` is
+   the pairing of recover.mlw written with project.mlw's own `find_result`/`indexed`. *)
+
+module RecoverBridge
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use project.Project
+  use recover.Recover
+  use lemmas_k_rec.LemmasKRecS
+
+  (* mirrors the projection `recover.mlw` makes of a log into project.mlw's entries *)
+  function to_entry (e: pent) : entry =
+    match e with PTurn ids -> Turn 0 ids | PRes id -> Result id Ok 0 Nil | POth -> Admin 0 end
+
+  function entries_of (l: list pent) : list entry =
+    match l with Nil -> Nil | Cons e r -> Cons (to_entry e) (entries_of r) end
+
+  function tail_p (t: list (int, pent)) : list (int, entry) =
+    match t with Nil -> Nil | Cons (j, e) r -> Cons (j, to_entry e) (tail_p r) end
+
+  (* the pairing of recover.mlw, with project.mlw's `find_result` *)
+  function spec_calls_p (tail: list (int, entry)) (i: int) (cs: list call) (used: list int)
+    : sstep =
+    match cs with
+    | Nil -> { sp_out = Nil; sp_used = used }
+    | Cons c r -> (match find_result tail i used c.cl_id with
+      | None -> let rest = spec_calls_p tail i r used in
+        { sp_out = Cons { o_call = c; o_rec = (if retryable c then RcRetry else RcUnknown) }
+                     rest.sp_out;
+          sp_used = rest.sp_used }
+      | Some (j, _, _) -> spec_calls_p tail i r (Cons j used)
+      end)
+    end
+
+  function spec_go_p (tail: list (int, entry)) (es: list rentry) (i: int) (used: list int)
+    : sstep =
+    match es with
+    | Nil -> { sp_out = Nil; sp_used = used }
+    | Cons e r -> (match e with
+      | RTurn cs ->
+        let s = spec_calls_p tail i cs used in
+        let rest = spec_go_p tail r (i + 1) s.sp_used in
+        { sp_out = s.sp_out ++ rest.sp_out; sp_used = rest.sp_used }
+      | _ -> spec_go_p tail r (i + 1) used
+      end)
+    end
+
+  let rec lemma tail_ix (l: list pent) (n: int) : unit
+    variant { l }
+    ensures { tail_p (ix l n) = indexed (entries_of l) n }
+  = match l with Nil -> () | Cons _ r -> tail_ix r (n + 1) end
+
+  function pos_of (o: option (int, outcome, int)) : option int =
+    match o with None -> None | Some (j, _, _) -> Some j end
+
+  let rec lemma find_bridge (t: list (int, pent)) (i: int) (used: list int) (c: int) : unit
+    variant { t }
+    ensures { pos_of (find_result (tail_p t) i used c) = find_res t i used c }
+  = match t with
+    | Nil -> ()
+    | Cons (j, e) r ->
+      find_bridge r i used c;
+      assert { tail_p t = Cons (j, to_entry e) (tail_p r) };
+      (match e with
+       | PRes c' -> assert { to_entry (PRes c') = Result c' Ok 0 Nil }
+       | PTurn ids -> assert { to_entry (PTurn ids) = Turn 0 ids }
+       | POth -> assert { to_entry POth = Admin 0 }
+       end)
+    end
+
+  let rec lemma calls_bridge (t: list (int, pent)) (i: int) (cs: list call) (used: list int)
+    : unit
+    variant { cs }
+    ensures { spec_calls_p (tail_p t) i cs used = spec_calls t i cs used }
+  = match cs with
+    | Nil -> ()
+    | Cons c r ->
+      find_bridge t i used c.cl_id;
+      (match find_result (tail_p t) i used c.cl_id with
+       | None -> calls_bridge t i r used
+       | Some (j, _, _) -> calls_bridge t i r (Cons j used)
+       end)
+    end
+
+  let rec lemma go_bridge (t: list (int, pent)) (es: list rentry) (i: int) (used: list int)
+    : unit
+    variant { es }
+    ensures { spec_go_p (tail_p t) es i used = spec_go t es i used }
+  = match es with
+    | Nil -> ()
+    | Cons e r -> (match e with
+      | RTurn cs ->
+        calls_bridge t i cs used;
+        go_bridge t r (i + 1) (spec_calls t i cs used).sp_used
+      | _ -> go_bridge t r (i + 1) used
+      end)
+    end
+
+  (* R2 against project.mlw itself: recover.mlw's pairing, with project.mlw's `find_result`
+     over project.mlw's `indexed` of the same log *)
+  let lemma recover_is_project_pairing_p (es: list rentry) : unit
+    ensures { recover es
+      = (spec_go_p (indexed (entries_of (to_pent es)) 0) es 0 Nil).sp_out }
+  = recover_is_project_pairing es;
+    tail_ix (to_pent es) 0;
+    go_bridge (ix (to_pent es) 0) es 0 Nil
+
+  (* a Turn is complete for `match_calls` exactly when no call of it is open *)
+  let rec lemma match_spec (tail: list (int, entry)) (i: int) (used: list int)
+      (cs: list call) : unit
+    variant { cs }
+    ensures { match match_calls tail i used (call_ids cs) with
+      | Some (_, used') ->
+        (spec_calls_p tail i cs used).sp_out = Nil /\ (spec_calls_p tail i cs used).sp_used = used'
+      | None -> (spec_calls_p tail i cs used).sp_out <> Nil
+      end }
+  = match cs with
+    | Nil -> ()
+    | Cons c r -> (match find_result tail i used c.cl_id with
+      | None -> ()
+      | Some (j, _, _) -> match_spec tail i (Cons j used) r
+      end)
+    end
+
+end

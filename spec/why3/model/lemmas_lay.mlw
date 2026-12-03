@@ -1,0 +1,174 @@
+(* Proof scaffolding for the layers of `decide` across a label growth (see lemmas_mono):
+   a layer only tightens or becomes absent (`lay_le`), and the `top_layer` of three such
+   layers is `top_ok`. Not frozen. Kept apart from lemmas_decide so that the prover works
+   in a small context. *)
+
+module LemmasLay
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use core.Core
+  use lemmas_core.LemmasCore
+  use lemmas_hits.LemmasHits
+
+  predicate lay_le (a a': option (permit, list rule)) =
+    opt_layer_le a a' /\ (layer_value a = None -> layer_value a' = None)
+
+  let ghost replace_lay (a a' b b': option (permit, list rule))
+    requires { lay_le a a' } requires { lay_le b b' }
+    ensures { lay_le (replace_by a b) (replace_by a' b') }
+  = match b with
+    | Some (v, w) ->
+      match b' with
+      | None -> assert { layer_roles b = None }
+      | Some _ -> ()
+      end
+    | None -> ()
+    end
+
+  predicate top_ok (t t': option (permit, list rule)) =
+    opt_permit_le (layer_value t) (layer_value t')
+    /\ (layer_value t = None -> layer_value t' = None)
+    /\ (layer_value t' = Some Deny \/ roles_le (layer_roles t) (layer_roles t'))
+
+  let ghost dev_deny_mono (a a': option (permit, list rule))
+    requires { lay_le a a' } requires { dev_deny_of a }
+    ensures { dev_deny_of a' }
+    ensures { layer_value a' = Some Deny }
+  = match a with
+    | Some (Deny, _) -> (match a' with Some (_, _) -> () | None -> () end)
+    | _ -> ()
+    end
+
+  let ghost dev_deny_value (a: option (permit, list rule))
+    requires { dev_deny_of a }
+    ensures { layer_value a = Some Deny }
+  = match a with Some (Deny, _) -> () | _ -> () end
+
+  let ghost dev_some (a a': option (permit, list rule))
+    requires { lay_le a a' } requires { layer_value a' <> None }
+    ensures { layer_value a <> None }
+  = ()
+
+  let ghost replace_some (a b: option (permit, list rule))
+    requires { layer_value a <> None }
+    ensures { layer_value (replace_by a b) <> None }
+  = match b with
+    | Some (v, w) -> assert { replace_by a b = Some (v, w) }
+    | None -> assert { replace_by a b = a }
+    end
+
+  let ghost rank_le_deny (p: permit)
+    ensures { permit_rank p <= permit_rank Deny }
+  = match p with Allow -> () | Ask -> () | Deny -> () end
+
+  let ghost top_mono (dev dev' op op' ans ans': option (permit, list rule))
+    requires { lay_le dev dev' } requires { lay_le op op' } requires { lay_le ans ans' }
+    ensures { top_ok (top_layer dev op ans) (top_layer dev' op' ans') }
+  = replace_lay dev dev' op op';
+    replace_lay (replace_by dev op) (replace_by dev' op') ans ans';
+    if dev_deny_of dev then begin
+      dev_deny_mono dev dev';
+      assert { top_layer dev op ans = dev };
+      assert { top_layer dev' op' ans' = dev' }
+    end else if dev_deny_of dev' then begin
+      assert { top_layer dev' op' ans' = dev' };
+      dev_deny_value dev';
+      dev_some dev dev';
+      replace_some dev op;
+      replace_some (replace_by dev op) ans;
+      assert { layer_value (top_layer dev op ans) <> None };
+      match layer_value (top_layer dev op ans) with
+      | Some x -> rank_le_deny x
+      | None -> ()
+      end
+    end else begin
+      assert { top_layer dev op ans = replace_by (replace_by dev op) ans };
+      assert { top_layer dev' op' ans' = replace_by (replace_by dev' op') ans' }
+    end
+
+  let ghost layer_of_hits_some (h: list rule)
+    requires { h <> Nil }
+    ensures { layer_value (layer_of_hits h) <> None }
+  = match h with
+    | Nil -> ()
+    | Cons x t ->
+      let top = max_spec t (rule_spec x) in
+      let win = win_of h top in
+      let v = win_value win in
+      assert { layer_of_hits h =
+        Some (v, filter (fun (r: rule) -> permit_eq r.value v) win) }
+    end
+
+  (* the base value of a layer choice only grows, and is a deny when the top is *)
+  let ghost lob_mono (top top': option (permit, list rule)) (b: permit)
+    requires { opt_permit_le (layer_value top) (layer_value top') }
+    requires { layer_value top = None -> layer_value top' = None }
+    ensures { permit_rank (layer_or_base top b) <= permit_rank (layer_or_base top' b) }
+    ensures { layer_value top' = Some Deny -> layer_or_base top' b = Deny }
+  = match top with
+    | Some (v, _) -> (match top' with Some (v', _) -> () | None -> () end)
+    | None -> ()
+    end
+
+  (* the `ReadOnly` clamp and the restricted join of `decide_loose` keep the order *)
+  let ghost clamp_mono (p p': permit) (ro: bool)
+    requires { permit_rank p <= permit_rank p' }
+    ensures { permit_rank (if ro then Deny else p) <= permit_rank (if ro then Deny else p') }
+    ensures { p' = Deny -> (if ro then Deny else p') = Deny }
+  = ()
+
+  (* an allow rule of the hits is a rule of the list that matches and whose labels cover *)
+  let ghost allow_hit_props (r: rule) (rules: list rule) (s: subject) (ls: list int)
+    requires { mem r (hits rules s ls) }
+    requires { r.value = Allow }
+    ensures { mem r rules /\ matches r s /\ subset ls r.labels }
+  = ()
+
+  (* a rule of the winning spec in an allow layer is an allow rule that covers *)
+  let lemma win_member_props (r: rule) (rules: list rule) (s: subject) (ls: list int)
+    (x: rule) (t: list rule)
+    requires { hits rules s ls = Cons x t }
+    requires { mem r (Cons x t) }
+    requires { rule_spec r = max_spec t (rule_spec x) }
+    requires { win_value (win_of (Cons x t) (max_spec t (rule_spec x))) = Allow }
+    ensures { mem r rules /\ r.value = Allow /\ matches r s /\ subset ls r.labels }
+  = let h = Cons x t in
+    let top = max_spec t (rule_spec x) in
+    let win = win_of h top in
+    vfold_allow_only win Allow;
+    assert { mem r win };
+    assert { r.value = Allow };
+    allow_hit_props r rules s ls
+
+  (* the winner of an allow layer has an allow rule that matches and whose labels cover *)
+  let lemma layer_allow_rule (rules: list rule) (s: subject) (ls: list int) (w: list rule)
+    requires { layer rules s ls = Some (Allow, w) }
+    ensures { exists r. mem r rules /\ r.value = Allow /\ matches r s /\ subset ls r.labels }
+  = match hits rules s ls with
+    | Nil -> ()
+    | Cons x t ->
+      let top = max_spec t (rule_spec x) in
+      assert { win_value (win_of (Cons x t) top) = Allow };
+      max_spec_att t (rule_spec x);
+      if spec_eq top (rule_spec x) then assert { mem x (Cons x t) /\ rule_spec x = top }
+      else assert { exists r. mem r t /\ rule_spec r = top }
+    end
+
+
+  let lemma top_src (dev op ans: option (permit, list rule))
+    ensures { top_layer dev op ans = dev \/ top_layer dev op ans = op
+      \/ top_layer dev op ans = ans }
+  = match ans with
+    | Some _ -> ()
+    | None ->
+      match op with
+      | Some _ -> ()
+      | None -> ()
+      end
+    end
+
+end

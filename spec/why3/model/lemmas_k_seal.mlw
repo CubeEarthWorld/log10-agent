@@ -1,0 +1,13 @@
+(* Proof scaffolding for seal.mlw. *)
+
+module LemmasKSeal
+
+  use int.Int
+  use seal.Seal
+
+  let rec lemma takes_after (n: int) : unit
+    variant { n }
+    ensures { takes True n = 0 }
+  = if n > 0 then takes_after (n - 1)
+
+end

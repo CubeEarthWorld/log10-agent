@@ -1,0 +1,82 @@
+(* Evaluation helpers for concrete states (used by the witnesses and the statements). *)
+
+module ExtFactsB
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+  use ext_facts_d.ExtFactsD
+  use ext_facts_a.ExtFactsA
+
+  (* ---- evaluation helpers for concrete states ---- *)
+  lemma noclash_alone: forall s self d. (forall v. v <> self -> not (other_t s v) /\ not (other_r s v)) ->
+    (forall r. mem r d.d_roles -> s.bases[r.rn] = None) -> not (clash_apr s self d)
+  lemma noclash_en_alone: forall s self d. (forall v. v <> self -> not (other_t s v) /\ not (other_r s v)) -> not (clash_en s self d)
+  lemma provides_def: forall s u n r. provides s u n r <-> (active s u /\ mem r (adecl s u).d_roles /\ r.rn = n)
+
+  (* ---- evaluation lemmas for the session operations (used by the witnesses) ---- *)
+  lemma ms_sfz: forall s rl p u. (mk_sess s rl p).sfz[u] <-> active s u
+  lemma ms_sep: forall s rl p u. (mk_sess s rl p).sep[u] = (s.units[u]).epoch
+  lemma ms_prov: forall s rl p. (mk_sess s rl p).sprov = p /\ (mk_sess s rl p).sprov_ep = (if p >= 0 then (s.units[p]).epoch else -1)
+  lemma ms_bridge: forall s rl p. (mk_sess s rl p).sbridge <-> (rl.rstar \/ named_search s rl.rexts)
+  lemma read_done: forall s i u h. (s.sess[i]).live -> (s.sess[i]).sapr[u] = Some h -> (s.units[u]).present ->
+    (s.units[u]).epoch = (s.sess[i]).sep[u] -> (s.sess[i]).sfz[u] -> ver_ok s u h -> op_read s i u = Done s
+  lemma read_tamper: forall s i u h. (s.sess[i]).live -> (s.sess[i]).sapr[u] = Some h -> (s.units[u]).present ->
+    (s.units[u]).epoch = (s.sess[i]).sep[u] -> (s.sess[i]).sfz[u] -> (s.fl[u][h]).vin -> not (ver_ok s u h) -> op_read s i u = Refused Tab
+  lemma read_removed: forall s i u. (s.sess[i]).live -> (s.sess[i]).sapr[u] <> None ->
+    ((not (s.units[u]).present) \/ (s.units[u]).epoch <> (s.sess[i]).sep[u]) -> op_read s i u = Refused Tab
+  lemma read_inactive: forall s i u. (s.sess[i]).live -> (s.sess[i]).sapr[u] <> None -> (s.units[u]).present ->
+    (s.units[u]).epoch = (s.sess[i]).sep[u] -> not (s.sess[i]).sfz[u] -> op_read s i u = Refused Imp
+  lemma call_removed: forall s a i u n. (s.sess[i]).live ->
+    ((not (s.units[u]).present) \/ (s.units[u]).epoch <> (s.sess[i]).sep[u]) -> op_call s a i u n = Refused Tab
+
+  (* ---- list/array evaluation helpers ---- *)
+  lemma find_hit: forall t l n. t.tname = n -> find (Cons t l) n = Some t
+  lemma find_miss: forall t l n. t.tname <> n -> find (Cons t l) n = find l n
+  lemma app_nil_l: forall l: list tool. Nil ++ l = l
+  lemma utools_nomcp: forall s u. not (adecl s u).d_mcp -> utools s u = (adecl s u).d_tools
+  lemma utools_mcp_only: forall s u. (adecl s u).d_mcp -> (adecl s u).d_tools = Nil -> utools s u = s.mcp_live[u][aid (s.units[u]).approved]
+  lemma decl_v_adecl: forall s u. decl_v s u (aid (s.units[u]).approved) = adecl s u
+  lemma arr_named: forall s rl u n t. active s u -> (s.units[u]).mflag -> mem u rl.rexts -> find (utools s u) n = Some t ->
+    arr_at s rl u n = Some t
+  lemma arr_star: forall s rl u n t. active s u -> (s.units[u]).mflag -> rl.rstar -> not (mem u rl.rexts) -> find (utools s u) n = Some t ->
+    arr_at s rl u n = Some { t with texpo = Search }
+  lemma arr_none: forall s rl u n. find (utools s u) n = None -> arr_at s rl u n = None
+
+  (* ---- refusal lemmas used for the witnesses ---- *)
+  lemma approve_clash_refused: forall s id h v t t2. (s.units[id]).present -> not (s.units[id]).builtin ->
+    h = (s.units[id]).newest -> (s.fl[id][h]).vin -> (s.fl[id][h]).vdisk = h -> v <> id -> other_t s v ->
+    mem t (s.fl[id][h]).vdecl.d_tools -> mem t2 (adecl s v).d_tools -> t2.tname = t.tname ->
+    step s Person (Approve id h) = Refused Tab
+  lemma approve_role_clash_refused: forall s id h v r r2. (s.units[id]).present -> not (s.units[id]).builtin ->
+    h = (s.units[id]).newest -> (s.fl[id][h]).vin -> (s.fl[id][h]).vdisk = h -> v <> id -> other_r s v ->
+    mem r (s.fl[id][h]).vdecl.d_roles -> mem r2 (adecl s v).d_roles -> r2.rn = r.rn ->
+    step s Person (Approve id h) = Refused Tab
+  lemma enable_clash_refused: forall s a id v t t2. (s.units[id]).present -> ((s.units[id]).builtin \/ (s.units[id]).approved <> None) ->
+    v <> id -> other_t s v -> mem t (adecl s id).d_tools -> mem t2 (adecl s v).d_tools -> t2.tname = t.tname ->
+    step s a (Enable id) = Refused Tab
+  lemma enable_front_code_refused: forall s id. (s.units[id]).present -> ((s.units[id]).builtin \/ (s.units[id]).approved <> None) ->
+    not (clash_en s id (adecl s id)) -> conf (adecl s id) -> step s Front (Enable id) = Refused Tab
+  lemma enable_done: forall s a id. (s.units[id]).present -> ((s.units[id]).builtin \/ (s.units[id]).approved <> None) ->
+    not (clash_en s id (adecl s id)) -> (a = Person \/ not (conf (adecl s id))) -> step s a (Enable id) = Done (res_enable s id)
+  lemma reach_direct2: forall s l t n. mem n l -> (adecl s n).d_needs = Cons t Nil ->
+    reach s (Cons 0 (Cons 0 (Cons 0 (Cons 0 Nil)))) l t
+  lemma noclash_two: forall s self d v.
+    (forall w. w <> self -> w <> v -> not (other_t s w) /\ not (other_r s w)) ->
+    (other_t s v -> forall t t2. mem t d.d_tools -> mem t2 (adecl s v).d_tools -> t.tname <> t2.tname) ->
+    (other_r s v -> forall r r2. mem r d.d_roles -> mem r2 (adecl s v).d_roles -> r.rn <> r2.rn) ->
+    (other_t s v -> d.d_srv < 0 \/ (adecl s v).d_srv <> d.d_srv) ->
+    (forall r. mem r d.d_roles -> s.bases[r.rn] = None) -> not (clash_apr s self d)
+  lemma arr_none_unnamed: forall s rl u n. not (mem u rl.rexts) -> not rl.rstar -> arr_at s rl u n = None
+  lemma read_gone: forall s i u h. (s.sess[i]).live -> (s.sess[i]).sapr[u] = Some h -> (s.units[u]).present ->
+    (s.units[u]).epoch = (s.sess[i]).sep[u] -> (s.sess[i]).sfz[u] -> not (s.fl[u][h]).vin -> op_read s i u = Refused Imp
+  lemma no_reach_nil: forall s f t. not (reach s f Nil t)
+  lemma reach_leaf: forall s f l t. (forall n. mem n l -> n <> t /\ (adecl s n).d_needs = Nil) -> not (reach s f l t)
+  lemma to_mcp_nil: forall sv. to_mcp sv (Nil: list tool) = Nil
+  lemma to_mcp_cons: forall sv t r. to_mcp sv (Cons t r) = Cons { t with tname = 1000000 * (sv + 1) + t.tname } (to_mcp sv r)
+end

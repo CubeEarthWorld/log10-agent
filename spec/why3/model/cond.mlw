@@ -1,0 +1,138 @@
+(* Argument conditions and the end of `decide`: crates/log10-kernel/src/decide.rs
+   (holds, matches, unjudged, run).
+
+   Abstractions: a rule's `tool_matches && covers_touch` is the outcome `rtm`; the
+   conditions are an abstract type with `holds` already applied to the call's arguments
+   (`None` = cannot be judged); the three loosening layers' results (`layer`) are inputs
+   `e_dev_r`, `e_oper_r`, `e_ans_r` (they do not depend on `digests`: `win`, the only thing the
+   flag changes inside `layer`, is not part of the result modelled here); `Verdict::used` is
+   left out. The verdict reuses core.mlw (decision, finish, meet). *)
+
+module Cond
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use core.Core
+
+  type cond
+
+  (* mirrors crates/log10-kernel/src/decide.rs:holds *)
+  function holds (c: cond) : option bool
+
+  (* mirrors crates/log10-proto/src/lib.rs:Rule, reduced to what steps 5 and 6 read *)
+  type rl = {
+    rtm: bool;
+    rconds: list cond;
+    rvalue: permit;
+    rlabels: list int;
+    rroles: list int;
+  }
+
+  (* mirrors crates/log10-kernel/src/decide.rs:matches *)
+  predicate matches (r: rl) =
+    r.rtm = True /\ (forall c. mem c r.rconds -> holds c = Some True)
+
+  (* mirrors crates/log10-kernel/src/decide.rs:unjudged *)
+  predicate unjudged (r: rl) =
+    r.rconds <> Nil /\ r.rtm = True /\ (exists c. mem c r.rconds /\ holds c = None)
+
+  (* mirrors crates/log10-kernel/src/decide.rs:roles_of *)
+  function roles_of_l (r: rl) : option (list int) =
+    if r.rvalue = Ask /\ r.rroles <> Nil then Some r.rroles else None
+
+  (* a layer's result (`Won`, without the winning rules) *)
+  type won = { w_v: permit; w_roles: option (list int) }
+
+  type env = {
+    e_refused: bool;
+    e_floor: bool;
+    e_base: permit;
+    e_ro_change: bool;
+    e_rhit: bool;
+    e_labels: list int;
+    e_dev_r: option won;
+    e_oper_r: option won;
+    e_ans_r: option won;
+    e_dev: list rl;
+    e_oper: list rl;
+    e_ans: list rl;
+    e_proj: list rl;
+    e_votes: list rl;
+    e_labs: list rl;
+    e_mrules: list rl;
+  }
+
+  (* step 6's filter: `r.labels.is_subset(labels) && matches(r)` *)
+  function tsel (ls: list int) (rs: list rl) : list rl =
+    match rs with
+    | Nil -> Nil
+    | Cons r rest -> if subset r.rlabels ls /\ matches r then Cons r (tsel ls rest)
+      else tsel ls rest
+    end
+
+  function tight_d (d: decision) (ts: list rl) : decision =
+    match ts with
+    | Nil -> d
+    | Cons r rest -> tight_d (decision_join d (permit_to_decision r.rvalue)) rest
+    end
+
+  function tight_r (roles: option (list int)) (ts: list rl) : option (list int) =
+    match ts with
+    | Nil -> roles
+    | Cons r rest -> tight_r (meet roles (roles_of_l r)) rest
+    end
+
+  (* the seven sources the final escalation scans *)
+  function all_sources (e: env) : list rl =
+    e.e_dev ++ (e.e_oper ++ (e.e_ans ++ (e.e_proj ++ (e.e_votes
+      ++ (e.e_labs ++ e.e_mrules)))))
+
+  predicate any_unjudged (e: env) = exists r. mem r (all_sources e) /\ unjudged r
+
+  (* steps 6, the escalation, and `finish` *)
+  function cont (e: env) (d: decision) (roles: option (list int)) : verdict =
+    let ts = tsel e.e_labels (e.e_proj ++ (e.e_votes ++ (e.e_labs ++ e.e_mrules))) in
+    let d1 = tight_d d ts in
+    let r1 = tight_r roles ts in
+    let d2 = if d1 = AllowD /\ any_unjudged e then AskD else d1 in
+    finish d2 r1 e.e_floor
+
+  function early (e: env) : verdict = finish DenyD None e.e_floor
+
+  predicate dev_deny (e: env) = match e.e_dev_r with
+    | Some w -> w.w_v = Deny
+    | None -> false
+    end
+
+  (* steps 3 and 4: the layers replace the base in order; a developer deny sticks *)
+  function step3 (e: env) : won =
+    let dev = match e.e_dev_r with
+      | Some w -> w
+      | None -> { w_v = e.e_base; w_roles = None }
+      end in
+    if dev_deny e then dev
+    else match e.e_ans_r with
+      | Some w -> w
+      | None -> match e.e_oper_r with Some w -> w | None -> dev end
+      end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:run; `digests` only enables the two early
+     returns, which skip the digest bookkeeping. *)
+  function run (digests: bool) (e: env) : verdict =
+    if e.e_refused then early e
+    else if e.e_floor then
+      (if dev_deny e then (if digests then cont e DenyD None else early e)
+       else cont e AskHuman None)
+    else
+      let w = step3 e in
+      let p = if e.e_ro_change then Deny else w.w_v in
+      let d0 = permit_to_decision p in
+      if not digests /\ d0 = DenyD then early e
+      else
+        let d = if decision_rank d0 < 2 /\ e.e_rhit then AskHuman else d0 in
+        cont e d w.w_roles
+
+end

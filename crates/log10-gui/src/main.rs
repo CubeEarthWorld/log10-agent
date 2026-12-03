@@ -4,10 +4,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
+use log10_host::db;
+mod artifacts;
 mod assets;
-#[path = "../../log10-host/src/db.rs"]
-#[allow(dead_code, reason = "shared DB module with log10-host")]
-mod db;
+mod ext;
 mod files;
 mod gate;
 mod link;

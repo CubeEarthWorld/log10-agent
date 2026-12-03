@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod connections;
 mod exec;
 mod ext_cmd;
 mod mcp;
@@ -13,6 +14,7 @@ use args::{Cmd, Serve};
 use log10_host::Host;
 use log10_host::config::{self, ConfiguredModel, ProviderConfig};
 use log10_host::roles::Loaded;
+use log10_host::secrets::Secrets;
 use log10_host::store::{FsStore, Store};
 use log10_host::tool::{Extension, FsHome};
 use log10_kernel::seal::Seal;
@@ -22,7 +24,8 @@ use std::process::{ExitCode, Stdio};
 use std::rc::Rc;
 
 /// Provider settings: environment variables over `home/config.json`. The key itself is read at
-/// send time (from `cfg.api_key_env`, or the key file `key` names) and is never stored or printed.
+/// send time (from `cfg.api_key_env`, or the secret store under the key id `key`) and is never
+/// written to a file or printed.
 struct Provider {
     cfg: ProviderConfig,
     effort: Option<String>,
@@ -35,16 +38,26 @@ fn var(name: &str) -> Option<String> {
 }
 
 impl Provider {
-    fn model(self) -> Result<ConfiguredModel, String> {
-        let mut m = ConfiguredModel::new(self.cfg);
+    fn model(self, secrets: Rc<dyn Secrets>) -> Result<ConfiguredModel, String> {
+        let mut m = ConfiguredModel::new(self.cfg).with_secrets(secrets);
         if let Some(h) = &self.home {
             m = m.with_providers(h)?;
         }
         match (self.home, self.key) {
-            (Some(h), Some(id)) => m.with_key_file(&h, &id),
+            (Some(h), Some(id)) => m.with_key(&h, &id),
             _ => Ok(m),
         }
     }
+}
+
+/// The OS secret store, after moving any `home/keys` files into it (E5). Its notices name key
+/// ids, never keys, and go to stderr.
+async fn secrets(home: &Path) -> Rc<dyn Secrets> {
+    let s = log10_secrets::OsSecrets::open("log10");
+    for n in log10_secrets::migrate(home, &s).await {
+        writeln!(std::io::stderr(), "log10: {n}").ok();
+    }
+    Rc::new(s)
 }
 
 /// `home` is where `config.json` and `keys/` live; `None` reads no file.
@@ -119,17 +132,12 @@ fn provider_in(
     let kind = explicit_kind.ok_or(
         "set LOG10_PROVIDER (or \"provider\" in config.json) to anthropic, openai-chat or openai-responses",
     )?;
-    let openai = "https://api.openai.com/v1";
-    let (name, base, key) = match kind.as_str() {
-        "anthropic" => (
-            "anthropic",
-            "https://api.anthropic.com/v1",
-            "ANTHROPIC_API_KEY",
-        ),
-        "openai-chat" => ("chat", openai, "OPENAI_API_KEY"),
-        "openai-responses" => ("responses", openai, "OPENAI_API_KEY"),
-        k => return Err(format!("unknown provider `{k}`")),
-    };
+    let b = log10_genai::providers::kind(&kind).ok_or(format!("unknown provider `{kind}`"))?;
+    let (name, base, key) = (
+        config::format_of(b.adapter).unwrap_or("chat"),
+        b.base_url,
+        b.env,
+    );
     let model = model
         .map(String::from)
         .or_else(|| var("LOG10_MODEL"))
@@ -160,24 +168,10 @@ fn provider_from_gui_db(
     file: &config::FileConfig,
     var: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<Provider>, String> {
-    let mut rows = log10_host::db::list_providers(home)?;
-    if rows.is_empty() {
-        let from_toml = config::load_providers(home)?;
-        for (name, c) in from_toml {
-            rows.insert(
-                name,
-                log10_host::db::ProviderRow {
-                    format: c.format,
-                    base_url: c.base_url,
-                    api_key_env: c.api_key_env,
-                    key: String::new(),
-                    enabled: true,
-                },
-            );
-        }
-    }
-    let enabled: Vec<(String, log10_host::db::ProviderRow)> =
-        rows.into_iter().filter(|(_, r)| r.enabled).collect();
+    let enabled: Vec<(String, config::Connection)> = config::load_table(home)?
+        .into_iter()
+        .filter(|(_, c)| c.enabled)
+        .collect();
     if enabled.is_empty() {
         return Ok(None);
     }
@@ -194,13 +188,12 @@ fn provider_from_gui_db(
                 .and_then(|p| enabled.iter().find(|(n, _)| n == p))
         })
         .or_else(|| {
-            enabled.iter().find(|(_, r)| {
-                (!r.key.is_empty() && home.join("keys").join(&r.key).exists())
-                    || (!r.api_key_env.is_empty() && var(&r.api_key_env).is_some())
-            })
+            enabled
+                .iter()
+                .find(|(_, c)| c.key == config::SECRET || c.env().is_some_and(|e| var(e).is_some()))
         })
         .or_else(|| enabled.first());
-    let Some((prov_name, row)) = chosen else {
+    let Some((prov_name, conn)) = chosen else {
         return Ok(None);
     };
     let cache = log10_host::db::list_model_cache(home).unwrap_or_default();
@@ -223,31 +216,24 @@ fn provider_from_gui_db(
                 .map(|m| m.id.clone())
         })
         .unwrap_or_else(|| {
-            if row.format == "anthropic" {
+            if conn.adapter == "anthropic" {
                 "claude-sonnet-4-5".into()
             } else {
                 "gpt-4o".into()
             }
         });
     let env_key = var("LOG10_API_KEY_ENV");
-    let key_file = if env_key.is_some() {
-        None
-    } else if !row.key.is_empty() {
-        Some(row.key.clone())
-    } else if home.join("keys").join(prov_name).exists() {
-        Some(prov_name.clone())
-    } else {
-        file.key.clone()
-    };
+    // A stored key is the connection's own (its name and origin).
+    let key_file = (env_key.is_none() && conn.key == config::SECRET).then(|| prov_name.clone());
     let cfg = ProviderConfig {
-        format: row.format.clone(),
+        format: config::format_of(&conn.adapter).unwrap_or("chat").into(),
         base_url: var("LOG10_BASE_URL")
             .or_else(|| file.base_url.clone())
-            .unwrap_or_else(|| row.base_url.clone()),
+            .unwrap_or_else(|| conn.base_url.clone()),
         model: chosen_model,
         api_key_env: env_key
             .or_else(|| file.api_key_env.clone())
-            .unwrap_or_else(|| row.api_key_env.clone()),
+            .unwrap_or_else(|| conn.env().unwrap_or_default().into()),
     };
     Ok(Some(Provider {
         cfg,
@@ -291,10 +277,20 @@ pub(crate) struct Wiring<S: Store + 'static, M: log10_host::model::Model + 'stat
     recall: log10_ext::recall::Recall<S, M>,
     lead: log10_ext::lead::Lead<S, M>,
     browser: Option<Rc<log10_browser::Browser>>,
+    /// The skills and command tools of the approved units, made again for each registry
+    /// generation (a unit approved while the Host runs reaches the next sessions).
+    declare: log10_host::host::Declare,
 }
 
 impl<S: Store + 'static, M: log10_host::model::Model + 'static> Wiring<S, M> {
+    /// What makes the approved units' declared extensions ([`Host::set_declared`]); a caller
+    /// that starts a session before [`Wiring::bind`] sets it first.
+    pub(crate) fn declare(&self) -> log10_host::host::Declare {
+        Rc::clone(&self.declare)
+    }
+
     pub(crate) fn bind(&self, host: &Rc<Host<S, M>>) {
+        host.set_declared(Rc::clone(&self.declare));
         self.agents.bind(host);
         self.schedules.bind(host);
         self.recall.bind(host);
@@ -354,17 +350,37 @@ async fn setup_with_mcp<S: Store + 'static, M: log10_host::model::Model + 'stati
     schedules.on_fire(Rc::new(move |owner, text, labels| {
         lead_fire.fired(owner, text, labels)
     }));
+    // The MCP servers of the home's `mcp.toml` a person approved start now, each root in a cell
+    // of its own; the units' servers come with each registry generation (`declare`).
+    let (shell, os_cell) = (cmd_shell(&cell), cell.kind == "os");
+    let mcp = if with_mcp {
+        let http: Rc<dyn log10_ext::mcp::Http> = Rc::clone(&fetch) as _;
+        Some(log10_ext::mcp::load(Rc::clone(&h), Rc::new(cell), Some(http)).await?)
+    } else {
+        None
+    };
+    let declare = log10_ext::units::declare(Rc::clone(&h), shell, mcp.clone());
+    // The memory's embedding model; a listing (`with_mcp` false) reaches no connection. A bad
+    // `embed-model` is said once and leaves none: the memory tool then says so.
+    let mut embed = log10_genai::GenaiEmbed::new(Vec::new()).map_err(|e| e.to_string())?;
+    if with_mcp {
+        let port = connections::Port {
+            home: home.to_path_buf(),
+            secrets: Rc::new(log10_secrets::OsSecrets::open("log10")),
+        };
+        match port.embed().await {
+            Ok(e) => embed = e,
+            Err(e) => {
+                writeln!(std::io::stderr(), "log10: long-term memory: {e}").ok();
+            }
+        }
+    }
     let mut ext: Vec<Rc<dyn Extension>> = vec![
-        log10_ext::files::extension(cell.kind == "os"),
+        log10_ext::files::extension(os_cell),
         log10_ext::instructions::extension(),
         log10_ext::front::extension(),
         log10_ext::media::extension(),
-        log10_ext::memory::extension(Rc::clone(&h)),
-        log10_ext::skills::extension(Rc::clone(&h)),
-        log10_ext::commands::extension_for_cell(
-            h.as_ref(),
-            log10_cell::Shell::for_cell(cell.kind == "os").name() == "cmd",
-        )?,
+        log10_ext::long_term_memory::extension(home.to_path_buf(), Rc::new(embed)),
         log10_ext::web::extension(
             Rc::clone(&h),
             Rc::clone(&fetch) as Rc<dyn log10_ext::web::Fetch>,
@@ -374,11 +390,38 @@ async fn setup_with_mcp<S: Store + 'static, M: log10_host::model::Model + 'stati
         Rc::new(recall.clone()),
         Rc::new(log10_ext::lead::Proposals::new(home.to_path_buf())),
     ];
-    // The MCP servers a person approved start now, each root in a cell of its own.
-    if with_mcp {
-        let http: Rc<dyn log10_ext::mcp::Http> = fetch;
-        ext.push(log10_ext::mcp::load(h, Rc::new(cell), Some(http)).await?);
-    }
+    // system-one (extensions.md §6.3): registers its tool only when its key is stored.
+    // Skip OS keyring probe on `--dump-request` (`!with_mcp`) to keep startup & RSS under budget.
+    let key = if !with_mcp {
+        None
+    } else {
+        match log10_host::secrets::HomeId::load(home) {
+            Ok(hid) => {
+                let name = log10_host::secrets::SecretName::unit(
+                    &hid,
+                    log10_systemone::ID,
+                    None,
+                    log10_systemone::KEY,
+                );
+                let store = log10_secrets::OsSecrets::open("log10");
+                // Removals a secret's deletion stopped are tried again at each start (§5.1).
+                let st = log10_host::ext::state(&log10_host::tool::FsHome(home.to_path_buf()));
+                if st.values().any(|r| r.removing) {
+                    for e in log10_host::ext::finish_removals(home, &[], &store).await {
+                        writeln!(std::io::stderr(), "log10: {e}").ok();
+                    }
+                }
+                log10_host::secrets::Secrets::get(&store, &name)
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            Err(_) => None,
+        }
+    };
+    let egress = Rc::clone(&fetch) as Rc<dyn log10_systemone::Egress>;
+    ext.push(log10_systemone::extension(key, egress));
+    ext.extend(mcp.map(|m| m as Rc<dyn Extension>));
     #[cfg(windows)]
     let browser = std::env::current_exe()
         .ok()
@@ -408,8 +451,14 @@ async fn setup_with_mcp<S: Store + 'static, M: log10_host::model::Model + 'stati
         recall,
         lead,
         browser,
+        declare,
     };
     Ok((ext, log10_host::roles::load(home)?, wiring))
+}
+
+/// A command tool's `{arg}` quoting is POSIX: refused where the cell's shell is `cmd.exe`.
+fn cmd_shell(cell: &mcp::CellPlatform) -> bool {
+    log10_cell::Shell::for_cell(cell.kind == "os").name() == "cmd"
 }
 
 /// The process's one Seal, taken at entry and leaked so the Host holds it for the whole run.
@@ -438,90 +487,19 @@ struct ServeModel {
     home: PathBuf,
     model_flag: Option<String>,
     cached: std::cell::RefCell<Option<CachedModel>>,
+    secrets: Rc<dyn Secrets>,
 }
 
-const BUILTIN_ENV_PROVIDERS: &[(&str, &str, &str, &str)] = &[
-    (
-        "anthropic",
-        "anthropic",
-        "https://api.anthropic.com/v1",
-        "ANTHROPIC_API_KEY",
-    ),
-    (
-        "openai",
-        "responses",
-        "https://api.openai.com/v1",
-        "OPENAI_API_KEY",
-    ),
-    (
-        "gemini",
-        "chat",
-        "https://generativelanguage.googleapis.com/v1beta/openai",
-        "GEMINI_API_KEY",
-    ),
-    (
-        "openrouter",
-        "chat",
-        "https://openrouter.ai/api/v1",
-        "OPENROUTER_API_KEY",
-    ),
-    (
-        "opencode",
-        "chat",
-        "https://opencode.ai/zen/v1",
-        "OPENCODE_API_KEY",
-    ),
-    (
-        "opencode-go",
-        "chat",
-        "https://opencode.ai/zen/go/v1",
-        "OPENCODE_API_KEY",
-    ),
-    (
-        "deepseek",
-        "chat",
-        "https://api.deepseek.com/v1",
-        "DEEPSEEK_API_KEY",
-    ),
-    (
-        "groq",
-        "chat",
-        "https://api.groq.com/openai/v1",
-        "GROQ_API_KEY",
-    ),
-    ("xai", "chat", "https://api.x.ai/v1", "XAI_API_KEY"),
-    (
-        "mistral",
-        "chat",
-        "https://api.mistral.ai/v1",
-        "MISTRAL_API_KEY",
-    ),
-    (
-        "together",
-        "chat",
-        "https://api.together.xyz/v1",
-        "TOGETHER_API_KEY",
-    ),
-    (
-        "fireworks",
-        "chat",
-        "https://api.fireworks.ai/inference/v1",
-        "FIREWORKS_API_KEY",
-    ),
-    (
-        "perplexity",
-        "chat",
-        "https://api.perplexity.ai",
-        "PERPLEXITY_API_KEY",
-    ),
-];
-
+/// When the session's connection cannot be used: the built-in one it names if its variable is
+/// set, else the first enabled connection (one with a key first), else any built-in whose
+/// variable is set and that the person did not turn off.
 fn fallback_gui_provider(
     home: &Path,
     settings: &log10_host::model::Settings,
 ) -> Result<Provider, String> {
+    use log10_genai::providers::{BUILTINS, Builtin};
     let cache = log10_host::db::list_model_cache(home).unwrap_or_default();
-    let db_providers = log10_host::db::list_providers(home).unwrap_or_default();
+    let table = config::load_table(home).unwrap_or_default();
     let pick_model = |prov: &str| {
         if !settings.model.is_empty() {
             settings.model.clone()
@@ -533,75 +511,51 @@ fn fallback_gui_provider(
                 .unwrap_or_else(|| "default".into())
         }
     };
-    if let Some(req_name) = settings.provider.as_deref() {
-        if let Some(row) = db_providers.get(req_name).filter(|r| r.enabled) {
-            return Ok(Provider {
-                cfg: ProviderConfig {
-                    format: row.format.clone(),
-                    base_url: row.base_url.clone(),
-                    model: pick_model(req_name),
-                    api_key_env: row.api_key_env.clone(),
-                },
-                effort: None,
-                home: Some(home.to_path_buf()),
-                key: (!row.key.is_empty()).then(|| row.key.clone()),
-            });
-        }
-        if !db_providers.contains_key(req_name)
-            && let Some((name, fmt, url, env_name)) = BUILTIN_ENV_PROVIDERS
-                .iter()
-                .find(|(n, _, _, e)| *n == req_name && var(e).is_some())
-        {
-            return Ok(Provider {
-                cfg: ProviderConfig {
-                    format: (*fmt).into(),
-                    base_url: (*url).into(),
-                    model: pick_model(name),
-                    api_key_env: (*env_name).into(),
-                },
-                effort: None,
-                home: Some(home.to_path_buf()),
-                key: None,
-            });
-        }
+    let from_builtin = |b: &Builtin| Provider {
+        cfg: ProviderConfig {
+            format: config::format_of(b.adapter).unwrap_or("chat").into(),
+            base_url: b.base_url.into(),
+            model: pick_model(b.name),
+            api_key_env: b.env.into(),
+        },
+        effort: None,
+        home: Some(home.to_path_buf()),
+        key: None,
+    };
+    if let Some(req) = settings.provider.as_deref()
+        && !table.contains_key(req)
+        && let Some(b) = BUILTINS
+            .iter()
+            .find(|b| b.name == req && var(b.env).is_some())
+    {
+        return Ok(from_builtin(b));
     }
-    if let Some((name, row)) = db_providers
+    let enabled = || table.iter().filter(|(_, c)| c.enabled);
+    if let Some((name, c)) = enabled()
+        .find(|(_, c)| c.key != config::NO_KEY || c.env().is_some_and(|e| var(e).is_some()))
+        .or_else(|| enabled().next())
+    {
+        return Ok(Provider {
+            cfg: ProviderConfig {
+                format: config::format_of(&c.adapter).unwrap_or("chat").into(),
+                base_url: c.base_url.clone(),
+                model: pick_model(name),
+                api_key_env: c.env().unwrap_or_default().into(),
+            },
+            effort: None,
+            home: Some(home.to_path_buf()),
+            key: (c.key == config::SECRET).then(|| name.clone()),
+        });
+    }
+    BUILTINS
         .iter()
-        .find(|(_, r)| {
-            r.enabled
-                && (!r.key.is_empty() || var(&r.api_key_env).is_some() || r.api_key_env.is_empty())
+        .find(|b| {
+            !table.get(b.name).is_some_and(|c| !c.enabled)
+                && !b.env.is_empty()
+                && var(b.env).is_some()
         })
-        .or_else(|| db_providers.iter().find(|(_, r)| r.enabled))
-    {
-        return Ok(Provider {
-            cfg: ProviderConfig {
-                format: row.format.clone(),
-                base_url: row.base_url.clone(),
-                model: pick_model(name),
-                api_key_env: row.api_key_env.clone(),
-            },
-            effort: None,
-            home: Some(home.to_path_buf()),
-            key: (!row.key.is_empty()).then(|| row.key.clone()),
-        });
-    }
-    if let Some((name, fmt, url, env_name)) = BUILTIN_ENV_PROVIDERS
-        .iter()
-        .find(|(n, _, _, e)| !db_providers.get(*n).is_some_and(|r| !r.enabled) && var(e).is_some())
-    {
-        return Ok(Provider {
-            cfg: ProviderConfig {
-                format: (*fmt).into(),
-                base_url: (*url).into(),
-                model: pick_model(name),
-                api_key_env: (*env_name).into(),
-            },
-            effort: None,
-            home: Some(home.to_path_buf()),
-            key: None,
-        });
-    }
-    Err("set LOG10_PROVIDER (or configure a provider in Settings)".into())
+        .map(from_builtin)
+        .ok_or_else(|| "set LOG10_PROVIDER (or configure a provider in Settings)".into())
 }
 
 impl log10_host::model::Model for ServeModel {
@@ -654,7 +608,10 @@ impl log10_host::model::Model for ServeModel {
                     fb
                 }
             };
-            let built = Rc::new(p.model().map_err(log10_host::error::Error::Config)?);
+            let built = Rc::new(
+                p.model(self.secrets.clone())
+                    .map_err(log10_host::error::Error::Config)?,
+            );
             *self.cached.borrow_mut() = Some(CachedModel {
                 db_stamp,
                 toml_stamp,
@@ -681,11 +638,6 @@ fn serve(o: &Serve, seal: &'static Seal) -> Result<i32, String> {
     let effort = provider(o.model.as_deref(), Some(&home))
         .ok()
         .and_then(|p| p.effort);
-    let model = Rc::new(ServeModel {
-        home: home.clone(),
-        model_flag: o.model.clone(),
-        cached: std::cell::RefCell::new(None),
-    });
     let store = Rc::new(store(&home)?);
     let resident =
         mcp::CellPlatform::resident(&home, std::env::current_dir().map_err(|e| e.to_string())?);
@@ -693,6 +645,20 @@ fn serve(o: &Serve, seal: &'static Seal) -> Result<i32, String> {
     // live in them.
     let rt = runtime()?;
     let local = tokio::task::LocalSet::new();
+    let secrets = local.block_on(&rt, secrets(&home));
+    let port = Rc::new(connections::Port {
+        home: home.clone(),
+        secrets: Rc::clone(&secrets),
+    });
+    let model = Rc::new(connections::LocalChat::new(
+        &home,
+        ServeModel {
+            home: home.clone(),
+            model_flag: o.model.clone(),
+            cached: std::cell::RefCell::new(None),
+            secrets,
+        },
+    ));
     let child_home = home.clone();
     let child_seq = std::cell::Cell::new(0_u64);
     let cells: log10_ext::agents::Cells = Rc::new(move |ws: &Path| {
@@ -713,7 +679,8 @@ fn serve(o: &Serve, seal: &'static Seal) -> Result<i32, String> {
         Host::new(store, model, seal, home.clone(), ext, roles.roles)
             .map_err(|e| e.to_string())?
             .with_role_data(roles.data)
-            .with_effort(effort),
+            .with_effort(effort)
+            .with_providers(port),
     );
     wiring.bind(&host);
     local.block_on(&rt, async {
@@ -1054,21 +1021,83 @@ fn desktop_role() -> Result<i32, String> {
     Err("desktop role is only supported on Windows so far".into())
 }
 
-/// `log10 ext ...` (the MCP servers and bundles of the user's home).
-fn ext(args: &[String]) -> Result<i32, String> {
+/// The words of `log10 ext ...` and its `--home`. After `--` every word is a value as given
+/// (the GUI passes a page's values there, so a value never reads as a flag).
+fn ext_args(args: &[String]) -> (Vec<String>, Option<PathBuf>) {
     let (mut rest, mut flag, mut it) = (Vec::new(), None, args.iter());
     while let Some(a) = it.next() {
-        if a == "--home" {
-            flag = it.next().map(PathBuf::from);
-        } else {
-            rest.push(a.clone());
+        match a.as_str() {
+            "--" => {
+                rest.extend(it.by_ref().cloned());
+            }
+            "--home" => flag = it.next().map(PathBuf::from),
+            _ => rest.push(a.clone()),
         }
     }
+    (rest, flag)
+}
+
+/// `log10 ext ...` (the MCP servers and bundles of the user's home).
+fn ext(args: &[String]) -> Result<i32, String> {
+    let (rest, flag) = ext_args(args);
     let home = home(flag.as_deref())?;
     let p = mcp::CellPlatform::resident(&home, home.clone());
     let fs = FsHome(home.clone());
     let check = |n: &str| log10_ext::mcp::approval(&fs, &p, n);
-    ext_cmd::run(&rest, &home, &mut std::io::stdout().lock(), &check)
+    let rt = runtime()?;
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let (shared, declare) = cli_extensions(&home).await?;
+        let builtins = units_of(&shared, &declare)?;
+        let secrets = log10_secrets::OsSecrets::open("log10");
+        // Tools, roles and MCP servers against everything registered; the unit's commands pinned.
+        let unit_check = log10_ext::units::checker(&home, &shared, cmd_shell(&p), Some(&p));
+        let cx = ext_cmd::Ctx {
+            builtins: &builtins,
+            approvals: &check,
+            secrets: &secrets,
+            confirm: &ext_cmd::confirm,
+            check: &unit_check,
+            get: &log10_host::fetch::HttpFetch::new().map_err(|e| e.to_string())?,
+        };
+        ext_cmd::run(&rest, &home, &mut std::io::stdout().lock(), &cx).await
+    })
+}
+
+/// The built-in units of this build, as the Host gathers them from its extensions
+/// (`Host::builtin_units`): `log10 ext` and the TUI list the same units the Host runs. What
+/// sits beside this executable counts (the browser only with its engine).
+pub(crate) async fn builtin_units(home: &Path) -> Result<Vec<log10_host::ext::Manifest>, String> {
+    let (ext, declare) = cli_extensions(home).await?;
+    units_of(&ext, &declare)
+}
+
+/// The extensions a Host of this build shares between generations, and its declared ones' maker:
+/// what `log10 ext` counts as registered. Without the MCP servers (they would start).
+async fn cli_extensions(
+    home: &Path,
+) -> Result<(Vec<Rc<dyn Extension>>, log10_host::host::Declare), String> {
+    let platform = mcp::CellPlatform::resident(home, home.to_path_buf());
+    let cells: log10_ext::agents::Cells =
+        Rc::new(|_| Rc::new(log10_host::cell::NoCell) as Rc<dyn log10_host::cell::Cell>);
+    let (ext, _, wiring) =
+        setup_with_mcp::<FsStore, ServeModel>(home, platform, cells, false).await?;
+    Ok((ext, wiring.declare))
+}
+
+/// The built-in units `ext` and the declared extensions bring; the MCP extension brings only its
+/// own unit.
+fn units_of(
+    ext: &[Rc<dyn Extension>],
+    declare: &log10_host::host::Declare,
+) -> Result<Vec<log10_host::ext::Manifest>, String> {
+    let mut all = ext.to_vec();
+    all.extend(declare(&[])?);
+    let mut units = log10_host::host::builtin_units(&all);
+    if !units.iter().any(|u| u.id == "mcp") {
+        units.push(log10_host::ext::Manifest::builtin("mcp"));
+    }
+    Ok(units)
 }
 
 fn say(out: &mut impl Write, s: String) -> Result<i32, String> {
@@ -1165,6 +1194,45 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// A page's value after `--` stays a value: it cannot move the home.
+    #[test]
+    fn ext_values_after_the_separator_are_not_flags() {
+        let a: Vec<String> = ["--home", "/h", "set", "u", "k", "--", "--home", "--json"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let (rest, home) = ext_args(&a);
+        assert_eq!(home, Some(PathBuf::from("/h")));
+        assert_eq!(rest, ["set", "u", "k", "--home", "--json"]);
+    }
+
+    /// `log10 ext` sees the units the Host registers, not a list of its own.
+    #[test]
+    fn ext_lists_the_builds_units() {
+        let home = std::env::temp_dir().join(format!("log10-units-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap_or_default();
+        let units = runtime()
+            .and_then(|rt| tokio::task::LocalSet::new().block_on(&rt, builtin_units(&home)))
+            .unwrap_or_default();
+        std::fs::remove_dir_all(&home).ok();
+        let ids: Vec<&str> = units.iter().map(|u| u.id.as_str()).collect();
+        for want in [
+            "files",
+            "skills",
+            "artifacts",
+            "agents",
+            "mcp",
+            "system-one",
+            "stats",
+            "diff",
+            "files-view",
+        ] {
+            assert!(ids.contains(&want), "{want} missing from {ids:?}");
+        }
+        // The browser comes only with its engine beside the executable (not in a test).
+        assert!(!ids.contains(&"browser"));
+    }
+
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| {
             pairs
@@ -1197,12 +1265,11 @@ mod tests {
     }
 
     #[test]
-    fn writing_a_home_and_key_stays_inside_the_log10_folder() {
+    fn writing_a_home_stays_inside_the_log10_folder() {
         let base = scratch("old");
         let b = base.display().to_string();
         let h = default_home(true, &env(&[("LOCALAPPDATA", &b)])).unwrap();
         FsStore::open(h.join("store")).unwrap();
-        config::write_key(&h, "main", "sk-test").unwrap();
         std::fs::write(h.join("config.json"), "{}").unwrap();
         let names: Vec<_> = std::fs::read_dir(&base)
             .unwrap()
@@ -1210,7 +1277,7 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(names, ["log10"]);
-        assert!(h.join("config.json").is_file() && h.join("keys").is_dir());
+        assert!(h.join("config.json").is_file());
         std::fs::remove_dir_all(&base).ok();
     }
 

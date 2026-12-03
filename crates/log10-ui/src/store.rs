@@ -8,6 +8,9 @@ pub struct Slot {
     /// The last applied delta (or the snapshot's number).
     pub seq: Option<Seq>,
     pub state: Option<State>,
+    /// Monotonic revision incremented on every `state` mutation (Snapshot or applied Delta)
+    /// so views can memoize derived projections in O(1).
+    pub rev: u64,
     /// Waiting for a snapshot: deltas are dropped meanwhile.
     pub stale: bool,
     /// Session topics: the streamed text of the turn in progress (replaced by the finished Turn).
@@ -33,6 +36,7 @@ impl Slot {
             Event::Snapshot { seq, state, .. } => {
                 self.seq = Some(seq);
                 self.state = Some(state);
+                self.rev = self.rev.wrapping_add(1);
                 self.stale = false;
                 // A stream cut by a lost Host never ends; a live one resends its next pieces.
                 self.partial.clear();
@@ -52,6 +56,7 @@ impl Slot {
                     return Effect::Resubscribe(topic.clone());
                 }
                 self.seq = Some(seq);
+                self.rev = self.rev.wrapping_add(1);
                 Effect::Changed(topic.clone())
             }
             Event::Partial { text, .. } => {
@@ -69,7 +74,7 @@ impl Slot {
                 self.ended = Some(outcome);
                 Effect::Changed(topic.clone())
             }
-            Event::Reply { .. } | Event::Groups { .. } => Effect::None,
+            Event::Reply { .. } | Event::Groups { .. } | Event::Models { .. } => Effect::None,
         }
     }
 
@@ -138,7 +143,7 @@ pub fn topic_of(ev: &Event) -> Option<Topic> {
         Event::Partial { session, .. }
         | Event::PartialReset { session }
         | Event::TurnDone { session, .. } => Some(Topic::Session(session.clone())),
-        Event::Reply { .. } | Event::Groups { .. } => None,
+        Event::Reply { .. } | Event::Groups { .. } | Event::Models { .. } => None,
     }
 }
 
@@ -343,5 +348,32 @@ mod tests {
         s.apply(&t, part("whole"));
         assert_eq!(s.partial, "whole");
         assert_eq!(topic_of(&Event::PartialReset { session: sid() }), Some(t));
+    }
+
+    #[test]
+    fn slot_rev_tracks_state_mutations_only() {
+        let t = Topic::Session(sid());
+        let mut s = Slot::default();
+        assert_eq!(s.rev, 0);
+        s.apply(
+            &t,
+            Event::Snapshot {
+                topic: t.clone(),
+                seq: Seq(0),
+                state: State::Session(vec![]),
+            },
+        );
+        assert_eq!(s.rev, 1);
+        s.apply(
+            &t,
+            Event::Partial {
+                session: sid(),
+                text: "stream".into(),
+            },
+        );
+        s.apply(&t, Event::PartialReset { session: sid() });
+        assert_eq!(s.rev, 1);
+        s.apply(&t, delta(1, Change::Item(said(1, "hi")), &t));
+        assert_eq!(s.rev, 2);
     }
 }

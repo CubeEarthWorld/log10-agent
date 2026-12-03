@@ -72,18 +72,15 @@ fn var(name: &str) -> Option<String> {
 pub fn provider_from_env(model: Option<&str>) -> Result<ProviderEnv, String> {
     let kind = var("LOG10_PROVIDER")
         .ok_or("set LOG10_PROVIDER to anthropic, openai-chat or openai-responses")?;
-    let openai = "https://api.openai.com/v1";
-    let (format, name, base, key) = match kind.as_str() {
-        "anthropic" => (
-            Format::Anthropic,
-            "anthropic",
-            "https://api.anthropic.com/v1",
-            "ANTHROPIC_API_KEY",
-        ),
-        "openai-chat" => (Format::Chat, "chat", openai, "OPENAI_API_KEY"),
-        "openai-responses" => (Format::Responses, "responses", openai, "OPENAI_API_KEY"),
-        k => return Err(format!("unknown LOG10_PROVIDER `{k}`")),
+    let b = log10_genai::providers::kind(&kind)
+        .ok_or_else(|| format!("unknown LOG10_PROVIDER `{kind}`"))?;
+    let name = log10_host::config::format_of(b.adapter).unwrap_or("chat");
+    let format = match name {
+        "anthropic" => Format::Anthropic,
+        "responses" => Format::Responses,
+        _ => Format::Chat,
     };
+    let (base, key) = (b.base_url, b.env);
     let model = model
         .map(String::from)
         .or_else(|| var("LOG10_MODEL"))

@@ -2218,3 +2218,483 @@ async fn restricted_label_requires_model_declaration_in_models_toml() {
         TurnEnd::Done
     );
 }
+
+/// A Probes extension whose `read` now has another description (an MCP server's new list).
+struct Changed(Rc<Gauge>);
+
+impl Extension for Changed {
+    fn id(&self) -> &str {
+        "probe"
+    }
+
+    fn tools(&self) -> Vec<Rc<dyn Tool>> {
+        let mut out = Probes(Rc::clone(&self.0)).tools();
+        out.retain(|t| t.spec().name != "read");
+        out.push(Rc::new(Probe {
+            spec: ToolSpec {
+                summary: "read, new version".into(),
+                ..spec("read", true)
+            },
+            gauge: Rc::clone(&self.0),
+        }));
+        out
+    }
+}
+
+/// The tools array is fixed per session (design §3.6, extensions P1): settings.json written
+/// between two turns, a registry whose tool changed, and a resume all send the same bytes; the
+/// changed tool is refused, not run under its new definition. A new session gets the new array.
+#[tokio::test(flavor = "current_thread")]
+async fn the_tools_array_is_fixed_for_the_session() {
+    let w = World::new("pin");
+    let model = Rc::new(Scripted::new(vec![text("a"), text("b")]));
+    let h = w.host_rc(Rc::clone(&model));
+    let o = op();
+    h.start(&o, sid(), w.start(None, None, Front::Interactive))
+        .await
+        .unwrap();
+    h.run(&sid(), hi(&o)).await.unwrap();
+    std::fs::create_dir_all(w.home()).unwrap();
+    let home = Home {
+        exposure: vec![log10_proto::ExposureRule {
+            pattern: "read".into(),
+            exposure: log10_proto::Exposure::Hidden,
+        }],
+        ..Home::default()
+    };
+    let file = w.home().join(settings::HOME_FILE);
+    std::fs::write(&file, serde_json::to_vec(&home).unwrap()).unwrap();
+    h.run(&sid(), hi(&o)).await.unwrap();
+    drop(h);
+    let model2 = Rc::new(Scripted::new(vec![
+        calls(vec![call("r", "read", json!({"path": "p"}))]),
+        text("c"),
+        text("d"),
+    ]));
+    let store = Rc::new(FsStore::open(w.root.join("store")).unwrap());
+    let ext: Rc<dyn Extension> = Rc::new(Changed(Rc::clone(&w.gauge)));
+    let general = Role {
+        name: RoleName("general".into()),
+        system: "You are a test.".into(),
+        extensions: vec!["probe".into()],
+    };
+    let h = Host::new(
+        store,
+        Rc::clone(&model2),
+        seal(),
+        w.home(),
+        vec![ext],
+        vec![general],
+    )
+    .unwrap();
+    h.start(&o, sid(), w.start(None, None, Front::Interactive))
+        .await
+        .unwrap();
+    h.run(&sid(), hi(&o)).await.unwrap();
+    let bytes = |m: &Scripted| -> Vec<String> {
+        let r = m.requests.borrow();
+        r.iter()
+            .map(|q| serde_json::to_string(&q.tools).unwrap())
+            .collect()
+    };
+    let all: Vec<String> = bytes(&model).into_iter().chain(bytes(&model2)).collect();
+    assert_eq!(all.len(), 4);
+    assert!(all.iter().all(|t| *t == all[0]), "{all:?}");
+    assert!(all[0].contains("probe read") && !all[0].contains("new version"));
+    assert_eq!(w.gauge.max.get(), 0, "the changed tool did not run");
+    assert_ne!(results(&h)[0].1, Outcome::Ok);
+    // A new session uses today's settings and registry: `read` is hidden.
+    let other = SessionId("t".into());
+    h.start(&o, other.clone(), w.start(None, None, Front::Interactive))
+        .await
+        .unwrap();
+    h.run(&other, hi(&o)).await.unwrap();
+    let last = serde_json::to_string(&model2.requests.borrow().last().unwrap().tools).unwrap();
+    assert!(!last.contains("\"read\""), "{last}");
+}
+
+/// A tool brought by the installed unit `pony` (its group says so).
+struct PonyTool(ToolSpec);
+
+impl Tool for PonyTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn touches(&self, _: &Value) -> Vec<Touch> {
+        Vec::new()
+    }
+
+    fn run<'a>(&'a self, _: Value, _: Vec<Grant>, _: Cx<'a>) -> LocalBoxFuture<'a, Output> {
+        Box::pin(async { Output::ok("pony") })
+    }
+
+    fn exposure(&self) -> log10_proto::Exposure {
+        log10_proto::Exposure::Direct
+    }
+
+    fn group(&self) -> Option<&str> {
+        Some("unit:pony")
+    }
+}
+
+struct Ponies;
+
+impl Extension for Ponies {
+    fn id(&self) -> &str {
+        "ponies"
+    }
+
+    fn tools(&self) -> Vec<Rc<dyn Tool>> {
+        vec![Rc::new(PonyTool(ToolSpec {
+            summary: "a pony".into(),
+            ..spec("gallop", false)
+        }))]
+    }
+}
+
+/// extensions.md P2: an unapproved unit brings nothing; an approved one comes in through the
+/// role's `"*"` deferred, even though it declares itself direct; turned off, the next session
+/// has none of it while the running one keeps its array; a role without `"*"` never has it.
+#[tokio::test(flavor = "current_thread")]
+async fn units_enter_sessions_only_approved_working_and_through_the_role() {
+    let w = World::new("units");
+    let model = Rc::new(Scripted::new(vec![]));
+    let store = Rc::new(FsStore::open(w.root.join("store")).unwrap());
+    let star = Role {
+        name: RoleName("general".into()),
+        system: "s".into(),
+        extensions: vec!["probe".into(), "*".into()],
+    };
+    let plain = Role {
+        name: RoleName("plain".into()),
+        system: "s".into(),
+        extensions: vec!["probe".into()],
+    };
+    let exts: Vec<Rc<dyn Extension>> = vec![Rc::new(Probes(Rc::clone(&w.gauge))), Rc::new(Ponies)];
+    let h = Host::new(
+        store,
+        Rc::clone(&model),
+        seal(),
+        w.home(),
+        exts,
+        vec![star, plain],
+    )
+    .unwrap();
+    let o = op();
+    let tools_of =
+        |id: &str| -> Vec<log10_proto::ToolInfo> { h.tool_infos(&SessionId(id.into())).unwrap() };
+    let start = |id: &str, role: &str| {
+        let mut s = w.start(None, None, Front::Interactive);
+        s.role = RoleName(role.into());
+        h.start(&o, SessionId(id.into()), s)
+    };
+    // Installed, not approved.
+    let files = std::collections::BTreeMap::from([(
+        "extension.toml".to_owned(),
+        b"id = \"pony\"\n".to_vec(),
+    )]);
+    let (_, hash) = crate::ext::install_files(&w.home(), &[], "test", &files, false).unwrap();
+    start("a", "general").await.unwrap();
+    assert!(tools_of("a").iter().all(|t| t.name != "gallop"));
+    // Approved: in, and deferred.
+    crate::ext::approve(&w.home(), &h.builtin_units(), "pony", &hash, &|_| {
+        Ok(Default::default())
+    })
+    .unwrap();
+    start("b", "general").await.unwrap();
+    let g = tools_of("b");
+    let gallop = g.iter().find(|t| t.name == "gallop").unwrap();
+    assert_eq!(gallop.exposure, log10_proto::Exposure::Deferred);
+    start("c", "plain").await.unwrap();
+    assert!(tools_of("c").iter().all(|t| t.name != "gallop"));
+    // Off: the next session has none; the running one keeps its list.
+    crate::ext::set_enabled(
+        &w.home(),
+        &h.builtin_units(),
+        crate::ext::Who::Front,
+        "pony",
+        false,
+    )
+    .unwrap();
+    start("d", "general").await.unwrap();
+    assert!(tools_of("d").iter().all(|t| t.name != "gallop"));
+    assert!(tools_of("b").iter().any(|t| t.name == "gallop"));
+    // Removed: the running session's call says so.
+    crate::ext::remove(&w.home(), &h.builtin_units(), "pony").unwrap();
+    let end = h
+        .operator_call(&o, &SessionId("b".into()), "gallop", json!({}))
+        .await;
+    assert!(
+        matches!(&end, Err(crate::Error::Refused(m)) if m.contains("was removed")),
+        "{end:?}"
+    );
+}
+
+/// The declared extension of a generation: `gallop` while `pony` is among the approved units.
+struct Declared(bool);
+
+impl Extension for Declared {
+    fn id(&self) -> &str {
+        "skills"
+    }
+
+    fn tools(&self) -> Vec<Rc<dyn Tool>> {
+        if !self.0 {
+            return Vec::new();
+        }
+        vec![Rc::new(PonyTool(ToolSpec {
+            summary: "a pony".into(),
+            ..spec("gallop", false)
+        }))]
+    }
+}
+
+/// extensions.md P3: a unit approved while the Host runs reaches the sessions opened after it,
+/// with no restart; a session opened before keeps its generation.
+#[tokio::test(flavor = "current_thread")]
+async fn an_approved_unit_reaches_new_sessions_only_without_a_restart() {
+    let w = World::new("generations");
+    let model = Rc::new(Scripted::new(vec![]));
+    let store = Rc::new(FsStore::open(w.root.join("store")).unwrap());
+    let h = Host::new(store, model, seal(), w.home(), Vec::new(), Vec::new()).unwrap();
+    h.set_declared(Rc::new(|units: &[crate::ext::Approved]| {
+        let pony = units.iter().any(|u| u.id == "pony");
+        Ok(vec![Rc::new(Declared(pony)) as Rc<dyn Extension>])
+    }));
+    let o = op();
+    let has = |id: &str| {
+        h.tool_infos(&SessionId(id.into()))
+            .unwrap()
+            .iter()
+            .any(|t| t.name == "gallop")
+    };
+    let start = |id: &str| {
+        h.start(
+            &o,
+            SessionId(id.into()),
+            w.start(None, None, Front::Interactive),
+        )
+    };
+    start("before").await.unwrap();
+    let files = std::collections::BTreeMap::from([(
+        "extension.toml".to_owned(),
+        b"id = \"pony\"\n".to_vec(),
+    )]);
+    let (_, hash) = crate::ext::install_files(&w.home(), &[], "test", &files, false).unwrap();
+    start("installed").await.unwrap();
+    assert!(!has("installed"), "waiting for approval: nothing of it");
+    crate::ext::approve(&w.home(), &h.builtin_units(), "pony", &hash, &|_| {
+        Ok(Default::default())
+    })
+    .unwrap();
+    start("after").await.unwrap();
+    assert!(has("after"), "a new session has the approved unit's tool");
+    assert!(
+        !has("before") && !has("installed"),
+        "running sessions keep theirs"
+    );
+    // A new version approved: the old folder stays while a live session's generation reads it.
+    let v2 = std::collections::BTreeMap::from([(
+        "extension.toml".to_owned(),
+        b"id = \"pony\"\nversion = \"2\"\n".to_vec(),
+    )]);
+    let (_, h2) = crate::ext::install_files(&w.home(), &[], "test", &v2, true).unwrap();
+    crate::ext::approve(&w.home(), &h.builtin_units(), "pony", &h2, &|_| {
+        Ok(Default::default())
+    })
+    .unwrap();
+    start("later").await.unwrap();
+    let old = w.home().join(crate::ext::version_dir("pony", &hash));
+    assert!(old.exists(), "session `after` still reads it");
+    // The next start has no session on it: gone; the approved version stays.
+    let store2 = Rc::new(FsStore::open(w.root.join("store2")).unwrap());
+    let h2_host = Host::new(
+        store2,
+        Rc::new(Scripted::new(vec![])),
+        seal(),
+        w.home(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    h2_host.set_declared(Rc::new(|_: &[crate::ext::Approved]| Ok(Vec::new())));
+    assert!(!old.exists());
+    assert!(w.home().join(crate::ext::version_dir("pony", &h2)).exists());
+}
+
+/// A store that cannot keep keys; it would list models for a stored one.
+struct NoStore;
+
+impl crate::providers::Providers for NoStore {
+    fn set_key<'a>(&'a self, _: &'a str, _: &'a str) -> LocalBoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("the credential store is locked".into()) })
+    }
+    fn models<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Vec<log10_proto::ModelEntry>, String>> {
+        Box::pin(async { Err("no key is set".into()) })
+    }
+}
+
+/// The store's own error reaches the front: as the answer to `SetSecret`, and as the error of
+/// the model list asked right after it (not a "no key is set" that only follows from it).
+#[tokio::test(flavor = "current_thread")]
+async fn a_key_that_was_not_stored_says_why_in_the_next_model_list() {
+    let w = World::new("keyerr");
+    let store = Rc::new(FsStore::open(w.root.join("store")).unwrap());
+    let h = Host::new(
+        store,
+        Rc::new(Scripted::new(vec![])),
+        seal(),
+        w.home(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap()
+    .with_providers(Rc::new(NoStore));
+    let e = h.set_key("openai", "sk-x").await.unwrap_err().to_string();
+    assert!(e.contains("locked") && !e.contains("sk-x"), "{e}");
+    let e = h.models_of("openai").await.unwrap_err();
+    assert!(e.contains("locked"), "{e}");
+    // Once told, the list is asked again.
+    assert_eq!(h.models_of("openai").await.unwrap_err(), "no key is set");
+}
+
+/// An extension that casts votes.
+struct Guard;
+
+impl Extension for Guard {
+    fn id(&self) -> &str {
+        "guard"
+    }
+    fn tools(&self) -> Vec<Rc<dyn Tool>> {
+        Vec::new()
+    }
+    fn vote(&self, _: &Touch, _: &log10_proto::Call) -> Option<Permit> {
+        Some(Permit::Deny)
+    }
+    fn votes(&self) -> bool {
+        true
+    }
+}
+
+/// A built-in unit whose extension votes is marked so by the build: a front cannot turn it off,
+/// a person can (extensions.md §2.4).
+#[test]
+fn a_voting_unit_is_turned_off_by_a_person_only() {
+    let units = crate::host::builtin_units(&[Rc::new(Guard) as Rc<dyn Extension>, Rc::new(Ponies)]);
+    assert!(units.iter().any(|u| u.id == "guard" && u.votes));
+    assert!(units.iter().any(|u| u.id == "ponies" && !u.votes));
+    let home = crate::testutil::tmp("votes");
+    let off = |who| crate::ext::set_enabled(&home, &units, who, "guard", false);
+    assert!(off(crate::ext::Who::Front).unwrap_err().contains("person"));
+    off(crate::ext::Who::Person).unwrap();
+    // A unit a tool belongs to is turned on by a person only (it brings code that runs); a
+    // tool of group `unit:pony` belongs to `pony`, not to the extension `ponies`.
+    let units = crate::host::builtin_units(&[
+        Rc::new(Probes(Rc::default())) as Rc<dyn Extension>,
+        Rc::new(Ponies),
+    ]);
+    assert!(units.iter().any(|u| u.id == "probe" && u.tools));
+    assert!(units.iter().any(|u| u.id == "ponies" && !u.tools));
+    let on = |who| crate::ext::set_enabled(&home, &units, who, "probe", true);
+    assert!(on(crate::ext::Who::Front).unwrap_err().contains("person"));
+    on(crate::ext::Who::Person).unwrap();
+    crate::ext::set_enabled(&home, &units, crate::ext::Who::Front, "ponies", true).unwrap();
+}
+
+/// Recalls on the first utterance: its text, with a label (extensions §6.2).
+struct Recaller;
+
+impl Extension for Recaller {
+    fn id(&self) -> &str {
+        "recaller"
+    }
+
+    fn tools(&self) -> Vec<Rc<dyn Tool>> {
+        Vec::new()
+    }
+
+    fn first_said<'a>(
+        &'a self,
+        cx: &'a Cx<'a>,
+        said: &'a Entry,
+    ) -> futures_util::future::LocalBoxFuture<'a, (Vec<Part>, Labels)> {
+        Box::pin(async move {
+            let Entry::Said { parts, .. } = said else {
+                return (Vec::new(), Labels::default());
+            };
+            let text = format!("<memory>{parts:?} {}</memory>", cx.session.0);
+            (vec![Part::Text(text)], Labels::of(&["mem-x"]))
+        })
+    }
+}
+
+/// The first utterance cues one System Said before it, carrying the extension's labels; later
+/// ones do not, and a role without the unit never asks it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_first_utterance_cues_a_recall_logged_before_it_with_its_labels() {
+    use log10_proto::Speaker;
+    let w = World::new("first-said");
+    let store = Rc::new(FsStore::open(w.root.join("store")).unwrap());
+    let role = |name: &str, ext: &[&str]| Role {
+        name: RoleName(name.into()),
+        system: "s".into(),
+        extensions: ext.iter().map(|e| (*e).to_owned()).collect(),
+    };
+    let exts: Vec<Rc<dyn Extension>> =
+        vec![Rc::new(Probes(Rc::clone(&w.gauge))), Rc::new(Recaller)];
+    let h = Host::new(
+        store,
+        Rc::new(Scripted::new(vec![text("ok"), text("ok"), text("ok")])),
+        seal(),
+        w.home(),
+        exts,
+        vec![
+            role("general", &["probe", "recaller"]),
+            role("plain", &["probe"]),
+        ],
+    )
+    .unwrap();
+    let o = op();
+    h.start(&o, sid(), w.start(None, None, Front::Interactive))
+        .await
+        .unwrap();
+    h.run(&sid(), hi(&o)).await.unwrap();
+    h.run(&sid(), hi(&o)).await.unwrap();
+    let log = h.entries(&sid()).unwrap();
+    let memory = |e: &Entry| {
+        matches!(e, Entry::Said { speaker: Speaker::System { .. }, parts, .. }
+            if matches!(parts.as_slice(), [Part::Text(t)] if t.starts_with("<memory>")))
+    };
+    assert_eq!(log.iter().filter(|e| memory(e)).count(), 1);
+    let first = log
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                Entry::Said {
+                    speaker: Speaker::Operator { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(memory(&log[first - 1]), "{:?}", log[first - 1]);
+    let Entry::Said { labels, .. } = &log[first - 1] else {
+        panic!("not a Said")
+    };
+    assert_eq!(labels, &Labels::of(&["mem-x"]));
+    let mut s = w.start(None, None, Front::Interactive);
+    s.role = RoleName("plain".into());
+    h.start(&o, SessionId("p".into()), s).await.unwrap();
+    h.run(&SessionId("p".into()), hi(&o)).await.unwrap();
+    assert!(
+        !h.entries(&SessionId("p".into()))
+            .unwrap()
+            .iter()
+            .any(memory)
+    );
+}

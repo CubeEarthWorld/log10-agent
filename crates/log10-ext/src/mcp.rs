@@ -2,11 +2,16 @@
 //!
 //! `mcp.toml` in the home lists servers. What runs is fixed by a content hash: the server's
 //! whole configuration, its command resolved to an absolute path, and the contents of that
-//! executable. A server starts only when its hash is in `mcp-approved`, and a person adds it
-//! there with `/mcp-approve <server>`: the call is a commit on a name that carries the command
-//! and the hash, so it is asked as a card and the answer is the person's. Nothing that has not
-//! been approved is spawned. The approval takes effect the next time log10 starts (the tool
-//! list is fixed at the start).
+//! executable. A server of the home's `mcp.toml` starts only when its hash is approved (the
+//! `mcp` row of the state table, `home/extensions.json`), and a person adds it there with
+//! `/mcp-approve <server>`: the call is a commit on a name that carries the command and the
+//! hash, so it is asked as a card and the answer is the person's. A home server's approval takes
+//! effect the next time log10 starts. An installed unit's servers are approved with the unit: one
+//! card shows the unit's hash and its commands, and the approval pins both ([`unit_servers`]).
+//! They come with each registry generation ([`Mcp::declare`], extensions.md §2.3), keyed by
+//! (unit, version, server), and start on their first call: their tools are `…__list` and
+//! `…__call`. Nothing that has not been approved is spawned, and every (re)start checks again
+//! that the unit's files and the program are the ones approved.
 //!
 //! A stdio server runs through [`Platform::spawn`], which the embedder implements inside the
 //! cell; this module never starts a process itself. One server runs for the Host and every
@@ -16,12 +21,10 @@
 //! The server's tools are untrusted by default: `svc:<server>/<tool>` Commit, not retryable,
 //! Deferred. Only the user's `mcp.toml` can pin one (`pin = "read"`) or show it (`exposure`).
 //! Results are returned whole to the Host's one shaping function.
-//!
-//! HTTP servers (`url`) are listed as not started: their transport has to go through the
-//! Host's egress and is not written yet.
 
-use crate::declared::one_line;
+use crate::declared::{UnitHome, one_line};
 use futures_util::future::LocalBoxFuture;
+use log10_host::ext::Approved;
 use log10_host::fetch::{Fetched, HttpFetch, Next};
 use log10_host::tool::{Control, Cx, Extension, Home, Output, Tool};
 use log10_kernel::grant::Grant;
@@ -37,8 +40,9 @@ use rmcp::service::{RoleClient, RunningService};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +50,6 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 pub const CONFIG: &str = "mcp.toml";
-pub const APPROVED: &str = "mcp-approved";
 /// A server's handshake and listing, and one call.
 pub const LIMIT: Duration = Duration::from_secs(60);
 const INDEX_LIMIT: usize = 1024;
@@ -180,13 +183,21 @@ fn public_name(server: &str, tool: &str, used: &mut BTreeSet<String>) -> String 
             }
         })
         .collect();
-    let mut n: String = format!("mcp__{server}__{clean}").chars().take(64).collect();
-    if used.contains(&n) {
-        let tag = blake3::hash(tool.as_bytes()).to_hex();
-        let base: String = n.chars().take(64 - 7).collect();
+    let full: String = format!("mcp__{server}__{clean}").chars().take(64).collect();
+    let base: String = full.chars().take(64 - 7).collect();
+    let mut n = full;
+    // A server picks its tools' names, so a tagged name may be taken too.
+    let mut salt = 0u32;
+    while !used.insert(n.clone()) {
+        let mut h = blake3::Hasher::new();
+        h.update(tool.as_bytes());
+        if salt > 0 {
+            h.update(&salt.to_le_bytes());
+        }
+        let tag = h.finalize().to_hex();
         n = format!("{base}_{}", tag.get(..6).unwrap_or_default());
+        salt += 1;
     }
-    used.insert(n.clone());
     n
 }
 
@@ -259,8 +270,6 @@ fn screen(
 /// State shared by the extension and its tools.
 #[derive(Default)]
 struct Shared {
-    /// Labels of each session, seen through `on_entry`.
-    sessions: RefCell<HashMap<SessionId, Labels>>,
     /// The session each child session was forked from (`Admin::Fork`, also seen through
     /// `on_entry`): the root of a session is where this chain ends.
     parents: RefCell<HashMap<SessionId, SessionId>>,
@@ -291,6 +300,12 @@ struct Ctx {
     server: String,
     cfg: ServerCfg,
     program: String,
+    /// The approved hash: a (re)start runs only while the command still resolves to it.
+    hash: String,
+    /// The installed unit whose approved version declares it, and that version's folder.
+    unit: Option<(UnitHome, Option<PathBuf>)>,
+    /// Its unit was removed: it is stopped and never starts again.
+    gone: Cell<bool>,
     platform: Rc<dyn Platform>,
     /// A stdio server runs once per root session, shared by that root's children.
     pool: RefCell<HashMap<SessionId, Rc<Running>>>,
@@ -301,9 +316,44 @@ struct Ctx {
 }
 
 impl Ctx {
+    /// Before a server (re)starts or an https call goes out (§2.2): its unit is still there and
+    /// every file as approved (a changed version is marked so), and its command still resolves
+    /// to the program its approval pinned.
+    fn admit(&self) -> Result<(), String> {
+        if self.gone.get() {
+            return Err("its extension was removed".into());
+        }
+        if let Some((u, _)) = &self.unit
+            && !u.intact()
+        {
+            return Err(format!(
+                "the extension `{}` changed after it was approved",
+                u.unit.id
+            ));
+        }
+        let Some(cmd) = &self.cfg.command else {
+            return Ok(());
+        };
+        let base = self.unit.as_ref().and_then(|(_, b)| b.as_deref());
+        match command(self.platform.as_ref(), base, cmd) {
+            Some((p, ph)) if hash(&self.server, &self.cfg, &p, &ph) == self.hash => Ok(()),
+            _ => Err("its program is not the one approved".into()),
+        }
+    }
+
+    /// Stops it for good: its running instances end now.
+    fn stop(&self) {
+        self.gone.set(true);
+        self.pool.borrow_mut().clear();
+        self.spare.borrow_mut().take();
+    }
+
     async fn running(&self, root: &SessionId) -> Result<Rc<Running>, String> {
         // A server that exited (crashed, or closed its stdout) is started again, not kept dead.
         let alive = |r: &Rc<Running>| !r.client.is_transport_closed();
+        if self.gone.get() {
+            return Err("its extension was removed".into());
+        }
         if let Some(r) = self.pool.borrow().get(root).cloned().filter(alive) {
             return Ok(r);
         }
@@ -311,28 +361,28 @@ impl Ctx {
         let r = match spare {
             Some(r) => r,
             None => {
+                self.admit()?;
                 start(self.platform.as_ref(), &root.0, &self.program, &self.cfg)
                     .await?
                     .0
             }
         };
+        if self.gone.get() {
+            // Removed while it started: it ends here with `r`.
+            return Err("its extension was removed".into());
+        }
         self.pool.borrow_mut().insert(root.clone(), Rc::clone(&r));
         Ok(r)
     }
 
-    /// The root of `session`, and the labels a result for it carries: what every caller in
-    /// that root has had in its context so far, plus `external`.
-    fn taint(&self, shared: &Shared, session: &SessionId) -> (SessionId, Labels) {
-        let root = shared.root(session);
-        let mine = shared
-            .sessions
-            .borrow()
-            .get(session)
-            .cloned()
-            .unwrap_or_default();
+    /// The root of the caller's session, and the labels a result for it carries: what every
+    /// caller in that root has had in its context so far (each call's labels, from the Host),
+    /// plus `external`.
+    fn taint(&self, shared: &Shared, cx: &Cx<'_>) -> (SessionId, Labels) {
+        let root = shared.root(cx.session);
         let mut m = self.served.borrow_mut();
         let e = m.entry(root.clone()).or_default();
-        *e = e.join(&mine);
+        *e = e.join(&cx.labels);
         (root, e.join(&Labels::of(&[EXTERNAL])))
     }
 }
@@ -355,10 +405,15 @@ struct Server {
 }
 
 pub struct Mcp {
+    /// The home's servers (`mcp.toml`), started when log10 starts.
     servers: Vec<Server>,
     home: Rc<dyn Home>,
+    platform: Rc<dyn Platform>,
     http: Option<Rc<dyn Http>>,
     shared: Rc<Shared>,
+    /// The installed units' servers by (unit, version folder, server), shared by every
+    /// generation that declares them ([`Mcp::declare`]).
+    units: RefCell<BTreeMap<(String, String, String), Rc<Ctx>>>,
 }
 
 /// A server's input schema in the shape every provider takes for a tool's parameters: an
@@ -432,8 +487,136 @@ pub fn approval(home: &dyn Home, platform: &dyn Platform, name: &str) -> Option<
         }
         _ => return None,
     };
-    let approved = home.read(APPROVED).unwrap_or_default();
-    Some(approved.lines().any(|l| l.trim() == h))
+    Some(log10_host::ext::mcp_approved(home).contains(&h))
+}
+
+/// `p` without the `\\?\` prefix that `canonicalize` adds on Windows.
+fn plain(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+}
+
+/// A command as a platform runs it: its absolute path (searched on `PATH`, with `PATHEXT` on
+/// Windows) and the hash of the program's bytes, which an approval pins.
+pub fn resolve(command: &str) -> Option<(String, String)> {
+    let p = std::path::Path::new(command);
+    let found = if p.is_absolute() || p.components().count() > 1 {
+        p.canonicalize().ok()
+    } else {
+        let exts: Vec<String> = if cfg!(windows) {
+            std::env::var("PATHEXT")
+                .unwrap_or(".EXE;.CMD;.BAT;.COM".into())
+                .split(';')
+                .map(str::to_owned)
+                .collect()
+        } else {
+            vec![String::new()]
+        };
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .flat_map(|d| exts.iter().map(move |e| d.join(format!("{command}{e}"))))
+            .find(|c| c.is_file())
+            .and_then(|c| c.canonicalize().ok())
+    }?;
+    let hash = blake3::hash(&std::fs::read(&found).ok()?)
+        .to_hex()
+        .to_string();
+    Some((plain(&found), hash))
+}
+
+/// A server's command as its approval pins it (absolute program, hash of its bytes). A unit's
+/// relative path (`bin/server`, `./server`) is inside its version folder `base` and may not leave
+/// it (a link out of it is refused too); a bare name is searched on `PATH` by the platform.
+fn command(p: &dyn Platform, base: Option<&Path>, cmd: &str) -> Option<(String, String)> {
+    let rel = Path::new(cmd);
+    let (Some(base), false, true) = (base, rel.is_absolute(), rel.components().count() > 1) else {
+        return p.resolve(cmd);
+    };
+    let base = base.canonicalize().ok()?;
+    let full = base.join(rel).canonicalize().ok()?;
+    if !full.starts_with(&base) {
+        return None;
+    }
+    p.resolve(&full.to_string_lossy())
+}
+
+/// Resolves commands as [`resolve`] does and runs nothing: for checking a unit where no server
+/// is started (an approval in a screen's shell).
+pub struct PathOnly;
+
+impl Platform for PathOnly {
+    fn resolve(&self, command: &str) -> Option<(String, String)> {
+        resolve(command)
+    }
+
+    fn spawn(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[String],
+        _: &BTreeMap<String, String>,
+    ) -> std::io::Result<Pipes> {
+        Err(std::io::Error::other("this platform runs no server"))
+    }
+}
+
+/// An approved or candidate unit's servers as its card shows them and its approval pins:
+/// (name, the program or URL, hash). A broken `mcp.toml`, a name that is not allowed or taken
+/// (`taken`: every other server's), or a command that is not found is refused.
+/// With no `platform`, commands are not resolved (their hash is empty). `dir` is the version's
+/// folder, where a relative command is found ([`command`]).
+pub fn unit_servers(
+    unit: &dyn Home,
+    dir: Option<&Path>,
+    platform: Option<&dyn Platform>,
+    taken: &BTreeSet<String>,
+) -> Result<Vec<(String, String, String)>, String> {
+    let Some(text) = unit.read(CONFIG) else {
+        return Ok(Vec::new());
+    };
+    let f: File =
+        toml::from_str(&text).map_err(|e| format!("{CONFIG}: invalid ({})", e.message()))?;
+    let mut out = Vec::new();
+    for (name, cfg) in &f.servers {
+        if !name_ok(name) {
+            return Err(format!(
+                "{CONFIG}: server name `{name}` must be [A-Za-z0-9-]"
+            ));
+        }
+        if taken.contains(name) {
+            return Err(format!("{CONFIG}: the server name `{name}` is taken"));
+        }
+        let (program, h) = match (&cfg.url, &cfg.command) {
+            (Some(u), None) => (u.clone(), hash(name, cfg, u, "")),
+            (None, Some(c)) => match platform {
+                None => (c.clone(), String::new()),
+                Some(p) => {
+                    let (program, ph) = command(p, dir, c).ok_or_else(|| {
+                        format!(
+                            "{CONFIG}: `{c}` (server `{name}`) was not found (a path is inside the extension)"
+                        )
+                    })?;
+                    let h = hash(name, cfg, &program, &ph);
+                    (program, h)
+                }
+            },
+            _ => {
+                return Err(format!(
+                    "{CONFIG}: server `{name}` needs a command or a url"
+                ));
+            }
+        };
+        out.push((name.clone(), program, h));
+    }
+    Ok(out)
+}
+
+/// The names of the servers in a home's or a unit's `mcp.toml` (an unreadable file has none).
+pub fn server_names(home: &dyn Home) -> Vec<String> {
+    home.read(CONFIG)
+        .and_then(|t| toml::from_str::<File>(&t).ok())
+        .map(|f| f.servers.into_keys().collect())
+        .unwrap_or_default()
 }
 
 /// Reads `mcp.toml`, and starts the servers a person has approved. A configuration that cannot
@@ -442,36 +625,21 @@ pub async fn load(
     home: Rc<dyn Home>,
     platform: Rc<dyn Platform>,
     http: Option<Rc<dyn Http>>,
-) -> Result<Rc<dyn Extension>, String> {
+) -> Result<Rc<Mcp>, String> {
     let mut servers = Vec::new();
-    if let Some(text) = home.read(CONFIG) {
-        let f: File =
-            toml::from_str(&text).map_err(|e| format!("{CONFIG}: invalid ({})", e.message()))?;
-        let approved: BTreeSet<String> = home
-            .read(APPROVED)
-            .unwrap_or_default()
-            .lines()
-            .map(|l| l.trim().to_owned())
-            .collect();
-        let ctx = |s: &Server, program: &str| {
-            Rc::new(Ctx {
-                server: s.name.clone(),
-                cfg: s.cfg.clone(),
-                program: program.to_owned(),
-                platform: Rc::clone(&platform),
-                pool: RefCell::default(),
-                spare: RefCell::default(),
-                served: RefCell::default(),
-            })
-        };
+    {
+        let mut cfgs: Vec<(String, ServerCfg)> = Vec::new();
+        if let Some(text) = home.read(CONFIG) {
+            let f: File = toml::from_str(&text)
+                .map_err(|e| format!("{CONFIG}: invalid ({})", e.message()))?;
+            cfgs.extend(f.servers);
+        }
+        let home_ok = log10_host::ext::mcp_approved(home.as_ref());
+        let ctx =
+            |s: &Server, program: &str| new_ctx(&s.name, &s.cfg, program, &s.hash, None, &platform);
         // Approved stdio servers to start, by index in `servers`.
         let mut starting = Vec::new();
-        for (name, cfg) in f.servers {
-            if !name_ok(&name) {
-                return Err(format!(
-                    "{CONFIG}: server name `{name}` must be [A-Za-z0-9-]"
-                ));
-            }
+        for (name, cfg) in cfgs {
             let mut s = Server {
                 name: name.clone(),
                 program: String::new(),
@@ -481,46 +649,49 @@ pub async fn load(
                 ctx: None,
                 cfg,
             };
-            s.state = match (s.cfg.url.clone(), s.cfg.command.clone()) {
-                (Some(_), Some(_)) => {
-                    return Err(format!(
+            let not_approved = || State::Idle("not approved".into());
+            let state: Result<State, String> = if !name_ok(&name) {
+                Err(format!(
+                    "{CONFIG}: server name `{name}` must be [A-Za-z0-9-]"
+                ))
+            } else {
+                match (s.cfg.url.clone(), s.cfg.command.clone()) {
+                    (Some(_), Some(_)) => Err(format!(
                         "{CONFIG}: server `{name}` has both url and command"
-                    ));
-                }
-                (None, None) => {
-                    return Err(format!("{CONFIG}: server `{name}` has no command or url"));
-                }
-                (Some(url), None) => {
-                    let ok = url::Url::parse(&url)
-                        .is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some());
-                    if !ok {
-                        return Err(format!("{CONFIG}: server `{name}` needs an https url"));
-                    }
-                    s.hash = hash(&name, &s.cfg, &url, "");
-                    s.program = url.clone();
-                    if http.is_none() {
-                        State::Idle("this build has no network port for it".into())
-                    } else if approved.contains(&s.hash) {
-                        s.ctx = Some(ctx(&s, &url));
-                        State::Ready
-                    } else {
-                        State::Idle("not approved".into())
-                    }
-                }
-                (None, Some(cmd)) => match platform.resolve(&cmd) {
-                    None => State::Idle(format!("`{cmd}` was not found")),
-                    Some((program, ph)) => {
-                        s.hash = hash(&name, &s.cfg, &program, &ph);
-                        s.program = program.clone();
-                        if approved.contains(&s.hash) {
-                            starting.push(servers.len());
-                            State::Ready
+                    )),
+                    (None, None) => Err(format!("{CONFIG}: server `{name}` has no command or url")),
+                    (Some(url), None) => {
+                        if https(&url) {
+                            s.hash = hash(&name, &s.cfg, &url, "");
+                            s.program = url.clone();
+                            Ok(if http.is_none() {
+                                State::Idle("this build has no network port for it".into())
+                            } else if home_ok.contains(&s.hash) {
+                                s.ctx = Some(ctx(&s, &url));
+                                State::Ready
+                            } else {
+                                not_approved()
+                            })
                         } else {
-                            State::Idle("not approved".into())
+                            Err(format!("{CONFIG}: server `{name}` needs an https url"))
                         }
                     }
-                },
+                    (None, Some(cmd)) => Ok(match platform.resolve(&cmd) {
+                        None => State::Idle(format!("`{cmd}` was not found")),
+                        Some((program, ph)) => {
+                            s.hash = hash(&name, &s.cfg, &program, &ph);
+                            s.program = program.clone();
+                            if home_ok.contains(&s.hash) {
+                                starting.push(servers.len());
+                                State::Ready
+                            } else {
+                                not_approved()
+                            }
+                        }
+                    }),
+                }
             };
+            s.state = state?;
             servers.push(s);
         }
         // All at once: a server that is slow to start (up to `LIMIT`) does not delay the others.
@@ -548,9 +719,164 @@ pub async fn load(
     Ok(Rc::new(Mcp {
         servers,
         home,
+        platform,
         http,
         shared: Rc::new(Shared::default()),
+        units: RefCell::default(),
     }))
+}
+
+fn https(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some())
+}
+
+fn new_ctx(
+    server: &str,
+    cfg: &ServerCfg,
+    program: &str,
+    hash: &str,
+    unit: Option<(UnitHome, Option<PathBuf>)>,
+    platform: &Rc<dyn Platform>,
+) -> Rc<Ctx> {
+    Rc::new(Ctx {
+        server: server.to_owned(),
+        cfg: cfg.clone(),
+        program: program.to_owned(),
+        hash: hash.to_owned(),
+        unit,
+        gone: Cell::new(false),
+        platform: Rc::clone(platform),
+        pool: RefCell::default(),
+        spare: RefCell::default(),
+        served: RefCell::default(),
+    })
+}
+
+impl Mcp {
+    /// The servers of the approved units given, for one registry generation (extensions.md
+    /// §2.3). Each is kept by (unit, version, server) and shared with every generation that
+    /// declares it; nothing starts here: a server starts on its first call, so its tools are
+    /// `mcp__<server>__list` and `__call`. A unit that is no longer approved (removed, or found
+    /// changed) has its servers stopped at once; a replaced version's stay with the generations
+    /// that hold them and end with the last of those.
+    pub fn declare(&self, units: &[Approved]) -> Rc<dyn Extension> {
+        let now: BTreeMap<String, String> = log10_host::ext::approved(self.home.as_ref())
+            .into_iter()
+            .map(|u| (u.id, u.dir))
+            .collect();
+        self.units
+            .borrow_mut()
+            .retain(|(id, dir, _), c| match now.get(id) {
+                Some(d) => d == dir,
+                None => {
+                    c.stop();
+                    false
+                }
+            });
+        let mut taken: BTreeSet<String> = self.servers.iter().map(|s| s.name.clone()).collect();
+        let (mut tools, mut skipped) = (Vec::new(), Vec::new());
+        for u in units {
+            let at = format!("extension `{}`: {CONFIG}", u.id);
+            let files = UnitHome {
+                home: Rc::clone(&self.home),
+                unit: u.clone(),
+            };
+            let Some(text) = files.read(CONFIG) else {
+                continue;
+            };
+            let f: File = match toml::from_str(&text) {
+                Ok(f) => f,
+                Err(e) => {
+                    skipped.push(format!("{at}: {}", e.message()));
+                    continue;
+                }
+            };
+            let base = self.home.root().map(|r| r.join(&u.dir));
+            let group = format!("{}{}", log10_host::ext::GROUP, u.id);
+            for (name, cfg) in f.servers {
+                if !name_ok(&name) || !taken.insert(name.clone()) {
+                    skipped.push(format!(
+                        "{at}: the server name `{name}` is not allowed or taken; it is not used"
+                    ));
+                    continue;
+                }
+                let key = (u.id.clone(), u.dir.clone(), name.clone());
+                let known = self.units.borrow().get(&key).cloned();
+                let ctx = match known {
+                    Some(c) => c,
+                    None => {
+                        // What the unit's approval pinned, resolved as the approval resolved it.
+                        let pinned = match (&cfg.url, &cfg.command) {
+                            (Some(url), None) if https(url) => {
+                                Some((url.clone(), hash(&name, &cfg, url, "")))
+                            }
+                            (None, Some(c)) => command(self.platform.as_ref(), base.as_deref(), c)
+                                .map(|(p, ph)| {
+                                    let h = hash(&name, &cfg, &p, &ph);
+                                    (p, h)
+                                }),
+                            _ => None,
+                        };
+                        let Some((program, h)) = pinned.filter(|(_, h)| u.mcp.contains(h)) else {
+                            skipped.push(format!(
+                                "{at}: `{name}` is not the server approved with `{}`; approve the extension again",
+                                u.id
+                            ));
+                            continue;
+                        };
+                        let unit = UnitHome {
+                            home: Rc::clone(&self.home),
+                            unit: u.clone(),
+                        };
+                        let c = new_ctx(
+                            &name,
+                            &cfg,
+                            &program,
+                            &h,
+                            Some((unit, base.clone())),
+                            &self.platform,
+                        );
+                        self.units.borrow_mut().insert(key, Rc::clone(&c));
+                        c
+                    }
+                };
+                let via = match &ctx.cfg.url {
+                    None => None,
+                    Some(url) => match &self.http {
+                        Some(http) => Some((url.clone(), Rc::clone(http))),
+                        None => {
+                            skipped.push(format!(
+                                "{at}: `{name}`: this build has no network port for it"
+                            ));
+                            continue;
+                        }
+                    },
+                };
+                tools.extend(pair(&name, &group, &ctx, via, &self.shared));
+            }
+        }
+        Rc::new(Declared { tools, skipped })
+    }
+}
+
+/// The units' servers of one generation ([`Mcp::declare`]).
+struct Declared {
+    tools: Vec<Rc<dyn Tool>>,
+    skipped: Vec<String>,
+}
+
+impl Extension for Declared {
+    fn id(&self) -> &str {
+        "mcp"
+    }
+
+    fn tools(&self) -> Vec<Rc<dyn Tool>> {
+        self.tools.clone()
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.skipped.clone()
+    }
 }
 
 impl Extension for Mcp {
@@ -566,7 +892,8 @@ impl Extension for Mcp {
                 continue;
             };
             if let (Some(url), Some(http)) = (&s.cfg.url, &self.http) {
-                out.extend(http_tools(s, ctx, url, http, &self.shared));
+                let via = Some((url.clone(), Rc::clone(http)));
+                out.extend(pair(&s.name, &s.name, ctx, via, &self.shared));
                 continue;
             }
             for t in &s.tools {
@@ -585,6 +912,7 @@ impl Extension for Mcp {
                         paths: Vec::new(),
                     },
                     server: s.name.clone(),
+                    group: s.name.clone(),
                     remote: t.name.to_string(),
                     pinned,
                     exposure,
@@ -609,6 +937,7 @@ impl Extension for Mcp {
                     retryable: false,
                     paths: Vec::new(),
                 },
+                // A unit's servers are approved with the unit, never one by one.
                 servers: self
                     .servers
                     .iter()
@@ -671,11 +1000,6 @@ impl Extension for Mcp {
     }
 
     fn on_entry(&self, session: &SessionId, entry: &Entry) {
-        if let Entry::Said { labels, .. } | Entry::Result { labels, .. } = entry {
-            let mut m = self.shared.sessions.borrow_mut();
-            let cur = m.entry(session.clone()).or_default();
-            *cur = cur.join(labels);
-        }
         match entry.admin() {
             Some(Admin::Fork { parent, .. }) => {
                 self.shared
@@ -684,7 +1008,6 @@ impl Extension for Mcp {
                     .insert(session.clone(), parent.clone());
             }
             Some(Admin::End { .. }) => {
-                self.shared.sessions.borrow_mut().remove(session);
                 self.shared.parents.borrow_mut().remove(session);
             }
             _ => {}
@@ -695,6 +1018,7 @@ impl Extension for Mcp {
 struct McpTool {
     spec: ToolSpec,
     server: String,
+    group: String,
     remote: String,
     pinned: bool,
     exposure: Exposure,
@@ -732,7 +1056,7 @@ impl Tool for McpTool {
         Box::pin(async move {
             // Everything this server has been called with, by anyone in this root, may come
             // back out of it.
-            let (root, served) = self.ctx.taint(&self.shared, cx.session);
+            let (root, served) = self.ctx.taint(&self.shared, &cx);
             let with = |o: Output| Output {
                 labels: served.clone(),
                 ..o
@@ -783,17 +1107,18 @@ impl Tool for McpTool {
     }
 
     fn group(&self) -> Option<&str> {
-        Some(&self.server)
+        Some(&self.group)
     }
 }
 
-// ---- HTTP servers ----
+// ---- Servers listed at their first call ----
 //
 // A server at an https url is reached through the Host's egress, one granted call at a time:
 // a call is one `net:<host>` Read through the gate, whose grant covers the handshake and the
 // request that follow it (`initialize`, `notifications/initialized`, then the call itself).
 // The tool list cannot be had without such a call, so a server has two tools: `…__list` and
-// `…__call {tool, arguments}`.
+// `…__call {tool, arguments}`. A unit's stdio server has the same two: it starts on its first
+// call, so a registry generation can declare it without starting it.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HttpKind {
@@ -804,30 +1129,39 @@ enum HttpKind {
 struct HttpTool {
     spec: ToolSpec,
     kind: HttpKind,
+    group: String,
     ctx: Rc<Ctx>,
-    url: String,
-    host: String,
-    http: Rc<dyn Http>,
+    /// The url, its host and the egress of an https server; `None`: a stdio server.
+    via: Option<(String, String, Rc<dyn Http>)>,
     shared: Rc<Shared>,
 }
 
-fn http_tools(
-    s: &Server,
+/// `mcp__<server>__list` and `__call` of a server reached at its url through `via` (url, egress),
+/// or started on its first call when `via` is `None`.
+fn pair(
+    server: &str,
+    group: &str,
     ctx: &Rc<Ctx>,
-    url: &str,
-    http: &Rc<dyn Http>,
+    via: Option<(String, Rc<dyn Http>)>,
     shared: &Rc<Shared>,
 ) -> Vec<Rc<dyn Tool>> {
-    let Some(host) = url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-    else {
-        return Vec::new();
+    let via = match via {
+        None => None,
+        Some((url, http)) => {
+            let Some(host) = url::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+            else {
+                return Vec::new();
+            };
+            Some((url, host, http))
+        }
     };
+    let how = if via.is_some() { "https" } else { "stdio" };
     let mk = |kind, suffix: &str, summary: &str, schema: Value| {
         Rc::new(HttpTool {
             spec: ToolSpec {
-                name: format!("mcp__{}__{suffix}", s.name),
+                name: format!("mcp__{server}__{suffix}"),
                 summary: summary.to_owned(),
                 schema: Json(schema.to_string()),
                 callers: Callers::Both,
@@ -835,10 +1169,9 @@ fn http_tools(
                 paths: Vec::new(),
             },
             kind,
+            group: group.to_owned(),
             ctx: Rc::clone(ctx),
-            url: url.to_owned(),
-            host: host.clone(),
-            http: Rc::clone(http),
+            via: via.clone(),
             shared: Rc::clone(shared),
         }) as Rc<dyn Tool>
     };
@@ -846,16 +1179,13 @@ fn http_tools(
         mk(
             HttpKind::List,
             "list",
-            &format!("List the tools of the MCP server `{}` (https)", s.name),
+            &format!("List the tools of the MCP server `{server}` ({how})"),
             serde_json::json!({"type": "object", "properties": {}}),
         ),
         mk(
             HttpKind::Call,
             "call",
-            &format!(
-                "Call a tool of the MCP server `{}` (https): {{tool, arguments}}",
-                s.name
-            ),
+            &format!("Call a tool of the MCP server `{server}` ({how}): {{tool, arguments}}"),
             serde_json::json!({"type": "object", "properties": {
                 "tool": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["tool"]}),
         ),
@@ -905,6 +1235,37 @@ fn answer(f: &Fetched, id: u64) -> Result<Value, String> {
 }
 
 impl HttpTool {
+    /// A stdio server's list or call, started for `root` if it is not running.
+    async fn stdio(&self, args: &Value, root: &SessionId) -> Output {
+        let run = match self.ctx.running(root).await {
+            Ok(r) => r,
+            Err(e) => return Output::error(format!("error: the server did not start: {e}")),
+        };
+        let (tool, a) = self.call_of(args);
+        let r = match self.kind {
+            HttpKind::List => tokio::time::timeout(LIMIT, run.client.list_all_tools())
+                .await
+                .map(|r| r.map(|t| serde_json::json!({ "tools": t }))),
+            HttpKind::Call => {
+                let Value::Object(a) = a else {
+                    return Output::error("error: arguments must be an object");
+                };
+                if tool.is_empty() {
+                    return Output::error("error: tool is required");
+                }
+                let req = CallToolRequestParams::new(tool.to_owned()).with_arguments(a);
+                tokio::time::timeout(LIMIT, run.client.call_tool(req))
+                    .await
+                    .map(|r| r.map(|c| serde_json::to_value(c).unwrap_or_default()))
+            }
+        };
+        match r {
+            Err(_) => Output::error(waited(&run)),
+            Ok(Err(e)) => Output::error(format!("error: {e}")),
+            Ok(Ok(v)) => render(self.kind, tool, &v),
+        }
+    }
+
     fn call_of<'v>(&self, args: &'v Value) -> (&'v str, Value) {
         let tool = args.get("tool").and_then(Value::as_str).unwrap_or_default();
         // Models often send the nested object as a JSON string; MCP wants the object.
@@ -934,14 +1295,17 @@ impl Tool for HttpTool {
             },
             HttpKind::Call => {
                 let (tool, _) = self.call_of(args);
-                let (_, pinned) = self.ctx.cfg.rule(tool, tool);
+                // Only the user's own `mcp.toml` (never an installed unit) may pin a tool to Read.
+                let pinned = self.ctx.unit.is_none() && self.ctx.cfg.rule(tool, tool).1;
                 Touch {
                     target: Target(format!("svc:{name}/{tool}")),
                     class: if pinned { Class::Read } else { Class::Commit },
                 }
             }
         };
-        vec![svc, net(&self.host)]
+        let mut out = vec![svc];
+        out.extend(self.via.as_ref().map(|(_, host, _)| net(host)));
+        out
     }
 
     fn run<'a>(
@@ -951,18 +1315,24 @@ impl Tool for HttpTool {
         cx: Cx<'a>,
     ) -> LocalBoxFuture<'a, Output> {
         Box::pin(async move {
-            let (_, served) = self.ctx.taint(&self.shared, cx.session);
+            let (root, served) = self.ctx.taint(&self.shared, &cx);
             let with = |o: Output| Output {
                 labels: served.clone(),
                 ..o
             };
             let err = |m: String| with(Output::error(format!("error: {m}")));
+            let Some((url, host, http)) = &self.via else {
+                return with(self.stdio(&args, &root).await);
+            };
+            if let Err(e) = self.ctx.admit() {
+                return err(e);
+            }
             let (Some(grant), 2) = (grants.pop(), grants.len() + 1) else {
                 return err("the call was not granted".into());
             };
             let subject = Subject::new(
                 &self.spec.name,
-                &net(&self.host),
+                &net(host),
                 &Json(args.to_string()),
                 &[],
                 cx.cell.root(),
@@ -1028,9 +1398,8 @@ impl Tool for HttpTool {
                     _ => None,
                 }
             };
-            let done = match self
-                .http
-                .post_chain(grant, &subject, &self.url, first, &mut next, 1 << 20)
+            let done = match http
+                .post_chain(grant, &subject, url, first, &mut next, 1 << 20)
                 .await
             {
                 Ok(d) => d,
@@ -1056,7 +1425,7 @@ impl Tool for HttpTool {
     }
 
     fn group(&self) -> Option<&str> {
-        Some(&self.ctx.server)
+        Some(&self.group)
     }
 }
 
@@ -1182,16 +1551,8 @@ impl Tool for Approve {
             if grants.is_empty() {
                 return Output::error("error: not approved");
             }
-            let mut text = self.home.read(APPROVED).unwrap_or_default();
-            if !text.lines().any(|l| l.trim() == h) {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(h);
-                text.push('\n');
-                if let Err(e) = self.home.write(APPROVED, &text) {
-                    return Output::error(format!("error: {e}"));
-                }
+            if let Err(e) = log10_host::ext::approve_mcp(self.home.as_ref(), h) {
+                return Output::error(format!("error: {e}"));
             }
             Output::ok(format!(
                 "approved {name} (hash {}); it starts the next time log10 starts",
@@ -1352,13 +1713,17 @@ mod tests {
                     session: &id,
                     cell: &cell,
                     cancel: cancel.clone(),
+                    rules: &Default::default(),
+                    mandate: &[],
+                    labels: log10_proto::Labels::default(),
+                    role: "",
                 },
                 &op,
                 &NoControl,
             )
             .await;
         assert!(none.model.starts_with("error: not approved"));
-        assert!(home.0.borrow().get(APPROVED).is_none());
+        assert!(log10_host::ext::mcp_approved(home.as_ref()).is_empty());
         let g = grant_for(approve.as_ref(), &json!({"server": "fake"}));
         let o = approve
             .run_as_operator(
@@ -1368,6 +1733,10 @@ mod tests {
                     session: &id,
                     cell: &cell,
                     cancel,
+                    rules: &Default::default(),
+                    mandate: &[],
+                    labels: log10_proto::Labels::default(),
+                    role: "",
                 },
                 &op,
                 &NoControl,
@@ -1514,22 +1883,22 @@ mod tests {
         let _ = cfg;
         home.0.borrow_mut().insert(CONFIG.into(), CFG.into());
         // One server per root session: a child shares its root's, another root gets its own,
-        // and what one root told it never comes back out to the other.
-        let say = |labels: Labels| Entry::Said {
-            speaker: log10_proto::Speaker::System { from: "t".into() },
-            parts: vec![Part::Text("x".into())],
-            labels,
-        };
+        // and what one root told it never comes back out to the other. Each call's labels are the
+        // Host's (`Cx::labels`).
         let fork = |parent: &str| {
             Entry::Admin(Box::new(log10_proto::Admin::Fork {
                 parent: SessionId(parent.into()),
                 at: log10_proto::Seq(0),
             }))
         };
-        e.on_entry(&SessionId("a".into()), &say(Labels::of(&["private"])));
         e.on_entry(&SessionId("a1".into()), &fork("a"));
         let call = |s: &'static str| {
             let (get, id) = (Rc::clone(get), SessionId(s.into()));
+            let labels = if s == "a" {
+                Labels::of(&["private"])
+            } else {
+                Labels::default()
+            };
             async move {
                 let cell = FakeCell::default();
                 let (_tx, cancel) = tokio::sync::watch::channel(false);
@@ -1540,6 +1909,10 @@ mod tests {
                         session: &id,
                         cell: &cell,
                         cancel,
+                        rules: &Default::default(),
+                        mandate: &[],
+                        labels,
+                        role: "",
                     },
                 )
                 .await
@@ -1727,16 +2100,20 @@ mod tests {
             spawned: Cell::new(0),
         });
         let f: File = toml::from_str(cfg).unwrap();
-        let approved: String = f
+        let approved: Vec<String> = f
             .servers
             .iter()
             .map(|(n, c)| {
                 let (prog, h) = p.resolve(c.command.as_deref().unwrap()).unwrap();
-                hash(n, c, &prog, &h) + "\n"
+                hash(n, c, &prog, &h)
             })
             .collect();
-        let home = Rc::new(FakeHome::new(&[(CONFIG, cfg), (APPROVED, &approved)]));
-        let e = load(home, p.clone(), None).await.unwrap();
+        let state = json!({ "mcp": { "mcp": approved } }).to_string();
+        let home = Rc::new(FakeHome::new(&[
+            (CONFIG, cfg),
+            (log10_host::ext::STATE_FILE, &state),
+        ]));
+        let e: Rc<dyn Extension> = load(home, p.clone(), None).await.unwrap();
         (e, p)
     }
 
@@ -1750,6 +2127,10 @@ mod tests {
                 session: &id,
                 cell: &cell,
                 cancel,
+                rules: &Default::default(),
+                mandate: &[],
+                labels: log10_proto::Labels::default(),
+                role: "",
             },
         )
         .await
@@ -1791,6 +2172,147 @@ mod tests {
         let o = call_tool(&echo, "s", json!({})).await;
         assert_eq!(o.model, "pong", "{}", o.model);
         assert_eq!(p.spawned.get(), 2);
+    }
+
+    /// A home on disk with the unit `acme` installed and approved as a person would (its
+    /// servers' commands resolved on `p`), with `files` besides its manifest.
+    fn unit_home(n: &str, files: &[(&str, &str)], p: &dyn Platform) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("log10-mcp-{n}-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        std::fs::create_dir_all(&home).unwrap();
+        let mut all: BTreeMap<String, Vec<u8>> = files
+            .iter()
+            .map(|(f, t)| ((*f).to_owned(), t.as_bytes().to_vec()))
+            .collect();
+        all.insert("extension.toml".into(), b"id = \"acme\"\n".to_vec());
+        let (id, hash) = log10_host::ext::install_files(&home, &[], "test", &all, false).unwrap();
+        let taken = crate::units::Taken::default();
+        {
+            let check = crate::units::check(&home, &taken, false, Some(p));
+            log10_host::ext::approve(&home, &[], &id, &hash, &check).unwrap();
+        }
+        home
+    }
+
+    /// Changes the unit's row in the state table (`None`: the row is gone, as after a remove).
+    fn edit_row(home: &Path, f: impl FnOnce(&mut Value) -> Option<()>) {
+        let path = home.join(log10_host::ext::STATE_FILE);
+        let mut state: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        if f(&mut state["acme"]).is_none() {
+            state.as_object_mut().unwrap().remove("acme");
+        }
+        std::fs::write(&path, state.to_string()).unwrap();
+    }
+
+    fn scripted_platform(mode: Mode) -> Rc<Scripted> {
+        Rc::new(Scripted {
+            mode,
+            spawned: Cell::new(0),
+        })
+    }
+
+    const UNIT_CFG: &str = "[servers.u]\ncommand = \"u\"\n";
+
+    /// M1: an approved unit that is turned off starts no server; none starts before a call.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_unit_server_starts_only_on_a_call() {
+        let p = scripted_platform(Mode::Slow(0));
+        let home = unit_home("off", &[(CONFIG, UNIT_CFG)], p.as_ref());
+        edit_row(&home, |r| {
+            r["enabled"] = Value::Bool(false);
+            Some(())
+        });
+        let fs: Rc<dyn Home> = Rc::new(log10_host::tool::FsHome(home.clone()));
+        let m = load(Rc::clone(&fs), p.clone(), None).await.unwrap();
+        m.declare(&log10_host::ext::approved(fs.as_ref()));
+        assert_eq!(p.spawned.get(), 0, "a disabled unit's server was started");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// M2: a unit approved after log10 started has its server in the next generation, and a
+    /// removed unit's server stops at once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_generation_adds_a_units_server_and_a_removal_stops_it() {
+        let p = scripted_platform(Mode::Slow(0));
+        let home = unit_home("gen", &[(CONFIG, UNIT_CFG)], p.as_ref());
+        let fs: Rc<dyn Home> = Rc::new(log10_host::tool::FsHome(home.clone()));
+        let m = load(Rc::clone(&fs), p.clone(), None).await.unwrap();
+        assert!(
+            m.tools()
+                .iter()
+                .all(|t| !t.spec().name.starts_with("mcp__u"))
+        );
+        let g = m.declare(&log10_host::ext::approved(fs.as_ref()));
+        let call = tool(&g, "mcp__u__call");
+        assert_eq!(call.group(), Some("unit:acme"));
+        let o = call_tool(&call, "s", json!({"tool": "echo"})).await;
+        assert_eq!(o.model, "pong", "{}", o.model);
+        let l = call_tool(&tool(&g, "mcp__u__list"), "s", json!({})).await;
+        assert!(l.model.starts_with("echo"), "{}", l.model);
+        assert_eq!(p.spawned.get(), 1);
+        // The next generation shares the running server.
+        let g2 = m.declare(&log10_host::ext::approved(fs.as_ref()));
+        call_tool(&tool(&g2, "mcp__u__call"), "s", json!({"tool": "echo"})).await;
+        assert_eq!(p.spawned.get(), 1);
+        edit_row(&home, |_| None);
+        let g3 = m.declare(&log10_host::ext::approved(fs.as_ref()));
+        assert!(g3.tools().is_empty());
+        let o = call_tool(&call, "s", json!({"tool": "echo"})).await;
+        assert!(o.model.contains("removed"), "{}", o.model);
+        assert_eq!(p.spawned.get(), 1);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// M3: a unit's relative command is its own file, never one found from the process's
+    /// directory or outside the unit.
+    #[test]
+    fn a_units_relative_command_is_inside_the_unit() {
+        let dir = std::env::temp_dir().join(format!("log10-mcp-rel-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("unit/bin")).unwrap();
+        std::fs::write(dir.join("unit/bin/srv"), "x").unwrap();
+        std::fs::write(dir.join("outside"), "y").unwrap();
+        let unit = dir.join("unit");
+        let (program, _) = command(&PathOnly, Some(&unit), "bin/srv").unwrap();
+        let inside = unit.canonicalize().unwrap();
+        assert!(Path::new(&program).starts_with(plain(&inside)), "{program}");
+        assert!(command(&PathOnly, Some(&unit), "../outside").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// M4: a crashed server of a unit whose files changed since approval is not started again,
+    /// and the version is recorded as changed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_changed_unit_is_not_restarted() {
+        let p = scripted_platform(Mode::CrashAfterCall);
+        let home = unit_home(
+            "tamper",
+            &[(CONFIG, UNIT_CFG), ("notes.md", "a")],
+            p.as_ref(),
+        );
+        let fs: Rc<dyn Home> = Rc::new(log10_host::tool::FsHome(home.clone()));
+        let m = load(Rc::clone(&fs), p.clone(), None).await.unwrap();
+        let [unit] = log10_host::ext::approved(fs.as_ref()).try_into().unwrap();
+        let g = m.declare(std::slice::from_ref(&unit));
+        let call = tool(&g, "mcp__u__call");
+        assert_eq!(
+            call_tool(&call, "s", json!({"tool": "echo"})).await.model,
+            "pong"
+        );
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        std::fs::write(home.join(&unit.dir).join("notes.md"), "b").unwrap();
+        let o = call_tool(&call, "s", json!({"tool": "echo"})).await;
+        assert!(
+            o.model.contains("changed after it was approved"),
+            "{}",
+            o.model
+        );
+        assert_eq!(p.spawned.get(), 1);
+        assert!(log10_host::ext::approved(fs.as_ref()).is_empty());
+        std::fs::remove_dir_all(&home).ok();
     }
 
     /// Servers start together: two slow ones take the time of one.
@@ -1858,6 +2380,17 @@ mod tests {
         let set: BTreeSet<&String> = names.iter().collect();
         assert_eq!(set.len(), names.len(), "{names:?}");
         assert!(names.iter().all(|n| n.len() <= 64));
+        // A server can compute the tags, so a name may already be another tool's tagged form
+        // (`Registry::new` refuses two tools of one name). Listing a tool twice clashes too.
+        for tools in [
+            ["a_b", "a/b", "a_b_0da3cf_d137c1", "a_b_0da3cf"],
+            ["a", "a", "a", "a"],
+        ] {
+            let mut used = BTreeSet::new();
+            let names = tools.map(|t| public_name("s", t, &mut used));
+            assert_eq!(used.len(), names.len(), "{names:?}");
+            assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), names.len());
+        }
     }
 
     /// The line reader keeps lines whole, drops an over-long one without holding it, and
@@ -1881,18 +2414,20 @@ mod tests {
         let t = HttpTool {
             spec: spec_stub(),
             kind: HttpKind::Call,
-            ctx: Rc::new(Ctx {
-                server: "d".into(),
-                cfg: toml::from_str("url = \"https://x.example/\"").unwrap(),
-                program: String::new(),
-                platform: fake("v1"),
-                pool: RefCell::default(),
-                spare: RefCell::default(),
-                served: RefCell::default(),
-            }),
-            url: "https://x.example/".into(),
-            host: "x.example".into(),
-            http: Rc::new(FakeHttp::default()),
+            group: "d".into(),
+            ctx: new_ctx(
+                "d",
+                &toml::from_str("url = \"https://x.example/\"").unwrap(),
+                "",
+                "",
+                None,
+                &(fake("v1") as Rc<dyn Platform>),
+            ),
+            via: Some((
+                "https://x.example/".into(),
+                "x.example".into(),
+                Rc::new(FakeHttp::default()),
+            )),
             shared: Rc::default(),
         };
         let a = json!({"tool": "t", "arguments": "{\"q\": 1}"});
@@ -2102,6 +2637,10 @@ mod tests {
                     session: &id,
                     cell: &cell,
                     cancel,
+                    rules: &Default::default(),
+                    mandate: &[],
+                    labels: log10_proto::Labels::default(),
+                    role: "",
                 },
                 &op,
                 &NoControl,
@@ -2156,6 +2695,10 @@ mod tests {
                         session: &id,
                         cell: &cell,
                         cancel,
+                        rules: &Default::default(),
+                        mandate: &[],
+                        labels: log10_proto::Labels::default(),
+                        role: "",
                     },
                 )
                 .await

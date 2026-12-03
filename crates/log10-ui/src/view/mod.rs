@@ -119,6 +119,22 @@ pub(crate) enum Viewer {
     Stats {
         session: String,
     },
+    /// An artifact a session wrote (extensions.md §6.6); the workspace is the session's.
+    Artifact {
+        session: String,
+        path: String,
+    },
+}
+
+/// What the shell answered for an artifact.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ArtifactShown {
+    pub kind: String,
+    pub text: Option<String>,
+    /// The frame that runs it; `None`: show the source, and `note` says why.
+    pub url: Option<String>,
+    pub note: Option<String>,
+    pub error: Option<String>,
 }
 
 /// The saved screen state (ui.md §1: the screen keeps only layout, scroll, focus and drafts).
@@ -137,8 +153,6 @@ struct Saved {
 pub(crate) struct FileView {
     pub text: Option<String>,
     pub error: Option<String>,
-    /// A proposed write's nonce, waiting for "確定".
-    pub proposed: Option<String>,
     pub written: bool,
 }
 
@@ -187,10 +201,14 @@ pub(crate) struct Ctx {
     pub toast: Signal<Option<String>>,
     pub prefs: Signal<Prefs>,
     pub files: Signal<HashMap<FileRef, FileView>>,
+    /// (workspace, path) → the shell's answer.
+    pub artifacts: Signal<HashMap<(String, String), ArtifactShown>>,
     pub sessions: Signal<Vec<SessionMeta>>,
     /// Automatically discovered model catalogs per provider.
     pub catalog: Signal<BTreeMap<String, Vec<DiscoveredModel>>>,
     pub catalog_errors: Signal<BTreeMap<String, String>>,
+    /// The extension units and MCP servers, as the shell last listed them.
+    pub ext: Signal<crate::msg::ExtList>,
     pub catalog_loading: Signal<HashSet<String>>,
     pub dir_listing: Signal<Option<DirListing>>,
     pub pending_ws_switch: Signal<bool>,
@@ -198,6 +216,8 @@ pub(crate) struct Ctx {
     /// The field new sessions start in.
     pub workspace: Signal<String>,
     pub overlay: Signal<Overlay>,
+    /// Incremented on global Escape (when no modal overlay is open) so any open Popover closes.
+    pub dismiss_popovers: Signal<u64>,
     next_id: Signal<u64>,
     /// Command id → the session a `Start` creates (its tab opens on success).
     starting: Signal<HashMap<u64, SessionId>>,
@@ -439,6 +459,11 @@ impl Ctx {
         post(&FromPage::Read { file });
     }
 
+    /// Asks the shell for an artifact again: its text, and a new frame if it may run.
+    pub fn open_artifact(self, workspace: String, path: String) {
+        post(&FromPage::OpenArtifact { workspace, path });
+    }
+
     pub fn refresh_models(mut self, provider: Option<String>) {
         match &provider {
             Some(p) => {
@@ -518,6 +543,17 @@ impl Ctx {
                 }
             }
         }
+    }
+
+    /// A screen part's unit works (extensions.md §6.7): off only when the list says so, so a
+    /// part shows before the list arrives and in a build without the unit.
+    pub fn part_on(&self, id: &str) -> bool {
+        self.ext
+            .read()
+            .units
+            .iter()
+            .find(|u| u.id == id)
+            .is_none_or(|u| u.active)
     }
 
     pub fn propose(mut self, file: FileRef, text: String) {
@@ -725,6 +761,10 @@ impl Ctx {
                 self.viewers.set(saved.viewers);
                 self.read(FileRef::Home("gui.json".into()));
                 self.read(FileRef::Home("providers.toml".into()));
+                // Which screen parts are on (stats, changes, files) is the units' state.
+                post(&FromPage::Ext {
+                    op: crate::msg::ExtOp::List,
+                });
                 self.sync();
             }
             ToPage::File { file, text, error } => {
@@ -757,20 +797,17 @@ impl Ctx {
                 f.text = text;
                 f.error = error;
             }
-            ToPage::Proposed { file, nonce } => {
-                self.files.write().entry(file).or_default().proposed = Some(nonce);
-            }
             ToPage::Written { file } => {
                 if file != FileRef::Home("gui.json".into()) {
                     let mut files = self.files.write();
                     let f = files.entry(file.clone()).or_default();
-                    f.proposed = None;
                     f.written = true;
                     drop(files);
                     self.read(file);
                 }
             }
             ToPage::Sessions { list } => self.sessions.set(list),
+            ToPage::Builtins { list } => *settings::BUILTINS.write() = settings::keep(list),
             ToPage::Workspace { path } => {
                 if self.workspace.peek().is_empty() {
                     self.workspace.set(path);
@@ -807,6 +844,33 @@ impl Ctx {
             ToPage::Dirs { path, parent, dirs } => {
                 self.dir_listing
                     .set(Some(DirListing { path, parent, dirs }));
+            }
+            ToPage::Artifact {
+                workspace,
+                path,
+                kind,
+                text,
+                url,
+                note,
+                error,
+            } => {
+                let shown = ArtifactShown {
+                    kind,
+                    text,
+                    url,
+                    note,
+                    error,
+                };
+                self.artifacts.write().insert((workspace, path), shown);
+            }
+            ToPage::Ext { list, error } => {
+                // A failed list keeps what was shown; a refused operation still says why.
+                if list != crate::msg::ExtList::default() || error.is_none() {
+                    self.ext.set(list);
+                }
+                if let Some(e) = error {
+                    self.say(e);
+                }
             }
         }
     }
@@ -874,6 +938,10 @@ impl Ctx {
         let Some(mut slot) = self.slots.peek().get(&topic).copied() else {
             return;
         };
+        // Skip dirtying the slot signal when a stale slot would drop a Delta as Effect::None.
+        if slot.peek().stale && matches!(ev, Event::Delta { .. }) {
+            return;
+        }
         if let Effect::Resubscribe(t) = slot.with_mut(|s| s.apply(&topic, ev)) {
             self.send(Command::Subscribe {
                 topic: t,
@@ -932,15 +1000,18 @@ fn App() -> Element {
         toast: Signal::new(None),
         prefs: Signal::new(Prefs::default()),
         files: Signal::new(HashMap::new()),
+        artifacts: Signal::new(HashMap::new()),
         sessions: Signal::new(Vec::new()),
         catalog: Signal::new(BTreeMap::new()),
         catalog_errors: Signal::new(BTreeMap::new()),
+        ext: Signal::new(crate::msg::ExtList::default()),
         catalog_loading: Signal::new(HashSet::new()),
         dir_listing: Signal::new(None),
         pending_ws_switch: Signal::new(false),
         sidebar_collapsed: Signal::new(false),
         workspace: Signal::new(String::new()),
         overlay: Signal::new(Overlay::None),
+        dismiss_popovers: Signal::new(0),
         next_id: Signal::new(0),
         starting: Signal::new(HashMap::new()),
         turns: Signal::new(HashMap::new()),
@@ -953,8 +1024,41 @@ fn App() -> Element {
             while let Some(m) = rx.next().await {
                 match m {
                     Inbound::Batch(batch) => {
+                        // Coalesce adjacent Partial chunks for the same session so fast streaming
+                        // triggers at most one signal write per session per batch.
+                        let mut pending_partial: Option<(SessionId, String)> = None;
                         for m in batch {
-                            ctx.handle(m);
+                            match m {
+                                ToPage::Event {
+                                    ev: Event::Partial { session, text },
+                                } => match &mut pending_partial {
+                                    Some((sid, buf)) if *sid == session => buf.push_str(&text),
+                                    prev => {
+                                        if let Some((sid, buf)) = prev.take() {
+                                            ctx.event(Event::Partial {
+                                                session: sid,
+                                                text: buf,
+                                            });
+                                        }
+                                        *prev = Some((session, text));
+                                    }
+                                },
+                                other => {
+                                    if let Some((sid, buf)) = pending_partial.take() {
+                                        ctx.event(Event::Partial {
+                                            session: sid,
+                                            text: buf,
+                                        });
+                                    }
+                                    ctx.handle(other);
+                                }
+                            }
+                        }
+                        if let Some((sid, buf)) = pending_partial.take() {
+                            ctx.event(Event::Partial {
+                                session: sid,
+                                text: buf,
+                            });
                         }
                         post(&FromPage::Ack);
                     }
@@ -976,7 +1080,6 @@ fn App() -> Element {
             class: "shell",
             "data-theme": "{p.theme}",
             "data-text-size": "{p.text_size}",
-            "data-motion": "{p.motion}",
             onkeydown: move |e: KeyboardEvent| {
                 let p = ctx.prefs.peek().clone();
                 let m = e.modifiers();
@@ -996,8 +1099,14 @@ fn App() -> Element {
                 } else if hit("command") {
                     e.prevent_default();
                     ctx.open_command();
-                } else if e.key() == Key::Escape && overlay() != Overlay::None {
-                    overlay.set(Overlay::None);
+                } else if e.key() == Key::Escape {
+                    if overlay() != Overlay::None {
+                        overlay.set(Overlay::None);
+                    } else {
+                        let mut d = ctx.dismiss_popovers;
+                        let next = d.peek().wrapping_add(1);
+                        d.set(next);
+                    }
                 }
             },
             match ctx.link.read().clone() {

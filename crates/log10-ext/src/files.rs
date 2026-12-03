@@ -392,6 +392,7 @@ mod tests {
             workspace: &ws,
             cell: &cell,
             home: &home,
+            shown: &std::collections::BTreeSet::new(),
         };
         let parts = Files::default().session_context(&cx).await;
         format!("{parts:?}")
@@ -452,6 +453,10 @@ mod tests {
                 session: s,
                 cell,
                 cancel: watch::channel(false).1,
+                rules: &Default::default(),
+                mandate: &[],
+                labels: log10_proto::Labels::default(),
+                role: "",
             };
             read.run(args, Vec::new(), cx).await.model
         }

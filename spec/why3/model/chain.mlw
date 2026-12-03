@@ -1,0 +1,163 @@
+(* The hash chain: crates/log10-kernel/src/log.rs (append, verify) and the canonical JSON
+   bytes (`canonical`).
+
+   An entry enters the chain only through its canonical bytes, so an entry is that
+   `list int`. A link is an abstract value; `hash prev bytes` is blake3(prev || bytes): its
+   injectivity is a premise of each goal that needs it, never an axiom. `Encode` errors are
+   left out (they return before `append` mutates anything). *)
+
+module Chain
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Append
+  use option.Option
+
+  type link
+
+  (* mirrors crates/log10-kernel/src/log.rs:verify (`prev = [0; 32]`) *)
+  constant zero_link : link
+
+  (* mirrors crates/log10-kernel/src/log.rs:next_link_into (blake3 over prev ++ bytes) *)
+  function hash (prev: link) (bytes: list int) : link
+
+  (* mirrors crates/log10-kernel/src/log.rs:LogError (Encode is not modelled) *)
+  type vres = VOk | VCorrupt int
+
+  (* mirrors crates/log10-kernel/src/log.rs:Log::verify: the zip loop, then the length test.
+     At the end of the zip one list is empty, so `min(len, len)` is the position reached. *)
+  function verify_go (prev: link) (es: list (list int)) (ls: list link) (i: int) : vres =
+    match es with
+    | Nil -> (match ls with Nil -> VOk | Cons _ _ -> VCorrupt i end)
+    | Cons e es' -> match ls with
+      | Nil -> VCorrupt i
+      | Cons l ls' -> let p = hash prev e in
+        if p = l then verify_go p es' ls' (i + 1) else VCorrupt i
+      end
+    end
+
+  function verify (es: list (list int)) (ls: list link) : vres = verify_go zero_link es ls 0
+
+  (* `self.links.last().unwrap_or(&[0; 32])` *)
+  function last_or (prev: link) (ls: list link) : link =
+    match ls with
+    | Nil -> prev
+    | Cons x Nil -> x
+    | Cons _ r -> last_or prev r
+    end
+
+  (* the links `append` produces for entries added one after the other from `prev` *)
+  function chain_of (prev: link) (es: list (list int)) : list link =
+    match es with
+    | Nil -> Nil
+    | Cons e r -> let l = hash prev e in Cons l (chain_of l r)
+    end
+
+  (* mirrors crates/log10-kernel/src/log.rs:Log::append (the two vectors after a push) *)
+  function append_entries (es: list (list int)) (e: list int) : list (list int) =
+    es ++ Cons e Nil
+
+  function append_links (ls: list link) (e: list int) : list link =
+    ls ++ Cons (hash (last_or zero_link ls) e) Nil
+
+  (* the first n elements *)
+  function take_l (n: int) (l: list 'a) : list 'a =
+    match l with
+    | Nil -> Nil
+    | Cons x r -> if n <= 0 then Nil else Cons x (take_l (n - 1) r)
+    end
+
+  (* the n-th link (0-based), `zero_link` outside the list *)
+  function link_at (ls: list link) (k: int) : link =
+    match ls with
+    | Nil -> zero_link
+    | Cons x r -> if k <= 0 then x else link_at r (k - 1)
+    end
+
+  (* the link before position k: zeros for the first entry *)
+  function prev_at (ls: list link) (k: int) : link =
+    if k <= 0 then zero_link else link_at ls (k - 1)
+
+  (* the entry at position k *)
+  function entry_at (es: list (list int)) (k: int) : list int =
+    match es with
+    | Nil -> Nil
+    | Cons x r -> if k <= 0 then x else entry_at r (k - 1)
+    end
+
+  predicate hash_injective =
+    forall p e p' e'. hash p e = hash p' e' -> p = p' /\ e = e'
+
+end
+
+(* canonical JSON: crates/log10-kernel/src/log.rs:canonical. An array is the chain of its
+   cells (`ACons x rest`, `rest` an array: the empty one or another cell), an object likewise
+   (`OCons k v rest`), in the order of the sorted `BTreeMap`. Scalars and string keys are an
+   id; `enc` stands for `serde_json::to_writer` on it. `wf` says the chains are chains. *)
+module Canonical
+
+  use int.Int
+  use list.List
+  use list.Append
+
+  type json =
+    | Sc int
+    | AEmpty
+    | ACons json json
+    | OEmpty
+    | OCons int json json
+
+  (* the encoding of a scalar or a string key: left abstract; the goal assumes what it
+     needs *)
+  function enc (s: int) : list int
+
+  (* mirrors crates/log10-kernel/src/log.rs:canonical: `[`, the elements separated by `,`,
+     `]`; `{`, `"key":value` pairs separated by `,`, `}` *)
+  function canon (j: json) : list int =
+    match j with
+    | Sc s -> enc s
+    | AEmpty -> Cons 91 (Cons 93 Nil)
+    | ACons x r -> Cons 91 (canon x ++ (atail r ++ Cons 93 Nil))
+    | OEmpty -> Cons 123 (Cons 125 Nil)
+    | OCons k v r -> Cons 123 (enc k ++ Cons 58 (canon v ++ (otail r ++ Cons 125 Nil)))
+    end
+
+  (* the rest of an array after its first element: `,x` for each further cell *)
+  with atail (r: json) : list int =
+    match r with
+    | ACons x r' -> Cons 44 (canon x ++ atail r')
+    | _ -> Nil
+    end
+
+  with otail (r: json) : list int =
+    match r with
+    | OCons k v r' -> Cons 44 (enc k ++ Cons 58 (canon v ++ otail r'))
+    | _ -> Nil
+    end
+
+  (* the values the model means: array and object cells end in the empty array / object *)
+  predicate wf (j: json) =
+    match j with
+    | Sc _ -> true
+    | AEmpty -> true
+    | OEmpty -> true
+    | ACons x r -> wf x /\ wf_arr r
+    | OCons _ v r -> wf v /\ wf_obj r
+    end
+
+  with wf_arr (r: json) =
+    match r with
+    | AEmpty -> true
+    | ACons x r' -> wf x /\ wf_arr r'
+    | _ -> false
+    end
+
+  with wf_obj (r: json) =
+    match r with
+    | OEmpty -> true
+    | OCons _ v r' -> wf v /\ wf_obj r'
+    | _ -> false
+    end
+
+end

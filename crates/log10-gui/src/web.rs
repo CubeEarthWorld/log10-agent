@@ -1,5 +1,9 @@
 //! Browser server: serves the embedded UI over HTTP on localhost and bridges `/ws` (RFC 6455
 //! WebSocket) to the shared `Shell` and resident Host.
+//!
+//! Who may use it: every request must name the exact authority of the launch URL as its `Host`, so
+//! a name rebound to 127.0.0.1 reaches nothing. The WebSocket must also come from that origin, and
+//! its first message must be the launch token, since a local process can write any header.
 use crate::files::Writes;
 use crate::gate::Gate;
 use crate::link::{self, Out};
@@ -8,14 +12,22 @@ use crate::{assets, report, state};
 use log10_ui::msg::{Link, ToPage};
 use std::collections::VecDeque;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::unbounded_channel;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/// How long a new WebSocket may take to send the launch token.
+const TOKEN_WAIT: Duration = Duration::from_secs(5);
+/// The longest frame read before the token is accepted, and after it.
+const TOKEN_FRAME: u64 = 256;
+const PAGE_FRAME: u64 = 4 * 1024 * 1024;
+/// The close code of a refused token (boot.js then asks for the new URL instead of retrying).
+const BAD_TOKEN: u16 = 4401;
 
 /// Pure-Rust SHA-1 for RFC 6455 `Sec-WebSocket-Accept`.
 fn sha1(data: &[u8]) -> [u8; 20] {
@@ -116,12 +128,47 @@ fn ws_accept(key: &str) -> String {
     b64_encode(&sha1(combined.as_bytes()))
 }
 
-/// Browsers always send `Origin`; a page from elsewhere must not use the socket.
-fn same_origin(host: Option<&str>, origin: Option<&str>) -> bool {
-    match origin {
-        None => true,
-        Some(o) => host == o.strip_prefix("http://"),
+/// What one launch serves.
+struct Site {
+    /// The authority of the launch URL, as browsers write it in `Host` and `Origin`.
+    at: String,
+    token: String,
+}
+
+impl Site {
+    fn new(port: u16) -> Result<Self, String> {
+        let mut b = [0u8; 32];
+        rustls_rustcrypto::provider()
+            .secure_random
+            .fill(&mut b)
+            .map_err(|_| "no random bytes for the launch token")?;
+        Ok(Self {
+            // Browsers leave out http's default port.
+            at: match port {
+                80 => "127.0.0.1".into(),
+                p => format!("127.0.0.1:{p}"),
+            },
+            token: b.iter().map(|x| format!("{x:02x}")).collect(),
+        })
     }
+
+    /// The token is in the fragment: browsers never send it, so it is in no request or `Referer`.
+    fn url(&self) -> String {
+        format!("http://{}/#{}", self.at, self.token)
+    }
+
+    fn host(&self, host: Option<&str>) -> bool {
+        host == Some(&self.at)
+    }
+
+    fn origin(&self, origin: Option<&str>) -> bool {
+        origin.and_then(|o| o.strip_prefix("http://")) == Some(&self.at)
+    }
+}
+
+/// Compares two secrets without stopping at the first difference.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
 enum WsFrame {
@@ -131,44 +178,90 @@ enum WsFrame {
     Other,
 }
 
-async fn read_ws_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<WsFrame> {
-    let mut hdr = [0u8; 2];
-    r.read_exact(&mut hdr).await?;
-    let opcode = hdr[0] & 0x0F;
-    let masked = (hdr[1] & 0x80) != 0;
-    let mut len = u64::from(hdr[1] & 0x7F);
-    if len == 126 {
-        let mut b = [0u8; 2];
-        r.read_exact(&mut b).await?;
-        len = u64::from(u16::from_be_bytes(b));
-    } else if len == 127 {
-        let mut b = [0u8; 8];
-        r.read_exact(&mut b).await?;
-        len = u64::from_be_bytes(b);
-    }
-    if len > 4 * 1024 * 1024 {
+async fn read_http_line<R: AsyncRead + Unpin>(
+    r: &mut BufReader<R>,
+    buf: &mut String,
+) -> std::io::Result<usize> {
+    const MAX_HTTP_LINE: usize = 8 * 1024;
+    buf.clear();
+    let n = (&mut *r)
+        .take(MAX_HTTP_LINE as u64 + 1)
+        .read_line(buf)
+        .await?;
+    if n > MAX_HTTP_LINE {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "frame too large",
+            "http line too long",
         ));
     }
-    let mut mask = [0u8; 4];
-    if masked {
-        r.read_exact(&mut mask).await?;
-    }
-    let mut payload = vec![0u8; len as usize];
-    r.read_exact(&mut payload).await?;
-    if masked {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask.get(i % 4).copied().unwrap_or(0);
+    Ok(n)
+}
+
+async fn read_ws_frame<R: AsyncRead + Unpin>(r: &mut R, limit: u64) -> std::io::Result<WsFrame> {
+    let mut text_buf: Option<Vec<u8>> = None;
+    loop {
+        let mut hdr = [0u8; 2];
+        r.read_exact(&mut hdr).await?;
+        let fin = (hdr[0] & 0x80) != 0;
+        let opcode = hdr[0] & 0x0F;
+        let masked = (hdr[1] & 0x80) != 0;
+        let mut len = u64::from(hdr[1] & 0x7F);
+        if len == 126 {
+            let mut b = [0u8; 2];
+            r.read_exact(&mut b).await?;
+            len = u64::from(u16::from_be_bytes(b));
+        } else if len == 127 {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b).await?;
+            len = u64::from_be_bytes(b);
+        }
+        let acc_len = text_buf.as_ref().map_or(0u64, |v| v.len() as u64);
+        if len > limit || acc_len.saturating_add(len) > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "frame too large",
+            ));
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            r.read_exact(&mut mask).await?;
+        }
+        let mut payload = vec![0u8; len as usize];
+        r.read_exact(&mut payload).await?;
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask.get(i % 4).copied().unwrap_or(0);
+            }
+        }
+        match opcode {
+            0x8 => return Ok(WsFrame::Close),
+            0x9 => return Ok(WsFrame::Ping(payload)),
+            0x1 if fin && text_buf.is_none() => {
+                return Ok(WsFrame::Text(
+                    String::from_utf8_lossy(&payload).into_owned(),
+                ));
+            }
+            0x1 if !fin && text_buf.is_none() => {
+                text_buf = Some(payload);
+            }
+            0x0 => {
+                if let Some(buf) = &mut text_buf {
+                    buf.extend_from_slice(&payload);
+                    if fin {
+                        let done = text_buf.take().unwrap_or_default();
+                        return Ok(WsFrame::Text(String::from_utf8_lossy(&done).into_owned()));
+                    }
+                } else {
+                    return Ok(WsFrame::Other);
+                }
+            }
+            _ => {
+                if text_buf.is_none() {
+                    return Ok(WsFrame::Other);
+                }
+            }
         }
     }
-    Ok(match opcode {
-        0x1 => WsFrame::Text(String::from_utf8_lossy(&payload).into_owned()),
-        0x8 => WsFrame::Close,
-        0x9 => WsFrame::Ping(payload),
-        _ => WsFrame::Other,
-    })
 }
 
 async fn write_ws_frame<W: AsyncWrite + Unpin>(
@@ -193,11 +286,21 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
     w.flush().await
 }
 
-async fn handle_conn(stream: TcpStream, home: PathBuf, explicit_home: bool, workspace: String) {
+async fn handle_conn(
+    stream: TcpStream,
+    site: Rc<Site>,
+    home: PathBuf,
+    explicit_home: bool,
+    workspace: String,
+) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+    if read_http_line(&mut reader, &mut req_line)
+        .await
+        .unwrap_or(0)
+        == 0
+    {
         return;
     }
     let mut parts = req_line.split_whitespace();
@@ -209,11 +312,13 @@ async fn handle_conn(stream: TcpStream, home: PathBuf, explicit_home: bool, work
     let mut is_upgrade = false;
     let mut host = None;
     let mut origin = None;
+    let mut line = String::new();
+    let mut headers = 0usize;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+        if headers >= 64 || read_http_line(&mut reader, &mut line).await.unwrap_or(0) == 0 {
             return;
         }
+        headers += 1;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
@@ -234,8 +339,8 @@ async fn handle_conn(stream: TcpStream, home: PathBuf, explicit_home: bool, work
     }
 
     if path == "/ws" && is_upgrade {
-        // A page on another origin must not drive the agent through this browser's socket.
-        if !same_origin(host.as_deref(), origin.as_deref()) {
+        // Browsers always send `Origin`; a page on another origin must not drive the agent.
+        if !site.host(host.as_deref()) || !site.origin(origin.as_deref()) {
             let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             drop(write_half.write_all(resp.as_bytes()).await);
             return;
@@ -250,7 +355,22 @@ async fn handle_conn(stream: TcpStream, home: PathBuf, explicit_home: bool, work
         if write_half.write_all(resp.as_bytes()).await.is_err() {
             return;
         }
-        run_ws(reader, write_half, home, explicit_home, workspace).await;
+        // Nothing else is read or started before the first message proves to be the token.
+        let first = tokio::time::timeout(TOKEN_WAIT, read_ws_frame(&mut reader, TOKEN_FRAME));
+        match first.await {
+            Ok(Ok(WsFrame::Text(t))) if same(&t, &site.token) => {
+                run_ws(reader, write_half, home, explicit_home, workspace).await;
+            }
+            Ok(Ok(_)) => {
+                drop(write_ws_frame(&mut write_half, 0x8, &BAD_TOKEN.to_be_bytes()).await);
+                // Unread bytes would turn the close into a reset, and the page would miss its code.
+                let (mut rest, mut sink) = (reader.take(PAGE_FRAME), tokio::io::sink());
+                let drain = tokio::io::copy(&mut rest, &mut sink);
+                drop(tokio::time::timeout(Duration::from_secs(1), drain).await);
+            }
+            // Too late, broken or too long: just closed, so a page that was only slow retries.
+            Ok(Err(_)) | Err(_) => {}
+        }
         return;
     }
 
@@ -272,13 +392,14 @@ async fn handle_conn(stream: TcpStream, home: PathBuf, explicit_home: bool, work
         None
     };
 
+    let text = "text/plain; charset=utf-8";
     let (status, mime, bytes) = match body {
+        _ if !site.host(host.as_deref()) => {
+            let only = format!("This address is not served; open http://{}/", site.at);
+            ("403 Forbidden", text, only.into_bytes())
+        }
         Some(b) => ("200 OK", assets::mime(rel), b),
-        None => (
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            b"Not found".to_vec(),
-        ),
+        None => ("404 Not Found", text, b"Not found".to_vec()),
     };
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -304,12 +425,6 @@ async fn run_ws<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         return;
     };
     let (models_tx, mut models_rx) = unbounded_channel::<ToPage>();
-    let models_tx_clone = models_tx.clone();
-    let Ok(models) = crate::models::start(home.clone(), move |msg| {
-        models_tx_clone.send(msg).ok();
-    }) else {
-        return;
-    };
     let async_tx: Option<Arc<dyn Fn(ToPage) + Send + Sync>> = Some(Arc::new(move |msg| {
         models_tx.send(msg).ok();
     }));
@@ -325,11 +440,12 @@ async fn run_ws<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         nonces: 0,
         answers: 0,
         host,
-        models,
+        quiet: Default::default(),
         async_tx,
         gui,
         state_path,
         workspace,
+        artifacts: crate::artifacts::Artifacts::source_only(home.clone()),
         home,
         writes: Writes::default(),
         alert: false,
@@ -351,7 +467,7 @@ async fn run_ws<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
 
         tokio::select! {
-            frame = read_ws_frame(&mut reader) => match frame {
+            frame = read_ws_frame(&mut reader, PAGE_FRAME) => match frame {
                 Ok(WsFrame::Text(text)) => shell.page(&text, Instant::now()),
                 Ok(WsFrame::Ping(p)) => {
                     if write_ws_frame(&mut write_half, 0xA, &p).await.is_err() {
@@ -385,26 +501,27 @@ pub(crate) fn run(home: PathBuf, explicit_home: bool, port: u16) -> Result<(), S
             .await
             .map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let url = format!("http://{addr}/");
+        let site = Rc::new(Site::new(addr.port())?);
+        let url = site.url();
         writeln!(std::io::stdout(), "log10 GUI (browser): {url}").ok();
         std::io::stdout().flush().ok();
-        // Also write port file in home so tools/scripts can discover it if stdout is detached.
-        write_url_file(&home, &url);
+        // The same URL for when stdout is detached (a Windows start has no console). It holds the
+        // launch token, so it is written like the Host's own discovery file: for this user only.
+        if let Err(e) = state::write_atomic(&home.join("gui-web.url"), url.as_bytes()) {
+            report(&format!("gui-web.url: {e}"));
+        }
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let h = home.clone();
                     let ws = workspace.clone();
-                    tokio::task::spawn_local(handle_conn(stream, h, explicit_home, ws));
+                    let site = Rc::clone(&site);
+                    tokio::task::spawn_local(handle_conn(stream, site, h, explicit_home, ws));
                 }
                 Err(e) => report(&format!("accept: {e}")),
             }
         }
     })
-}
-
-fn write_url_file(home: &Path, url: &str) {
-    drop(std::fs::write(home.join("gui-web.url"), url));
 }
 
 #[cfg(test)]
@@ -419,17 +536,49 @@ mod tests {
         );
     }
 
+    // Who is refused, end to end: tests/web.rs.
     #[test]
-    fn the_websocket_refuses_another_origin() {
-        assert!(same_origin(Some("127.0.0.1:10100"), None));
-        assert!(same_origin(
-            Some("127.0.0.1:10100"),
-            Some("http://127.0.0.1:10100")
-        ));
-        assert!(!same_origin(
-            Some("127.0.0.1:10100"),
-            Some("https://evil.example")
-        ));
-        assert!(!same_origin(None, Some("http://evil.example")));
+    fn the_authority_is_the_launch_urls_as_browsers_write_it() {
+        let s = Site::new(10100).unwrap();
+        assert_eq!(s.url(), format!("http://127.0.0.1:10100/#{}", s.token));
+        assert!(s.host(Some("127.0.0.1:10100")) && !s.host(Some("127.0.0.1")));
+        assert!(s.origin(Some("http://127.0.0.1:10100")) && !s.origin(None));
+        let s = Site::new(80).unwrap();
+        assert!(s.host(Some("127.0.0.1")) && s.origin(Some("http://127.0.0.1")));
+        assert!(!s.host(None) && !s.origin(Some("127.0.0.1")));
+    }
+
+    #[test]
+    fn secrets_compare_whole() {
+        assert!(same("ab", "ab"));
+        assert!(!same("ab", "aa") && !same("ab", "bb") && !same("ab", "abc") && !same("ab", ""));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fragmented_ws_text_frame_is_reassembled_and_oversized_rejected() {
+        // Two unmasked fragments: "hel" (FIN=0, opcode=1) + "lo" (FIN=1, opcode=0).
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&[0x01, 3]);
+        wire.extend_from_slice(b"hel");
+        wire.extend_from_slice(&[0x80, 2]);
+        wire.extend_from_slice(b"lo");
+        let mut cursor = std::io::Cursor::new(wire);
+        let frame = read_ws_frame(&mut cursor, 16).await.unwrap();
+        assert!(matches!(frame, WsFrame::Text(ref s) if s == "hello"));
+
+        // Fragmented total exceeding limit is rejected.
+        let mut big = Vec::new();
+        big.extend_from_slice(&[0x01, 4]);
+        big.extend_from_slice(b"abcd");
+        big.extend_from_slice(&[0x80, 4]);
+        big.extend_from_slice(b"efgh");
+        let mut cursor = std::io::Cursor::new(big);
+        assert!(read_ws_frame(&mut cursor, 6).await.is_err());
+
+        // Oversized HTTP line (> 8 KiB) is rejected.
+        let huge = vec![b'a'; 9000];
+        let mut rd = BufReader::new(std::io::Cursor::new(huge));
+        let mut line = String::new();
+        assert!(read_http_line(&mut rd, &mut line).await.is_err());
     }
 }

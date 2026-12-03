@@ -12,6 +12,11 @@ rust-version.workspace = true
 [[bin]]
 name = "log10-browser-cdp"
 path = "src/bin/cdp/main.rs"
+required-features = ["cdp"]
+
+[features]
+default = ["cdp"]
+cdp = ["dep:tungstenite"]
 
 [dependencies]
 log10-proto = { path = "../log10-proto" }
@@ -23,7 +28,7 @@ serde_json = { workspace = true }
 url = { workspace = true }
 tokio = { version = "1", default-features = false, features = ["sync", "rt", "macros", "time", "io-util", "fs", "net"] }
 # Engine only (the bin): a blocking WebSocket client for the browser's DevTools endpoint.
-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync", "time", "net", "io-util"] }

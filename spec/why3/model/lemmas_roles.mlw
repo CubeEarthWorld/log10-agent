@@ -1,0 +1,100 @@
+(* Proof scaffolding for the roles of a meet fold: a larger rule list, or a tighter start,
+   gives tighter roles (used by the monotonicity of `decide` in lemmas_mono). Not frozen. *)
+
+module LemmasRoles
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use list.FoldLeft
+  use option.Option
+  use core.Core
+  use lemmas_core.LemmasCore
+
+  (* ---------- roles as a membership set ---------- *)
+
+  predicate memr (z: int) (o: option (list int)) =
+    match o with None -> true | Some l -> mem z l end
+
+  let lemma meet_memr (a b: option (list int)) (z: int)
+    ensures { memr z (meet a b) <-> (memr z a /\ memr z b) }
+  = match a, b with
+    | Some x, Some y ->
+      assert { mem z (filter (fun (w: int) -> mem w y) x) <-> (mem z x /\ mem z y) }
+    | _ -> ()
+    end
+
+  let rec lemma mfold_memr (x: option (list int)) (l: list rule) (z: int)
+    ensures { memr z (mfold x l) <->
+      (memr z x /\ (forall r. mem r l -> memr z (roles_of r))) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest ->
+      meet_memr x (roles_of r) z;
+      mfold_memr (meet x (roles_of r)) rest z
+    end
+
+  let ghost meet_none (a b: option (list int))
+    ensures { meet a b = None <-> (a = None /\ b = None) }
+  = match a, b with
+    | Some x, Some y -> ()
+    | _ -> ()
+    end
+
+  let rec ghost mfold_none (x: option (list int)) (l: list rule)
+    ensures { mfold x l = None <-> (x = None /\ (forall r. mem r l -> roles_of r = None)) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest ->
+      meet_none x (roles_of r);
+      mfold_none (meet x (roles_of r)) rest
+    end
+
+  (* membership of one role id: a tighter start and more rules give a smaller set *)
+  let lemma mfold_sub_z (x x': option (list int)) (l1 l2: list rule) (z: int)
+    requires { forall z. memr z x' -> memr z x }
+    requires { forall r. mem r l1 -> mem r l2 }
+    requires { memr z (mfold x' l2) }
+    ensures { memr z (mfold x l1) }
+  = mfold_memr x' l2 z;
+    mfold_memr x l1 z
+
+  (* more rules and a tighter start give tighter roles *)
+  let ghost mfold_sub (x x': option (list int)) (l1 l2: list rule)
+    requires { roles_le x x' }
+    requires { forall r. mem r l1 -> mem r l2 }
+    ensures { roles_le (mfold x l1) (mfold x' l2) }
+  = mfold_none x l1;
+    mfold_none x' l2;
+    match mfold x l1 with
+    | None -> ()
+    | Some p ->
+      match mfold x' l2 with
+      | None -> ()
+      | Some q ->
+        begin match x, x' with
+          | Some a, Some b -> assert { subset b a }
+          | _ -> ()
+          end
+        end;
+        assert { forall z. memr z x' -> memr z x };
+        assert { forall z. mem z q -> memr z (mfold x l1) };
+        assert { forall z. mem z q -> mem z p }
+      end
+    end
+
+  (* the `fold_left` of `decide_loose` is `mfold` *)
+  let rec ghost fold_ext (f g: option (list int) -> rule -> option (list int))
+    (acc: option (list int)) (l: list rule)
+    requires { forall a r. f a r = g a r }
+    ensures { fold_left f acc l = fold_left g acc l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest -> fold_ext f g (f acc r) rest
+    end
+
+end

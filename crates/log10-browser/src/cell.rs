@@ -24,21 +24,61 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// The installed Chrome or Edge, executable only. A per-user install (under the profile) is not
-/// offered: the engine's cell cannot read it.
-pub fn find_browser() -> Option<PathBuf> {
+/// The browsers the CDP engine drives (extensions.md §6.5), in the order tried when none is
+/// chosen: the same CDP, only the executable's place differs. Their names are the manifest's
+/// choices. Firefox has no CDP and Safari cannot start with a separate profile: not here.
+pub const BROWSERS: [(&str, &str); 6] = [
+    ("Chrome", r"Google\Chrome\Application\chrome.exe"),
+    ("Edge", r"Microsoft\Edge\Application\msedge.exe"),
+    (
+        "Brave",
+        r"BraveSoftware\Brave-Browser\Application\brave.exe",
+    ),
+    ("Vivaldi", r"Vivaldi\Application\vivaldi.exe"),
+    ("Opera", r"Opera\opera.exe"),
+    ("Chromium", r"Chromium\Application\chrome.exe"),
+];
+
+/// The installed browsers of [`BROWSERS`], executable only, each at its first place found. A
+/// per-user install (under the profile) is not offered: the engine's cell cannot read it.
+pub fn installed() -> Vec<(&'static str, PathBuf)> {
     let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
         .iter()
         .filter_map(std::env::var_os)
         .map(PathBuf::from)
         .collect();
-    let rel = [
-        r"Google\Chrome\Application\chrome.exe",
-        r"Microsoft\Edge\Application\msedge.exe",
-    ];
-    rel.iter()
-        .flat_map(|r| roots.iter().map(move |root| root.join(r)))
-        .find(|p| p.is_file())
+    BROWSERS
+        .iter()
+        .filter_map(|(name, rel)| {
+            let p = roots.iter().map(|r| r.join(rel)).find(|p| p.is_file())?;
+            Some((*name, p))
+        })
+        .collect()
+}
+
+/// The chosen browser of `installed`, or the first one when none is chosen. A chosen browser
+/// that is gone is an error, not another browser.
+pub fn pick(installed: Vec<(&str, PathBuf)>, chosen: Option<&str>) -> Result<PathBuf, String> {
+    let mut all = installed.into_iter();
+    match chosen {
+        Some(c) => all
+            .find(|(n, _)| *n == c)
+            .map(|(_, p)| p)
+            .ok_or_else(|| format!("the chosen browser {c} is not installed for all users")),
+        None => all.next().map(|(_, p)| p).ok_or_else(|| {
+            "no Chrome, Edge, Brave, Vivaldi, Opera or Chromium is installed for all users".into()
+        }),
+    }
+}
+
+/// The browser named by the unit's setting in the state table.
+fn chosen(home: &Path) -> io::Result<PathBuf> {
+    let state = log10_host::ext::state(&log10_host::tool::FsHome(home.to_path_buf()));
+    let name = state
+        .get(crate::TOOL)
+        .and_then(|r| r.settings.get(crate::SETTING))
+        .and_then(serde_json::Value::as_str);
+    pick(installed(), name).map_err(io::Error::other)
 }
 
 /// Starts `log10-browser-cdp` in an engine cell per session.
@@ -46,7 +86,7 @@ pub struct CdpLaunch {
     pub home: PathBuf,
     /// `log10-browser-cdp.exe`, beside `log10.exe` (whose folder `log10 trust` lets cells run).
     pub engine: PathBuf,
-    /// Chrome or Edge; [`find_browser`] when `None`.
+    /// The browser's executable; the unit's setting ([`chosen`]) when `None`.
     pub browser: Option<PathBuf>,
     /// The addresses the egress refuses: [`egress::internal`] (a test narrows it).
     pub refuse: fn(IpAddr) -> bool,
@@ -69,12 +109,15 @@ pub fn engine_dir(home: &Path, session: &SessionId) -> PathBuf {
 }
 
 impl Launch for CdpLaunch {
+    fn browsers(&self) -> Vec<String> {
+        installed().into_iter().map(|(n, _)| n.to_owned()).collect()
+    }
+
     fn start(&self, session: &SessionId) -> io::Result<Pipes> {
-        let browser = self
-            .browser
-            .clone()
-            .or_else(find_browser)
-            .ok_or_else(|| io::Error::other("no Chrome or Edge is installed"))?;
+        let browser = match &self.browser {
+            Some(b) => b.clone(),
+            None => chosen(&self.home)?,
+        };
         let name = cell_name(session);
         let dir = engine_dir(&self.home, session);
         // Throwaway: a profile left by a crash is not reused.

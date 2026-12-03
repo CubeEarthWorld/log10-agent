@@ -5,8 +5,9 @@ mod built {
 }
 
 pub(crate) const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
-     style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'none'; \
-     form-action 'none'; base-uri 'none'";
+     style-src 'self'; img-src 'self' data:; media-src data:; connect-src 'self' ws: wss:; worker-src 'none'; \
+     form-action 'none'; base-uri 'none'; frame-ancestors 'none'; \
+     frame-src http://log10-artifact.localhost";
 
 /// Shown when the shell was built before the screen (`scripts/build-ui.ps1`).
 const MISSING: &[u8] = "<!doctype html><html lang=\"ja\"><meta charset=\"utf-8\"><title>log10</title>\
@@ -20,6 +21,7 @@ pub(crate) fn mime(path: &str) -> &'static str {
         Some("js") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("wasm") => "application/wasm",
+        Some("svg") => "image/svg+xml",
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -52,6 +54,7 @@ mod tests {
         assert!(get("licenses.txt").is_some());
         assert!(get("../Cargo.toml").is_none());
         assert_eq!(mime("x/y.wasm"), "application/wasm");
+        assert_eq!(mime("logo.svg"), "image/svg+xml");
         assert_eq!(mime("noext"), "application/octet-stream");
     }
 }

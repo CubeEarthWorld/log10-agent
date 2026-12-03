@@ -1,0 +1,24 @@
+id = "llm-long-term-memory"
+name = "Long-term memory"
+version = "0.1.0"
+description = "A role's long-term memory (engram): the model saves and searches it with the memory tool"
+default = "off"
+
+# The embedding model's id, `<connection>/<model>`: a providers.toml connection (or `local/<slot>`
+# for the local engine) and a models.toml [embed."<model>"] row. Read when log10 starts. Switching
+# it hides the vectors of the old model from search until `/memory reindex`.
+[[settings]]
+key = "embed-model"
+type = "string"
+label = "Embedding model"
+
+# Recall with the session's first message as the cue, into its `<env>` (on when unset).
+[[settings]]
+key = "recall-at-start"
+type = "bool"
+label = "Recall at session start"
+
+[[settings]]
+key = "capacity"
+type = "int"
+label = "Most traces kept per role"

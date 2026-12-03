@@ -29,6 +29,8 @@ fn entries_written_before_defaulted_fields_existed_still_decode() {
             mode: Mode::Normal,
             effort: None,
             provider: None,
+            tools: None,
+            role_data: None,
             ..
         }
     ));

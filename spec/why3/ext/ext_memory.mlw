@@ -1,0 +1,212 @@
+(* ROUND 2, H8 + S10. Model of extensions.md §6.2 (long-term memory) and §5.2 (Embed takes labels and checks them inside
+   the port).
+   * Labels are sets of label names (`lset`). Label 0 = private, 1 = external, others = restricted labels.
+   * Every text that leaves for an embedding endpoint goes through ONE operation, `embed`, which refuses unless the
+     labels of the text are all accepted by the endpoint (acc). Save, Search and Reindex all use it.
+     `sent[e]` = the union of the labels of every text ever sent to endpoint e. inv_noleak: sent[e] ⊆ acc[e].
+   * Reindex is a loop of rounds (§6.2 「Stale が 0 件になるまでくり返す」). A round processes a batch of stale traces
+     whose labels the CURRENT endpoint accepts; the others are skipped and counted.
+   * The universe of traces is the list `ids` (finite); `count_acc` counts the stale, acceptable traces: the loop
+     terminates because every round with a non-empty batch strictly lowers it (goal s10_reindex_terminates).
+   No axiom / assume / admit. *)
+
+module ExtMemory
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Length
+  use option.Option
+  use map.Map
+
+  type actor = Person | Front
+
+  type lset = int -> bool
+  constant top : lset = (fun _ -> true)
+  function join (a b: lset) : lset = (fun x -> if a x \/ b x then true else false)
+  predicate lsub (a b: lset) = forall x. a x -> b x
+
+  type mst = { ids: list int;
+               ex: map int bool; mid: map int int; row: map int (option lset);
+               ctxext: map int bool; plab: map int lset; opok: map int bool; pend: map int bool;
+               digest: int; cur: int;                       (* current model digest; its endpoint *)
+               acc: map int lset;                           (* endpoint -> labels it accepts (models.toml) *)
+               sent: map int lset }                         (* endpoint -> labels of everything sent to it *)
+
+  function lab_of (s: mst) (t: int) : lset = match s.row[t] with Some l -> l | None -> top end
+  function joinl (s: mst) (ms: list int) : lset =
+    match ms with Nil -> (fun _ -> false) | Cons t r -> join (lab_of s t) (joinl s r) end
+
+  predicate ret (s: mst) (t: int) = s.ex[t] /\ s.mid[t] = s.digest                 (* Storage::near *)
+  predicate stale (s: mst) (t: int) = s.ex[t] /\ s.mid[t] <> s.digest
+  predicate acceptable (s: mst) (t: int) = lsub (lab_of s t) (s.acc[s.cur])        (* the current endpoint takes its labels *)
+
+  (* the port: Embed::embed checks the labels itself *)
+  function embed (s: mst) (l: lset) : option mst =
+    if lsub l (s.acc[s.cur]) then Some { s with sent = s.sent[s.cur <- join (s.sent[s.cur]) l] } else None
+  function get (o: option mst) (d: mst) : mst = match o with Some x -> x | None -> d end
+
+  type mop =
+    | Save int lset bool            (* trace id, labels of the saving context, is it under `external` *)
+    | Search lset                   (* the labels of the context the query comes from *)
+    | ApproveSave int
+    | SwitchModel int int           (* new digest, its endpoint *)
+    | ReindexRound (list int) int   (* batch, limit *)
+    | Dream (list int) int          (* members, id of the merged trace *)
+    | Forget int
+  type mres = MRefused | MDone mst
+
+  function mstep (s: mst) (a: actor) (o: mop) : mres =
+    match o with
+    | Save t ctx ext ->
+        (* §6.2: the labels are the context's labels, merged with the existing labels of the same content *)
+        let nl = (if s.ex[t] then join ctx (lab_of s t) else ctx) in
+        if s.pend[t] then MRefused
+        else if ext /\ a <> Person then MDone { s with pend = s.pend[t <- true]; plab = s.plab[t <- nl] }
+        else if embed s nl = None then MRefused                       (* the destination does not accept these labels *)
+        else MDone { (get (embed s nl) s) with ex = s.ex[t <- true]; mid = s.mid[t <- s.digest];
+                          row = s.row[t <- Some nl]; ctxext = s.ctxext[t <- ext]; opok = s.opok[t <- (a = Person)] }
+    | Search ctx -> if embed s ctx = None then MRefused else MDone (get (embed s ctx) s)
+    | ApproveSave t ->
+        (* the text is embedded when it enters the store, with the labels it was saved under (plab); the port checks them *)
+        if a <> Person \/ not s.pend[t] then MRefused
+        else if embed s (s.plab[t]) = None then MRefused
+        else MDone { (get (embed s (s.plab[t])) s) with pend = s.pend[t <- false]; ex = s.ex[t <- true]; mid = s.mid[t <- s.digest];
+                            row = s.row[t <- Some (s.plab[t])]; opok = s.opok[t <- true]; ctxext = s.ctxext[t <- true] }
+    | SwitchModel d e -> if a = Person then MDone { s with digest = d; cur = e } else MRefused
+    | ReindexRound ts limit ->
+        if a <> Person then MRefused
+        else if length ts > limit \/ length ts <= 0 then MRefused
+        else if not (forall t. mem t ts -> stale s t /\ acceptable s t) then MRefused     (* the others are skipped, never sent *)
+        else MDone { s with mid = (fun t -> if mem t ts then s.digest else s.mid[t]);
+                            sent = s.sent[s.cur <- join (s.sent[s.cur]) (fun x -> exists t. mem t ts /\ lab_of s t x)] }
+    | Dream ms t ->
+        if s.ex[t] \/ s.pend[t] then MRefused
+        else if not (forall m. mem m ms -> s.ex[m]) then MRefused
+        else if embed s (joinl s ms) = None then MRefused                 (* the merged text is embedded: the port checks *)
+        else MDone { (get (embed s (joinl s ms)) s) with ex = s.ex[t <- true]; mid = s.mid[t <- s.digest];
+                            row = s.row[t <- Some (joinl s ms)]; ctxext = s.ctxext[t <- false] }
+    | Forget t ->
+        if a <> Person then MRefused
+        else if not (s.ex[t] \/ s.pend[t]) then MRefused
+        else MDone { s with ex = s.ex[t <- false]; pend = s.pend[t <- false]; row = s.row[t <- None];
+                            ctxext = s.ctxext[t <- false]; opok = s.opok[t <- false] }
+    end
+
+  function m0 : mst =
+    { ids = Nil; ex = (fun _ -> false); mid = (fun _ -> 0); row = (fun _ -> None); ctxext = (fun _ -> false);
+      opok = (fun _ -> false); plab = (fun _ -> (fun _ -> false)); pend = (fun _ -> false); digest = 1; cur = 0;
+      acc = (fun _ -> (fun _ -> false)); sent = (fun _ -> (fun _ -> false)) }
+
+  (* ---------------------------------------------------------------- statements *)
+  predicate inv_noleak (s: mst) = forall e. lsub (s.sent[e]) (s.acc[e])
+  goal inv_noleak_init: inv_noleak m0
+
+  (* H8: no text with a restricted label reaches an endpoint that does not accept it: save, search, reindex.
+     (`acc` is a premise of the configuration and never changes in a step: it is models.toml.) *)
+  lemma lsub_join: forall a b c: lset. lsub a c -> lsub b c -> lsub (join a b) c
+  lemma embed_ok: forall s l. embed s l <> None -> lsub l (s.acc[s.cur]) /\ (get (embed s l) s).acc = s.acc /\
+    (get (embed s l) s).cur = s.cur /\ (get (embed s l) s).sent = s.sent[s.cur <- join (s.sent[s.cur]) l]
+  lemma embed_noleak: forall s l. inv_noleak s -> embed s l <> None -> inv_noleak (get (embed s l) s)
+  lemma save_noleak: forall s a t ctx ext s'. inv_noleak s -> mstep s a (Save t ctx ext) = MDone s' -> s'.acc = s.acc /\ inv_noleak s'
+  lemma search_noleak: forall s a ctx s'. inv_noleak s -> mstep s a (Search ctx) = MDone s' -> s'.acc = s.acc /\ inv_noleak s'
+  lemma approve_noleak: forall s a t s'. inv_noleak s -> mstep s a (ApproveSave t) = MDone s' -> s'.acc = s.acc /\ inv_noleak s'
+  lemma dream_noleak: forall s a ms t s'. inv_noleak s -> mstep s a (Dream ms t) = MDone s' -> s'.acc = s.acc /\ inv_noleak s'
+  lemma switch_noleak: forall s a d e s'. inv_noleak s -> mstep s a (SwitchModel d e) = MDone s' -> s'.acc = s.acc /\ inv_noleak s'
+  lemma forget_noleak: forall s a t s'. inv_noleak s -> mstep s a (Forget t) = MDone s' -> s'.acc = s.acc /\ inv_noleak s'
+  lemma round_sent: forall s ts limit s'. mstep s Person (ReindexRound ts limit) = MDone s' ->
+    s'.acc = s.acc /\ s'.cur = s.cur /\ s'.sent = s.sent[s.cur <- join (s.sent[s.cur]) (fun x -> exists t. mem t ts /\ lab_of s t x)]
+  lemma round_noleak: forall s a ts limit s'. inv_noleak s -> mstep s a (ReindexRound ts limit) = MDone s' -> s'.acc = s.acc /\ inv_noleak s'
+  goal s10_no_leak: forall s a o s'. inv_noleak s -> mstep s a o = MDone s' -> s'.acc = s.acc /\ inv_noleak s'
+  goal s10_save_checks_destination: forall s a t ctx ext. not s.pend[t] -> not (lsub (if s.ex[t] then join ctx (lab_of s t) else ctx) (s.acc[s.cur])) ->
+    (a = Person \/ not ext) -> mstep s a (Save t ctx ext) = MRefused
+  goal s10_search_checks_destination: forall s a ctx. not (lsub ctx (s.acc[s.cur])) -> mstep s a (Search ctx) = MRefused
+
+  (* S10: a trace is searched with the current digest only, and the labels cover the saving context *)
+  goal s10a_search_only_current_digest: forall s t. ret s t -> s.mid[t] = s.digest
+  goal s10g_saved_labels_cover_context: forall s a t ctx ext s'. mstep s a (Save t ctx ext) = MDone s' -> not s'.pend[t] -> s'.ex[t] ->
+    lsub ctx (lab_of s' t)
+  goal s10g_saved_labels_keep_old: forall s a t ctx ext s'. mstep s a (Save t ctx ext) = MDone s' -> s'.ex[t] -> s.ex[t] ->
+    lsub (lab_of s t) (lab_of s' t)
+  goal s10c_no_row_is_strictest: forall s t. s.row[t] = None -> forall x. lab_of s t x
+  goal s10e_dream_label_is_join: forall s a ms t s'. mstep s a (Dream ms t) = MDone s' -> forall x. lab_of s' t x <-> joinl s ms x
+  goal s10f_forget_needs_person: forall s a t s'. mstep s a (Forget t) = MDone s' -> a = Person
+  goal s10f_reindex_needs_person: forall s a ts l s'. mstep s a (ReindexRound ts l) = MDone s' -> a = Person
+  goal s10f_forgotten_not_returned: forall s a t s'. mstep s a (Forget t) = MDone s' -> not (ret s' t)
+
+  (* H8: external save needs a person *)
+  predicate inv_ext (s: mst) = forall t. s.ex[t] -> s.ctxext[t] -> s.opok[t]
+  goal s10f_external_needs_person: forall s a o s'. inv_ext s -> mstep s a o = MDone s' -> inv_ext s'
+
+  (* H8: the reindex loop terminates and the end state is counted.
+     count_acc = stale traces the current endpoint accepts; count_skip = stale traces it does not. *)
+  function count_acc (s: mst) (l: list int) : int =
+    match l with Nil -> 0 | Cons t r -> (if stale s t /\ acceptable s t then 1 else 0) + count_acc s r end
+  function count_skip (s: mst) (l: list int) : int =
+    match l with Nil -> 0 | Cons t r -> (if stale s t /\ not (acceptable s t) then 1 else 0) + count_skip s r end
+  function count_stale (s: mst) (l: list int) : int =
+    match l with Nil -> 0 | Cons t r -> (if stale s t then 1 else 0) + count_stale s r end
+
+  let rec lemma counts_add (s: mst) (l: list int) : unit
+    ensures { count_stale s l = count_acc s l + count_skip s l /\ count_acc s l >= 0 /\ count_skip s l >= 0 }
+    variant { l }
+  = match l with Nil -> () | Cons _ r -> counts_add s r end
+
+  (* a round: the members of the batch stop being stale; the others keep their state *)
+  goal s10_round_effect: forall s ts limit s'. mstep s Person (ReindexRound ts limit) = MDone s' ->
+    (forall t. mem t ts -> not (stale s' t)) /\ (forall t. not (mem t ts) -> (stale s' t <-> stale s t))
+
+  let rec lemma count_decreases (s s': mst) (ts l: list int) : unit
+    requires { forall t. mem t ts -> stale s t /\ acceptable s t }
+    requires { s'.digest = s.digest /\ s'.cur = s.cur /\ s'.acc = s.acc /\ s'.row = s.row /\ s'.ex = s.ex }
+    requires { forall t. mem t ts -> s'.mid[t] = s.digest }
+    requires { forall t. not (mem t ts) -> s'.mid[t] = s.mid[t] }
+    ensures { count_acc s' l <= count_acc s l }
+    variant { l }
+  = match l with Nil -> () | Cons _ r -> count_decreases s s' ts r end
+
+  let rec lemma count_strict(s s': mst) (ts l: list int) (t0: int) : unit
+    requires { mem t0 ts /\ mem t0 l }
+    requires { forall t. mem t ts -> stale s t /\ acceptable s t }
+    requires { s'.digest = s.digest /\ s'.cur = s.cur /\ s'.acc = s.acc /\ s'.row = s.row /\ s'.ex = s.ex }
+    requires { forall t. mem t ts -> s'.mid[t] = s.digest }
+    requires { forall t. not (mem t ts) -> s'.mid[t] = s.mid[t] }
+    ensures { count_acc s' l < count_acc s l }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons x r -> if x = t0 then count_decreases s s' ts r else count_strict s s' ts r t0
+    end
+
+  (* termination: every round with a batch that contains a trace of `ids` lowers the number of stale acceptable
+     traces among `ids` by at least one; the number is >= 0, so the loop stops *)
+  lemma round_fields: forall s ts limit s'. mstep s Person (ReindexRound ts limit) = MDone s' ->
+    (forall t. mem t ts -> stale s t /\ acceptable s t) /\
+    s'.digest = s.digest /\ s'.cur = s.cur /\ s'.acc = s.acc /\ s'.row = s.row /\ s'.ex = s.ex /\ s'.ids = s.ids /\
+    (forall t. mem t ts -> s'.mid[t] = s.digest) /\ (forall t. not (mem t ts) -> s'.mid[t] = s.mid[t])
+  let lemma terminates_step (s s': mst) (ts: list int) (limit: int) (t0: int) : unit
+    requires { mstep s Person (ReindexRound ts limit) = MDone s' /\ mem t0 ts /\ mem t0 s.ids }
+    ensures { count_acc s' s.ids < count_acc s s.ids }
+  = count_strict s s' ts s.ids t0
+  goal s10_reindex_terminates: forall s ts limit s' t0. mstep s Person (ReindexRound ts limit) = MDone s' -> mem t0 ts -> mem t0 s.ids ->
+    s'.ids = s.ids -> count_acc s' s.ids < count_acc s s.ids /\ count_acc s' s.ids >= 0
+
+  (* a stale acceptable trace exists whenever the count is positive, so a round can always be made *)
+  let rec lemma acc_witness (s: mst) (l: list int) : unit
+    ensures { count_acc s l > 0 -> exists t. mem t l /\ stale s t /\ acceptable s t }
+    variant { l }
+  = match l with Nil -> () | Cons _ r -> acc_witness s r end
+  goal s10_round_possible_while_count_positive: forall s. count_acc s s.ids > 0 -> exists t. mem t s.ids /\ stale s t /\ acceptable s t
+
+  (* at the fixed point every stale trace is one the endpoint does not accept, and it is counted *)
+  let rec lemma acc_zero (s: mst) (l: list int) : unit
+    ensures { count_acc s l = 0 -> forall t. mem t l -> stale s t -> not (acceptable s t) }
+    variant { l }
+  = match l with Nil -> () | Cons _ r -> acc_zero s r end
+  goal s10_end_state_each_stale_unacceptable: forall s t. mem t s.ids -> stale s t -> count_acc s s.ids = 0 -> not (acceptable s t)
+  goal s10_end_state_counted: forall s. count_acc s s.ids = 0 -> count_stale s s.ids = count_skip s s.ids
+
+  goal neg_memory_false: forall s: mst. false
+  goal neg_memory_never_refused: forall s: mst, a: actor, o: mop. mstep s a o <> MRefused
+
+end

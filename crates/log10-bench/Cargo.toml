@@ -17,6 +17,8 @@ path = "src/main.rs"
 log10-proto = { path = "../log10-proto" }
 log10-kernel = { path = "../log10-kernel" }
 log10-host = { path = "../log10-host" }
+# `run --wire genai|alternate` (extensions §6.1 gate 5).
+log10-genai = { path = "../log10-genai" }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

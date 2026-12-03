@@ -1,4 +1,6 @@
-//! Shared Rust embedded DB (`home/log10.redb`, redb) for providers and settings across CLI and GUI.
+//! Shared Rust embedded DB (`home/log10.redb`, redb) for settings and the model cache across CLI
+//! and GUI. Its old `providers` table is only read once, to move it into `providers.toml`
+//! (`config::convert_legacy`), and then dropped.
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,8 +16,9 @@ fn default_true() -> bool {
     true
 }
 
+/// A row of the old `providers` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderRow {
+pub(crate) struct ProviderRow {
     pub format: String,
     pub base_url: String,
     #[serde(default)]
@@ -79,7 +82,7 @@ fn open_ro(home: &Path) -> Result<Option<Database>, String> {
     }
 }
 
-pub fn list_providers(home: &Path) -> Result<BTreeMap<String, ProviderRow>, String> {
+pub(crate) fn legacy_providers(home: &Path) -> Result<BTreeMap<String, ProviderRow>, String> {
     let Some(db) = open_ro(home)? else {
         return Ok(BTreeMap::new());
     };
@@ -100,23 +103,27 @@ pub fn list_providers(home: &Path) -> Result<BTreeMap<String, ProviderRow>, Stri
     Ok(out)
 }
 
-pub fn replace_providers(home: &Path, map: &BTreeMap<String, ProviderRow>) -> Result<(), String> {
+/// Drops the old `providers` table (its rows are in `providers.toml` now).
+pub(crate) fn drop_legacy_providers(home: &Path) -> Result<(), String> {
+    let db = open_rw(home)?;
+    let wx = db.begin_write().map_err(|e| format!("db write: {e}"))?;
+    wx.delete_table(PROVIDERS)
+        .map_err(|e| format!("db drop: {e}"))?;
+    wx.commit().map_err(|e| format!("db commit: {e}"))
+}
+
+/// Writes rows into the old table, as an old version did.
+#[cfg(test)]
+pub(crate) fn put_legacy_providers(
+    home: &Path,
+    map: &BTreeMap<String, ProviderRow>,
+) -> Result<(), String> {
     let db = open_rw(home)?;
     let wx = db.begin_write().map_err(|e| format!("db write: {e}"))?;
     {
         let mut table = wx
             .open_table(PROVIDERS)
             .map_err(|e| format!("db table: {e}"))?;
-        let existing: Vec<String> = table
-            .iter()
-            .map_err(|e| format!("db iter: {e}"))?
-            .filter_map(|r| r.ok().map(|(k, _)| k.value().to_owned()))
-            .collect();
-        for k in existing {
-            table
-                .remove(k.as_str())
-                .map_err(|e| format!("db remove: {e}"))?;
-        }
         for (name, row) in map {
             let json = serde_json::to_string(row).map_err(|e| format!("db encode: {e}"))?;
             table
@@ -200,13 +207,12 @@ mod tests {
     fn providers_and_settings_round_trip_and_replace() {
         let dir = std::env::temp_dir().join(format!("log10-db-test-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
-        assert!(list_providers(&dir).unwrap().is_empty());
+        assert!(legacy_providers(&dir).unwrap().is_empty());
         assert_eq!(get_setting(&dir, "gui").unwrap(), None);
         assert!(list_model_cache(&dir).unwrap().is_empty());
 
-        let mut map = BTreeMap::new();
-        map.insert(
-            "opencode".into(),
+        let map = BTreeMap::from([(
+            "opencode".to_owned(),
             ProviderRow {
                 format: "chat".into(),
                 base_url: "https://opencode.ai/zen/v1".into(),
@@ -214,13 +220,11 @@ mod tests {
                 key: "opencode".into(),
                 enabled: true,
             },
-        );
-        replace_providers(&dir, &map).unwrap();
-        assert_eq!(list_providers(&dir).unwrap(), map);
-
-        map.clear();
-        replace_providers(&dir, &map).unwrap();
-        assert!(list_providers(&dir).unwrap().is_empty());
+        )]);
+        put_legacy_providers(&dir, &map).unwrap();
+        assert_eq!(legacy_providers(&dir).unwrap(), map);
+        drop_legacy_providers(&dir).unwrap();
+        assert!(legacy_providers(&dir).unwrap().is_empty());
 
         set_setting(&dir, "gui", r#"{"lang":"ja"}"#).unwrap();
         assert_eq!(

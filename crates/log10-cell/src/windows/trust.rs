@@ -125,9 +125,47 @@ pub fn origin(home: &Path, folder: &Path) -> io::Result<Option<bool>> {
 
 /// True when `trust` has granted the folder's capability on the tree.
 pub fn is_trusted(home: &Path, folder: &Path) -> io::Result<bool> {
+    has(home, folder, Scope::Tree)
+}
+
+/// True when `trust_read` has granted the folder's capability read and execute.
+pub fn is_trusted_read(home: &Path, folder: &Path) -> io::Result<bool> {
+    has(home, folder, Scope::Read)
+}
+
+fn has(home: &Path, folder: &Path, scope: Scope) -> io::Result<bool> {
     let sid = capability_sid(&folder_capability(folder))?.string()?;
-    let ws = Entry::new(Scope::Tree, &sid, folder.into());
-    Ok(read_manifest(&trust_manifest(home, folder))?.contains(&ws))
+    let e = Entry::new(scope, &sid, folder.into());
+    Ok(read_manifest(&trust_manifest(home, folder))?.contains(&e))
+}
+
+/// Lets a cell read (and run) a folder and never change it (extensions §6.4: the local model
+/// engine reads `home/models`). Recorded like `trust`, undone by [`revoke`]. Unlike `trust` it
+/// touches no ancestor and sets no label: the cell needs neither to read. A folder trusted for
+/// writing is refused, so a cell meant to only read never runs with write access.
+pub fn trust_read(home: &Path, folder: &Path) -> io::Result<()> {
+    checked(folder).map_err(io::Error::other)?;
+    if !fs::symlink_metadata(folder)?.is_dir() {
+        return Err(io::Error::other(format!(
+            "not a directory (or is a link): {}",
+            folder.display()
+        )));
+    }
+    if is_trusted(home, folder)? {
+        return Err(io::Error::other(format!(
+            "{} is trusted for writing; revoke it before granting read only",
+            folder.display()
+        )));
+    }
+    let cap = capability_sid(&folder_capability(folder))?;
+    let e = Entry::new(Scope::Read, &cap.string()?, folder.into());
+    grant(
+        &trust_manifest(home, folder),
+        &e,
+        &cap,
+        super::acl::RX,
+        GRANT_ACCESS,
+    )
 }
 
 /// The folders with a trust record, for `doctor`.

@@ -7,8 +7,8 @@ use std::ops::Range;
 /// Two touches clash when their targets overlap (equal, or one below the other) and either one
 /// changes or commits. Reads of the same target never clash.
 fn clash(a: &Touch, b: &Touch) -> bool {
-    let overlap = under(&a.target.0, &b.target.0) || under(&b.target.0, &a.target.0);
-    overlap && (a.class > Class::Read || b.class > Class::Read)
+    (a.class > Class::Read || b.class > Class::Read)
+        && (under(&a.target.0, &b.target.0) || under(&b.target.0, &a.target.0))
 }
 
 /// Consecutive groups in call order: a call joins the open group unless one of its touches
@@ -16,6 +16,13 @@ fn clash(a: &Touch, b: &Touch) -> bool {
 /// canonical names itself (`key::canonical_target`), so `cell:./a.rs` and `cell:a.rs` (and, on
 /// Windows, `cell:A.rs`) are one target whatever the caller passed.
 pub fn plan(touches: &[Vec<Touch>]) -> Vec<Range<usize>> {
+    if touches.len() <= 1 {
+        return if touches.is_empty() {
+            Vec::new()
+        } else {
+            std::iter::once(0..1).collect()
+        };
+    }
     let touches: Vec<Vec<Touch>> = touches
         .iter()
         .map(|c| {
@@ -31,11 +38,19 @@ pub fn plan(touches: &[Vec<Touch>]) -> Vec<Range<usize>> {
         .collect();
     let mut out = Vec::new();
     let mut start = 0;
+    let mut open_has_write = false;
     for (i, t) in touches.iter().enumerate() {
-        let open = touches.get(start..i).unwrap_or_default();
-        if open.iter().flatten().any(|o| t.iter().any(|n| clash(o, n))) {
+        let t_has_write = t.iter().any(|n| n.class > Class::Read);
+        let clashes = (open_has_write || t_has_write) && {
+            let open = touches.get(start..i).unwrap_or_default();
+            open.iter().flatten().any(|o| t.iter().any(|n| clash(o, n)))
+        };
+        if clashes {
             out.push(start..i);
             start = i;
+            open_has_write = t_has_write;
+        } else {
+            open_has_write |= t_has_write;
         }
     }
     if start < touches.len() {

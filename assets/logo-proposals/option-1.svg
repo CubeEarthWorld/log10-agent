@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="log10">
+  <title>log10 - window</title>
+  <rect width="512" height="512" rx="112" fill="#000"/>
+  <!-- square: bottom-left = (1, 0), top-right = (10, log10 10); y = log10 x drawn for x from 10^-0.25 to 10^1.12, passing through both corners -->
+  <g fill="none" stroke="#FFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="100" y="140" width="248" height="248"/>
+    <path d="M89.05 442.56C90.76 431.48 92.72 420.41 95.05 409.33C97.37 398.25 100.05 387.17 103.22 376.1C106.39 365.02 110.03 353.94 114.34 342.86C118.65 331.79 123.62 320.71 129.49 309.63C135.36 298.55 142.12 287.48 150.11 276.4C158.09 265.32 167.3 254.25 178.18 243.17C189.05 232.09 201.59 221.01 216.39 209.94C231.2 198.86 248.27 187.78 268.42 176.7C288.58 165.63 311.82 154.55 339.26 143.47C366.7 132.39 398.34 121.32 435.7 110.24"/>
+  </g>
+</svg>

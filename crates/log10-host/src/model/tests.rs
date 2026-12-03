@@ -129,7 +129,8 @@ fn find(hay: &[u8], needle: &[u8]) -> usize {
 fn strip(v: &mut Value) {
     match v {
         Value::Object(o) => {
-            o.remove("cache_control");
+            // `retain` keeps the other keys in place (`remove` swaps one in under preserve_order).
+            o.retain(|k, _| k != "cache_control");
             o.values_mut().for_each(strip);
         }
         Value::Array(a) => a.iter_mut().for_each(strip),

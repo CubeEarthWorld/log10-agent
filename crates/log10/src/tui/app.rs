@@ -6,8 +6,11 @@ use super::editor::Editor;
 use super::md::{self, Ink, Line, Sty, ink};
 use super::term::sanitize;
 use crossterm::event::{Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use log10_genai::providers::{BUILTINS, builtin, connection as from_builtin};
 use log10_host::catalog::{self, Catalog, Tool};
+use log10_host::config::{Connection, NO_KEY, SECRET, adapter_of};
 use log10_host::model::Table;
+use log10_host::secrets::{HomeId, SecretName};
 use log10_host::store::Header;
 use log10_proto::{
     Admin, Approver, Blob, CardKind, CardView, Change, Choice, Command, Entry, Envelope, Event,
@@ -44,7 +47,7 @@ pub const LIST_ROWS: usize = 8;
 
 /// The operations of the `/` list (ui.md §4). Their names rank with the tools' by the host's
 /// search, so `/` finds both the same way.
-pub const OPS: [(&str, &str); 12] = [
+pub const OPS: [(&str, &str); 14] = [
     ("resume", "セッションを再開する（一覧と検索）"),
     ("model", "モデルを切り替える"),
     ("provider", "プロバイダ・接続・APIキーを設定する"),
@@ -58,6 +61,14 @@ pub const OPS: [(&str, &str); 12] = [
     ("queue", "送信待ちの操作"),
     ("cancel", "実行を止める"),
     ("stats", "使った費用・トークン・往復（子を含む）"),
+    (
+        "diff",
+        "このセッションが変えたファイル。/diff <ファイル> で中身",
+    ),
+    (
+        "ext",
+        "拡張の一覧（有効・モデル・設定・承認・削除。/ext add フォルダ）",
+    ),
     ("help", "操作とキーの一覧"),
     ("quit", "終了する"),
 ];
@@ -90,6 +101,21 @@ pub enum Effect {
     Editor,
     /// Read this workspace file and hand it to `App::attach`.
     Attach(String),
+    /// Store an API key under each of these names (`/provider <name> key`).
+    SaveKey {
+        names: Vec<SecretName>,
+        key: KeyText,
+    },
+}
+
+/// A key on its way to the secret store: never shown by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeyText(pub String);
+
+impl std::fmt::Debug for KeyText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyText(••••)")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -102,6 +128,7 @@ pub enum Pick {
     Agents,
     History,
     Queue,
+    Ext,
 }
 
 /// A list opened over the composer: typing filters it (except `Agents`, where `x` stops one).
@@ -132,6 +159,9 @@ impl Picker {
             Pick::Agents => "子（Enter で入る · x で止める）",
             Pick::History => "履歴の検索",
             Pick::Queue => "送信待ち（↑↓ で操作を選び Enter）",
+            Pick::Ext => {
+                "拡張（Enter 有効・無効 · Alt+m モデル · Alt+s 設定 · Alt+a 承認 · Alt+d 削除）"
+            }
         }
     }
 }
@@ -281,6 +311,14 @@ pub struct App {
     pub files: Option<Vec<String>>,
     /// A confirmation the user must give before entering full mode.
     pub confirm_full: bool,
+    /// An extension operation that raises trust, waiting for `y` (extensions.md §3.2).
+    pub ext_ask: Option<(String, log10_ui::msg::ExtOp)>,
+    /// The build's units, gathered once when `/ext` first opens.
+    ext_builtins: Option<Vec<log10_host::ext::Manifest>>,
+    /// The screen-part units turned off (`stats`, `diff`; extensions.md §6.7).
+    pub parts_off: Vec<String>,
+    /// What this session's `edit` and `write` calls changed, in order (`/diff`).
+    pub changed: Vec<Changed>,
     pub hint: Option<String>,
     quit_armed: bool,
     pub dirty: Dirty,
@@ -465,7 +503,7 @@ pub(crate) fn money(m: Option<u64>) -> String {
 }
 
 /// `/stats`: the session, each child, and the total, one line each.
-fn stats_lines(s: &log10_proto::Stats) -> Vec<String> {
+pub fn stats_lines(s: &log10_proto::Stats) -> Vec<String> {
     let line = |who: &str, x: &log10_proto::Spent| {
         let u = &x.usage;
         let prompt = u.input.saturating_add(u.cache_read);
@@ -575,6 +613,10 @@ impl App {
             list_closed: None,
             files: None,
             confirm_full: false,
+            ext_ask: None,
+            ext_builtins: None,
+            parts_off: parts_off(home.as_deref()),
+            changed: Vec::new(),
             hint: None,
             quit_armed: false,
             dirty: Dirty::Full,
@@ -791,7 +833,7 @@ impl App {
                 _ => {}
             },
             // The host follows every Lagged with a fresh snapshot of that topic.
-            Event::Lagged { .. } => {}
+            Event::Lagged { .. } | Event::Models { .. } => {}
             Event::Groups {
                 session,
                 calls,
@@ -974,6 +1016,11 @@ impl App {
                     && let Some(x) = c.calls.iter_mut().find(|x| x.0 == call.0)
                 {
                     x.3 = Some(status);
+                    if status == Outcome::Ok
+                        && let Some(c) = Changed::of(&x.1, &x.2)
+                    {
+                        self.changed.push(c);
+                    }
                     self.last_result = Some((brief(&x.1, &x.2), display.unwrap_or(body)));
                 }
                 if self.calls.as_ref().is_some_and(Calls::done) {
@@ -989,6 +1036,8 @@ impl App {
                     workspace,
                     ..
                 } => {
+                    // A session's first entry: its changes start here (a resume replays them).
+                    self.changed.clear();
                     self.mode = mode;
                     self.approver = approver;
                     if !model.is_empty() {
@@ -1440,6 +1489,14 @@ impl App {
                 }
             }
             Pick::Provider => self.select_provider(&value),
+            Pick::Ext => {
+                let on = self
+                    .ext_rows()
+                    .ok()
+                    .and_then(|rs| rs.into_iter().find(|r| r.id == value))
+                    .is_some_and(|r| !r.enabled);
+                self.ext_do(log10_ui::msg::ExtOp::Enable { id: value, on }, false);
+            }
             Pick::Mode => self.set_mode(&value),
             Pick::Effort => self.set_effort(&value),
             Pick::Agents => match self.root.clone() {
@@ -1502,7 +1559,7 @@ impl App {
         let rows = self
             .home
             .as_deref()
-            .and_then(|home| log10_host::db::list_providers(home).ok())
+            .and_then(|home| log10_host::config::load_table(home).ok())
             .unwrap_or_default();
         if let Some(home) = &self.home
             && let Ok(cache) = log10_host::db::list_model_cache(home)
@@ -1513,6 +1570,14 @@ impl App {
                 }
                 for m in models {
                     push_id(format!("{prov}: {}", m.id), m.id);
+                }
+            }
+        }
+        // The local engine's chat slots (extensions §6.4): `local/<slot>` chats through it.
+        if let Some(home) = &self.home {
+            for s in log10_genai::local::slots(home).unwrap_or_default() {
+                if !s.embed {
+                    push_id(format!("local: {}", s.name), format!("local/{}", s.name));
                 }
             }
         }
@@ -1528,131 +1593,16 @@ impl App {
         self.open(Pick::Model, ids);
     }
 
-    fn builtin_providers() -> &'static [(
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-    )] {
-        &[
-            (
-                "anthropic",
-                "Anthropic",
-                "anthropic",
-                "https://api.anthropic.com/v1",
-                "ANTHROPIC_API_KEY",
-            ),
-            (
-                "openai",
-                "OpenAI",
-                "responses",
-                "https://api.openai.com/v1",
-                "OPENAI_API_KEY",
-            ),
-            (
-                "gemini",
-                "Google Gemini",
-                "chat",
-                "https://generativelanguage.googleapis.com/v1beta/openai",
-                "GEMINI_API_KEY",
-            ),
-            (
-                "openrouter",
-                "OpenRouter",
-                "chat",
-                "https://openrouter.ai/api/v1",
-                "OPENROUTER_API_KEY",
-            ),
-            (
-                "opencode",
-                "OpenCode Zen",
-                "chat",
-                "https://opencode.ai/zen/v1",
-                "OPENCODE_API_KEY",
-            ),
-            (
-                "opencode-go",
-                "OpenCode Go",
-                "chat",
-                "https://opencode.ai/zen/go/v1",
-                "OPENCODE_API_KEY",
-            ),
-            (
-                "deepseek",
-                "DeepSeek",
-                "chat",
-                "https://api.deepseek.com/v1",
-                "DEEPSEEK_API_KEY",
-            ),
-            (
-                "groq",
-                "Groq",
-                "chat",
-                "https://api.groq.com/openai/v1",
-                "GROQ_API_KEY",
-            ),
-            (
-                "xai",
-                "xAI (Grok)",
-                "chat",
-                "https://api.x.ai/v1",
-                "XAI_API_KEY",
-            ),
-            (
-                "mistral",
-                "Mistral",
-                "chat",
-                "https://api.mistral.ai/v1",
-                "MISTRAL_API_KEY",
-            ),
-            (
-                "together",
-                "Together AI",
-                "chat",
-                "https://api.together.xyz/v1",
-                "TOGETHER_API_KEY",
-            ),
-            (
-                "fireworks",
-                "Fireworks AI",
-                "chat",
-                "https://api.fireworks.ai/inference/v1",
-                "FIREWORKS_API_KEY",
-            ),
-            (
-                "perplexity",
-                "Perplexity",
-                "chat",
-                "https://api.perplexity.ai",
-                "PERPLEXITY_API_KEY",
-            ),
-            (
-                "ollama",
-                "Ollama (Local)",
-                "chat",
-                "http://localhost:11434/v1",
-                "",
-            ),
-            (
-                "lmstudio",
-                "LM Studio (Local)",
-                "chat",
-                "http://localhost:1234/v1",
-                "",
-            ),
-        ]
-    }
-
     fn open_provider_picker(&mut self) {
         let Some(home) = &self.home else {
             return self.say_hint("home が未設定のためプロバイダ設定を開けません");
         };
-        let rows = log10_host::db::list_providers(home).unwrap_or_default();
+        let rows = log10_host::config::load_table(home).unwrap_or_default();
         let mut items = Vec::new();
-        for (id, label, _, _, _) in Self::builtin_providers() {
+        for b in BUILTINS {
+            let (id, label) = (&b.name, b.label);
             let status = match rows.get(*id) {
-                Some(r) if r.enabled && !r.key.is_empty() => "有効 · キー設定済み(••••)",
+                Some(r) if r.enabled && r.key == SECRET => "有効 · キー設定済み(••••)",
                 Some(r) if r.enabled => "有効",
                 Some(_) => "オフ",
                 None => "未設定",
@@ -1660,7 +1610,7 @@ impl App {
             items.push((format!("{label} ({id}) [{status}]"), (*id).to_owned()));
         }
         for (id, r) in &rows {
-            if !Self::builtin_providers().iter().any(|(b, ..)| b == id) {
+            if builtin(id).is_none() {
                 let status = if r.enabled { "有効" } else { "オフ" };
                 items.push((
                     format!("{id} (カスタム · {}) [{status}]", r.base_url),
@@ -1675,12 +1625,9 @@ impl App {
         let Some(home) = &self.home else {
             return;
         };
-        let rows = log10_host::db::list_providers(home).unwrap_or_default();
-        let has_key = rows.get(id).is_some_and(|r| !r.key.is_empty());
-        let is_local = Self::builtin_providers()
-            .iter()
-            .find(|(b, ..)| *b == id)
-            .is_some_and(|(_, _, _, _, env)| env.is_empty());
+        let rows = log10_host::config::load_table(home).unwrap_or_default();
+        let has_key = rows.get(id).is_some_and(|r| r.key == SECRET);
+        let is_local = builtin(id).is_some_and(|b| b.env.is_empty());
         if !has_key && !is_local {
             self.editor.set(&format!("/provider {id} key "));
             self.say_hint("API キーを貼り付けて Enter を押してください");
@@ -1702,38 +1649,35 @@ impl App {
         };
         let action = parts.next().unwrap_or("");
         let value = parts.collect::<Vec<_>>().join(" ");
-        let mut rows = match log10_host::db::list_providers(&home) {
+        let mut rows = match log10_host::config::load_table(&home) {
             Ok(r) => r,
             Err(e) => return self.say_hint(&e),
         };
-        let default_row = Self::builtin_providers()
-            .iter()
-            .find(|(id, ..)| *id == name)
-            .map(|(_, _, fmt, url, env)| log10_host::db::ProviderRow {
-                format: (*fmt).to_owned(),
-                base_url: (*url).to_owned(),
-                api_key_env: (*env).to_owned(),
-                key: String::new(),
-                enabled: true,
-            })
-            .unwrap_or_else(|| log10_host::db::ProviderRow {
-                format: "chat".into(),
-                base_url: String::new(),
-                api_key_env: String::new(),
-                key: String::new(),
-                enabled: true,
-            });
-        let row = rows.entry(name.to_owned()).or_insert(default_row);
+        let default_row = |name: &str| {
+            builtin(name).map_or_else(
+                || Connection {
+                    adapter: "openai".into(),
+                    base_url: String::new(),
+                    key: NO_KEY.into(),
+                    models: Vec::new(),
+                    enabled: true,
+                },
+                from_builtin,
+            )
+        };
+        let row = rows
+            .entry(name.to_owned())
+            .or_insert_with(|| default_row(name));
         match action {
             "" => {
-                let key_disp = if row.key.is_empty() {
-                    "未設定"
-                } else {
+                let key_disp = if row.key == SECRET {
                     "••••••••"
+                } else {
+                    row.key.as_str()
                 };
                 self.note(&format!(
-                    "{name}: format={} url={} key={key_disp} enabled={}",
-                    row.format, row.base_url, row.enabled
+                    "{name}: adapter={} url={} key={key_disp} enabled={}",
+                    row.adapter, row.base_url, row.enabled
                 ));
                 return;
             }
@@ -1742,14 +1686,9 @@ impl App {
                 if k.is_empty() {
                     return self.say_hint("使い方: /provider <名前> key <APIキー>");
                 }
-                if let Err(e) = log10_host::config::write_key(&home, name, k) {
-                    return self.say_hint(&e);
-                }
-                row.key = name.to_owned();
+                row.key = SECRET.into();
                 row.enabled = true;
-                self.note(&format!(
-                    "プロバイダ `{name}` の API キー（••••••••）を保存しました。"
-                ));
+                let mut conns = vec![(name.to_owned(), row.base_url.clone())];
                 // OpenCode Zen and Go take the same key; set up the other unless it has its own.
                 let sib = match name {
                     "opencode" => Some("opencode-go"),
@@ -1757,21 +1696,35 @@ impl App {
                     _ => None,
                 };
                 if let Some(sib) = sib
-                    && let Some((_, _, fmt, url, env)) =
-                        Self::builtin_providers().iter().find(|(id, ..)| *id == sib)
+                    && let Some(b) = builtin(sib)
                 {
-                    let r =
-                        rows.entry(sib.to_owned())
-                            .or_insert_with(|| log10_host::db::ProviderRow {
-                                format: (*fmt).to_owned(),
-                                base_url: (*url).to_owned(),
-                                api_key_env: (*env).to_owned(),
-                                key: String::new(),
-                                enabled: true,
-                            });
-                    if r.key.is_empty() {
-                        r.key = name.to_owned();
+                    let r = rows
+                        .entry(sib.to_owned())
+                        .or_insert_with(|| from_builtin(b));
+                    if r.key != SECRET {
+                        r.key = SECRET.into();
                         r.enabled = true;
+                        conns.push((sib.to_owned(), r.base_url.clone()));
+                    }
+                }
+                // The key goes to the secret store under each connection's name and origin.
+                let hid = match HomeId::load(&home) {
+                    Ok(h) => h,
+                    Err(e) => return self.say_hint(&e),
+                };
+                let names: Result<Vec<SecretName>, String> = conns
+                    .iter()
+                    .map(|(n, u)| SecretName::provider(&hid, n, u))
+                    .collect();
+                match names {
+                    Ok(names) => self.effects.push(Effect::SaveKey {
+                        names,
+                        key: KeyText(k.to_owned()),
+                    }),
+                    Err(e) => {
+                        return self.say_hint(&format!(
+                            "先に `/provider {name} url <接続先URL>` を設定してください（{e}）"
+                        ));
                     }
                 }
             }
@@ -1790,7 +1743,7 @@ impl App {
                 if !matches!(value.as_str(), "anthropic" | "chat" | "responses") {
                     return self.say_hint("形式は anthropic / chat / responses のいずれかです");
                 }
-                row.format = value;
+                row.adapter = adapter_of(&value).unwrap_or("openai").into();
                 self.note(&format!("プロバイダ `{name}` の形式を更新しました。"));
             }
             "on" => {
@@ -1807,7 +1760,7 @@ impl App {
                 );
             }
         }
-        if let Err(e) = log10_host::db::replace_providers(&home, &rows) {
+        if let Err(e) = log10_host::config::save_table(&home, &rows) {
             self.say_hint(&e);
         }
     }
@@ -1981,6 +1934,13 @@ impl App {
             }
             return;
         }
+        if let Some((_, op)) = self.ext_ask.take() {
+            self.dirty.mark(Dirty::Full);
+            if k.code == KeyCode::Char('y') && !ctrl && !alt {
+                self.ext_do(op, true);
+            }
+            return;
+        }
         if self.picker.is_some() {
             return self.picker_key(k);
         }
@@ -2014,9 +1974,9 @@ impl App {
         // The card has the keys only while nothing is typed: it never takes focus from text,
         // and a key meant for the composer before the card appeared stays text.
         if self.editor.is_empty() && self.card_head.is_some() && !ctrl && !alt {
-            let n = self
-                .head_card()
-                .map_or(0, |c| Self::buttons(c, self.asked.len()).len());
+            let head = self.head_card();
+            let n = head.map_or(0, |c| Self::buttons(c, self.asked.len()).len());
+            let is_approval = head.is_some_and(|c| c.kind.is_approval());
             match k.code {
                 KeyCode::Left => {
                     self.card_confirm = false;
@@ -2027,10 +1987,10 @@ impl App {
                     return self.card_sel = (self.card_sel + 1).min(n.saturating_sub(1));
                 }
                 KeyCode::Enter => return self.card_enter(now),
-                KeyCode::Char('y') if !self.card_confirm => {
+                KeyCode::Char('y') if !self.card_confirm && is_approval => {
                     return self.answer(Choice::Allow, Scope::Once);
                 }
-                KeyCode::Char('n') if !self.card_confirm => {
+                KeyCode::Char('n') if !self.card_confirm && is_approval => {
                     return self.answer(Choice::Deny, Scope::Once);
                 }
                 KeyCode::Char('v') => return self.card_full = !self.card_full,
@@ -2112,6 +2072,12 @@ impl App {
             KeyCode::Esc => self.picker = None,
             KeyCode::Up => p.sel = p.sel.saturating_sub(1),
             KeyCode::Down => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
+            // The list stays open: Enter turns the unit on or off and the list shows it.
+            KeyCode::Enter if p.kind == Pick::Ext => {
+                if let Some(v) = p.shown().get(p.sel).map(|x| x.1.clone()) {
+                    self.pick(Pick::Ext, v);
+                }
+            }
             KeyCode::Enter | KeyCode::Tab => {
                 let kind = p.kind;
                 let v = p.shown().get(p.sel).map(|x| x.1.clone());
@@ -2130,6 +2096,13 @@ impl App {
                         },
                         Req::Other,
                     );
+                }
+            }
+            KeyCode::Char(c @ ('m' | 's' | 'a' | 'd'))
+                if p.kind == Pick::Ext && k.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if let Some(v) = p.shown().get(p.sel).map(|x| x.1.clone()) {
+                    self.ext_key(c, v);
                 }
             }
             KeyCode::Backspace => {
@@ -2207,6 +2180,7 @@ impl App {
             }
             "provider" | "connect" if arg.is_empty() => self.open_provider_picker(),
             "provider" | "connect" => self.provider_cmd(arg),
+            "ext" => self.ext_cmd(arg),
             "effort" if arg.is_empty() => {
                 let model = self.model.clone();
                 self.open_effort_picker(&model);
@@ -2275,6 +2249,10 @@ impl App {
                 self.open(Pick::Queue, items);
             }
             "cancel" => self.cancel(),
+            "stats" | "diff" if !self.part_on(name) => {
+                self.say_hint(&format!("{name} は無効（/ext で有効にできる）"));
+            }
+            "diff" => self.diff(arg),
             "stats" => match self.stats.clone() {
                 Some(s) => {
                     for line in stats_lines(&s) {
@@ -2354,6 +2332,395 @@ impl App {
     }
 }
 
+/// One file change of the session: an `edit` (its old and new text) or a `write`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub path: String,
+    pub old: String,
+    pub new: String,
+    /// A whole file written (`old` is not known).
+    pub whole: bool,
+}
+
+impl Changed {
+    fn of(tool: &str, args: &Value) -> Option<Self> {
+        let s = |k: &str| arg(args, &[k]).unwrap_or_default().to_owned();
+        let path = arg(args, &["path", "file_path"])?.to_owned();
+        match tool {
+            "edit" => Some(Self {
+                path,
+                old: s("old_string"),
+                new: s("new_string"),
+                whole: false,
+            }),
+            "write" => Some(Self {
+                path,
+                old: String::new(),
+                new: s("content"),
+                whole: true,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The screen-part units the state table turns off (built in, so on unless a row says off).
+fn parts_off(home: Option<&Path>) -> Vec<String> {
+    let Some(h) = home else {
+        return Vec::new();
+    };
+    log10_host::ext::state(&log10_host::tool::FsHome(h.to_path_buf()))
+        .into_iter()
+        .filter(|(id, r)| ["stats", "diff"].contains(&id.as_str()) && r.enabled == Some(false))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// `/diff` and the stats lines (extensions.md §6.7).
+impl App {
+    pub fn part_on(&self, id: &str) -> bool {
+        !self.parts_off.iter().any(|p| p == id)
+    }
+
+    /// `/diff`: the files this session changed; `/diff PATH`: that file's changes.
+    fn diff(&mut self, arg: &str) {
+        if self.changed.is_empty() {
+            return self.say_hint("このセッションはまだファイルを変えていない");
+        }
+        let n = |s: &str| s.lines().count();
+        if arg.is_empty() {
+            let mut files: Vec<(String, usize, usize)> = Vec::new();
+            for c in &self.changed {
+                match files.iter_mut().find(|f| f.0 == c.path) {
+                    Some(f) => {
+                        f.1 += n(&c.new);
+                        f.2 += n(&c.old);
+                    }
+                    None => files.push((c.path.clone(), n(&c.new), n(&c.old))),
+                }
+            }
+            for (p, a, r) in files {
+                self.note(&format!("{} +{a} −{r}", sanitize(&p)));
+            }
+            return self.note("（/diff <ファイル> で中身）");
+        }
+        let mine: Vec<Changed> = self
+            .changed
+            .iter()
+            .filter(|c| c.path == arg || c.path.ends_with(&format!("/{arg}")))
+            .cloned()
+            .collect();
+        if mine.is_empty() {
+            return self.say_hint(&format!("{arg} は変わっていない"));
+        }
+        for c in mine {
+            self.note(&format!(
+                "── {}{}",
+                sanitize(&c.path),
+                if c.whole {
+                    "（全体を書いた）"
+                } else {
+                    ""
+                }
+            ));
+            for l in c.old.lines() {
+                self.note(&format!("- {}", sanitize(l)));
+            }
+            for l in c.new.lines() {
+                self.note(&format!("+ {}", sanitize(l)));
+            }
+        }
+    }
+}
+
+/// Runs `f`'s future on a runtime of its own in another thread (the TUI's own runtime is busy
+/// drawing): the build's units and the secrets store are async.
+fn blocking<T: Send>(f: impl FnOnce() -> T + Send) -> Option<T> {
+    std::thread::scope(|s| s.spawn(f).join().ok())
+}
+
+fn on_runtime<T>(fut: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    tokio::task::LocalSet::new().block_on(&rt, fut)
+}
+
+/// `/ext` (extensions.md §3.2): the units as `log10 ext list` shows them, by keystroke. What
+/// raises trust (approving, turning on a unit that brings code, turning off one that votes) waits
+/// for `y` from the person at this terminal.
+impl App {
+    fn ext_units(&mut self) -> Result<(PathBuf, Vec<log10_host::ext::Manifest>), String> {
+        let home = self.home.clone().ok_or("home が未設定です")?;
+        if self.ext_builtins.is_none() {
+            let h = home.clone();
+            let b = blocking(move || on_runtime(crate::builtin_units(&h)))
+                .ok_or("拡張の一覧を作れませんでした")??;
+            self.ext_builtins = Some(b);
+        }
+        Ok((home, self.ext_builtins.clone().unwrap_or_default()))
+    }
+
+    fn ext_rows(&mut self) -> Result<Vec<log10_ui::msg::ExtRow>, String> {
+        let (home, b) = self.ext_units()?;
+        Ok(crate::ext_cmd::rows(&home, &b))
+    }
+
+    fn open_ext_picker(&mut self) {
+        let rows = match self.ext_rows() {
+            Ok(r) => r,
+            Err(e) => return self.say_hint(&e),
+        };
+        let query = self.picker.as_ref().map(|p| p.query.clone());
+        let items = rows
+            .iter()
+            .map(|r| {
+                let state = if r.pending.is_some() {
+                    "承認待ち"
+                } else if r.tampered {
+                    "書き換えられた"
+                } else if r.active {
+                    "有効"
+                } else if r.enabled {
+                    "止まっている"
+                } else {
+                    "無効"
+                };
+                let kind = if r.front {
+                    "画面"
+                } else if r.builtin {
+                    "組み込み"
+                } else {
+                    "入れた"
+                };
+                let model = if r.model {
+                    ""
+                } else {
+                    " · モデルに見せない"
+                };
+                (
+                    format!("{} [{kind}] {state}{model} — {}", r.id, r.description),
+                    r.id.clone(),
+                )
+            })
+            .collect();
+        self.open(Pick::Ext, items);
+        if let (Some(p), Some(q)) = (&mut self.picker, query) {
+            p.query = q;
+        }
+    }
+
+    /// Runs one operation; `person`: the person said `y` to it here.
+    fn ext_do(&mut self, op: log10_ui::msg::ExtOp, person: bool) {
+        use log10_host::ext::{self, Who};
+        use log10_ui::msg::ExtOp;
+        let rows = match self.ext_rows() {
+            Ok(r) => r,
+            Err(e) => return self.say_hint(&e),
+        };
+        let Ok((home, b)) = self.ext_units() else {
+            return;
+        };
+        let row = |id: &str| rows.iter().find(|r| r.id == id).cloned();
+        let ask = |q: String, op: ExtOp| Err(Box::new((q, op)));
+        let done: Result<String, Box<(String, ExtOp)>> = match op.clone() {
+            ExtOp::Enable { id, on } => {
+                let Some(r) = row(&id) else { return };
+                let need = if on { r.code } else { r.votes };
+                if need && !person {
+                    ask(
+                        if on {
+                            format!(
+                                "{id} を有効にする？ 動くもの（{}）を持ち込む。y で確定",
+                                r.brings.join("、")
+                            )
+                        } else {
+                            format!(
+                                "{id} を無効にする？ この拡張が締めていた確認が外れる。y で確定"
+                            )
+                        },
+                        op,
+                    )
+                } else {
+                    let who = if need { Who::Person } else { Who::Front };
+                    ext::set_enabled(&home, &b, who, &id, on)
+                        .map(|()| {
+                            format!(
+                                "{id}: {}（新しいセッションから）",
+                                if on { "有効" } else { "無効" }
+                            )
+                        })
+                        .map_err(|e| Box::new((e, ExtOp::List)))
+                }
+            }
+            ExtOp::Model { id, on } => ext::set_model(&home, &b, &id, on)
+                .map(|()| format!("{id}: モデルに{}", if on { "見せる" } else { "見せない" }))
+                .map_err(|e| Box::new((e, ExtOp::List))),
+            ExtOp::Approve { id, hash } if !person => {
+                let Some(r) = row(&id) else { return };
+                match crate::ext_cmd::card(&home, &r, &hash) {
+                    Ok(c) => ask(format!("{} — y で承認", c.replace('\n', " · ")), op),
+                    Err(e) => Err(Box::new((e, ExtOp::List))),
+                }
+            }
+            ExtOp::Approve { id, hash } => ext::approve(
+                &home,
+                &b,
+                &id,
+                &hash,
+                &log10_ext::units::home_checker(&home),
+            )
+            .map(|()| format!("{id} を承認した（新しいセッションから）"))
+            .map_err(|e| Box::new((e, ExtOp::List))),
+            ExtOp::Remove { id } => {
+                let (h, bb, i) = (home.clone(), b.clone(), id.clone());
+                blocking(move || {
+                    on_runtime(async {
+                        let s = log10_secrets::OsSecrets::open("log10");
+                        ext::remove_unit(&h, &bb, &i, &s).await
+                    })
+                })
+                .unwrap_or_else(|| Err("止まりました".into()))
+                .map(|()| format!("{id} を消した"))
+                .map_err(|e| Box::new((e, ExtOp::List)))
+            }
+            ExtOp::Set { id, key, value } => {
+                let text = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                let (h, bb) = (home.clone(), b.clone());
+                let (i, k) = (id.clone(), key.clone());
+                blocking(move || {
+                    on_runtime(async {
+                        let s = log10_secrets::OsSecrets::open("log10");
+                        let cx = crate::ext_cmd::Ctx {
+                            builtins: &bb,
+                            approvals: &|_| None,
+                            secrets: &s,
+                            confirm: &|_| false,
+                            check: &|_| Ok(Default::default()),
+                            get: &crate::ext_cmd::Offline,
+                        };
+                        crate::ext_cmd::set(&h, &cx, &i, &k, &text).await
+                    })
+                })
+                .unwrap_or_else(|| Err("止まりました".into()))
+                .map(|()| format!("{id} の {key} を設定した"))
+                .map_err(|e| Box::new((e, ExtOp::List)))
+            }
+            // Adding is `/ext add <source>`; updating, `log10 ext update`.
+            ExtOp::List
+            | ExtOp::AddFolder
+            | ExtOp::AddZip
+            | ExtOp::Add { .. }
+            | ExtOp::Update { .. } => Ok(String::new()),
+        };
+        match done {
+            Ok(s) => {
+                self.parts_off = parts_off(Some(&home));
+                if self.picker.as_ref().is_some_and(|p| p.kind == Pick::Ext) {
+                    self.open_ext_picker();
+                }
+                if !s.is_empty() {
+                    self.say_hint(&s);
+                }
+            }
+            Err(b) => match *b {
+                (q, ExtOp::List) => self.say_hint(&q),
+                ask => {
+                    self.ext_ask = Some(ask);
+                    self.dirty.mark(Dirty::Full);
+                }
+            },
+        }
+    }
+
+    /// Alt+m, Alt+s, Alt+a, Alt+d on the selected unit.
+    fn ext_key(&mut self, c: char, id: String) {
+        use log10_ui::msg::ExtOp;
+        let Some(r) = self
+            .ext_rows()
+            .ok()
+            .and_then(|rs| rs.into_iter().find(|r| r.id == id))
+        else {
+            return;
+        };
+        match c {
+            'm' => self.ext_do(ExtOp::Model { id, on: !r.model }, false),
+            'a' => match r.pending {
+                Some(hash) => self.ext_do(ExtOp::Approve { id, hash }, false),
+                None => self.say_hint("承認を待つバージョンはない。追加は /ext add <フォルダ>"),
+            },
+            'd' => self.ext_do(ExtOp::Remove { id }, false),
+            's' => {
+                self.picker = None;
+                let keys: Vec<String> = r
+                    .settings
+                    .iter()
+                    .map(|s| format!("{}（{}）", s.key, s.kind))
+                    .collect();
+                if keys.is_empty() {
+                    return self.say_hint(&format!("{id} に設定の項目はない"));
+                }
+                self.editor.set(&format!("/ext set {id} "));
+                self.say_hint(&format!("項目: {}", keys.join("、")));
+            }
+            _ => {}
+        }
+    }
+
+    /// `/ext`, `/ext set ID KEY VALUE`, `/ext add DIR`.
+    fn ext_cmd(&mut self, arg: &str) {
+        use log10_ui::msg::ExtOp;
+        let mut it = arg.split_whitespace();
+        match it.next() {
+            None => self.open_ext_picker(),
+            Some("set") => {
+                let (Some(id), Some(key)) = (it.next(), it.next()) else {
+                    return self.say_hint("使い方: /ext set <id> <項目> <値>");
+                };
+                let value: String = it.collect::<Vec<_>>().join(" ");
+                self.ext_do(
+                    ExtOp::Set {
+                        id: id.into(),
+                        key: key.into(),
+                        value: Value::String(value),
+                    },
+                    false,
+                );
+            }
+            Some("add") => {
+                // Typed here by the person: a folder, a zip, github:OWNER/NAME or official:ID.
+                let source = it.collect::<Vec<_>>().join(" ");
+                let added = self.ext_units().and_then(|(home, b)| {
+                    blocking(move || {
+                        on_runtime(async {
+                            let get =
+                                log10_host::fetch::HttpFetch::new().map_err(|e| e.to_string())?;
+                            let check = log10_ext::units::home_checker(&home);
+                            log10_host::install::add(&home, &b, &source, &get, &check)
+                                .await
+                                .map(|a| (a.id, a.hash))
+                        })
+                    })
+                    .unwrap_or_else(|| Err("止まりました".into()))
+                });
+                match added {
+                    Ok((id, _)) => {
+                        self.open_ext_picker();
+                        self.say_hint(&format!("{id} を入れた。承認するまで何も読まない（Alt+a）"));
+                    }
+                    Err(e) => self.say_hint(&e),
+                }
+            }
+            Some(_) => {
+                self.say_hint("使い方: /ext · /ext set <id> <項目> <値> · /ext add <フォルダ>")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
@@ -2395,6 +2762,54 @@ mod tests {
 
     fn sid() -> SessionId {
         SessionId("s1".into())
+    }
+
+    /// `/ext` by keystroke: add, approve (only after `y`), toggle, model, remove.
+    #[test]
+    fn ext_list_approves_on_y_and_toggles_by_key() {
+        let h = home("ext");
+        let src = h.join("src").join("acme");
+        std::fs::create_dir_all(src.join("tools")).unwrap();
+        std::fs::write(
+            src.join("tools/acme-hello.toml"),
+            "name = \"acme-hello\"\ndescription = \"Say hello\"\ncommand = \"echo hello\"\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("extension.toml"), "id = \"acme\"").unwrap();
+        let mut a = App::new("/w".into(), "~/w".into(), "m".into(), Some(h.clone()));
+        let alt =
+            |a: &mut App, c| a.on_term(key(KeyCode::Char(c), KeyModifiers::ALT), Instant::now());
+        let row = |a: &mut App| {
+            a.ext_rows()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == "acme")
+                .unwrap()
+        };
+        a.op("ext", &format!("add {}", src.display()));
+        assert!(row(&mut a).pending.is_some());
+        typ(&mut a, "acme");
+        alt(&mut a, 'a');
+        assert!(a.ext_ask.is_some(), "the card waits for y");
+        press(&mut a, KeyCode::Char('n'), Instant::now());
+        assert!(
+            row(&mut a).approved.is_none(),
+            "anything but y approves nothing"
+        );
+        alt(&mut a, 'a');
+        press(&mut a, KeyCode::Char('y'), Instant::now());
+        let r = row(&mut a);
+        assert!(r.active && r.pending.is_none(), "{r:?}");
+        // Off needs no y; on again (it brings a tool) does.
+        press(&mut a, KeyCode::Enter, Instant::now());
+        assert!(!row(&mut a).enabled);
+        press(&mut a, KeyCode::Enter, Instant::now());
+        assert!(a.ext_ask.is_some());
+        press(&mut a, KeyCode::Char('y'), Instant::now());
+        assert!(row(&mut a).enabled);
+        alt(&mut a, 'm');
+        assert!(!row(&mut a).model);
+        std::fs::remove_dir_all(&h).ok();
     }
 
     /// Started, with session `s1` on screen and nothing left to send.
@@ -2657,6 +3072,75 @@ mod tests {
         part(&mut a, "Whole answer.");
         item(&mut a, 1, turn("Whole answer.", Vec::new()), now);
         assert_eq!(texts(&mut a), ["Whole answer."]);
+    }
+
+    /// `/diff` lists what the session changed; the `diff` and `stats` units off hide them.
+    #[test]
+    fn diff_lists_changes_and_screen_parts_turn_off() {
+        let h = home("parts");
+        let mut a = ready(Some(h.clone()));
+        let t0 = Instant::now();
+        let call = |id: &str, tool: &str, args: &str| Call {
+            id: CallId(id.into()),
+            tool: tool.into(),
+            args: Json(args.into()),
+        };
+        item(
+            &mut a,
+            1,
+            turn(
+                "",
+                vec![
+                    call(
+                        "1",
+                        "edit",
+                        r#"{"path":"src/a.rs","old_string":"x","new_string":"y\nz"}"#,
+                    ),
+                    call("2", "write", r#"{"path":"b.md","content":"hi"}"#),
+                    call(
+                        "3",
+                        "edit",
+                        r#"{"path":"c.rs","old_string":"q","new_string":"r"}"#,
+                    ),
+                ],
+            ),
+            t0,
+        );
+        let result = |call: &str, status| Entry::Result {
+            call: CallId(call.into()),
+            status,
+            body: Blob([0; 32]),
+            display: None,
+            labels: Labels::default(),
+            rules: Vec::new(),
+        };
+        item(&mut a, 2, result("1", Outcome::Ok), t0);
+        item(&mut a, 3, result("2", Outcome::Ok), t0);
+        item(&mut a, 4, result("3", Outcome::Error), t0);
+        texts(&mut a);
+        a.op("diff", "");
+        let t = texts(&mut a);
+        assert!(t.iter().any(|l| l == "src/a.rs +2 −1"), "{t:?}");
+        assert!(t.iter().any(|l| l == "b.md +1 −0"), "{t:?}");
+        assert!(
+            !t.iter().any(|l| l.starts_with("c.rs")),
+            "a failed edit changed nothing"
+        );
+        a.op("diff", "a.rs");
+        assert!(texts(&mut a).contains(&"+ z".to_owned()));
+        // Off in the state table: `/diff` and `/stats` say so, and print nothing.
+        std::fs::write(
+            h.join("extensions.json"),
+            r#"{"diff":{"enabled":false,"model":true},"stats":{"enabled":false,"model":true}}"#,
+        )
+        .unwrap();
+        a.parts_off = parts_off(Some(&h));
+        assert!(!a.part_on("diff") && !a.part_on("stats"));
+        a.op("diff", "");
+        a.op("stats", "");
+        assert!(texts(&mut a).is_empty());
+        assert!(a.hint.as_deref().is_some_and(|h| h.contains("無効")));
+        std::fs::remove_dir_all(&h).ok();
     }
 
     #[test]

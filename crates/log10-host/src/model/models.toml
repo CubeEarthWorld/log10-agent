@@ -85,3 +85,28 @@ attachments = ["image/png", "image/jpeg", "image/gif", "image/webp"]
 price_input = 0.15
 price_output = 0.6
 price_cache_read = 0.003
+
+# Embedding models (extensions §5.2), by exact model id. The digest of a vector space is built
+# from these values, so changing one starts a new space.
+#
+# dimension        length of the vectors kept
+# native           what the model returns when longer: cut to `dimension` and normalised again
+#                  (only for Matryoshka-trained models)
+# normalize        vectors are scaled to length 1
+# query_prefix     put before a query text; document_prefix before a document text
+# max_tokens       the model's input limit
+# labels           restricted labels the model may be shown
+
+# The local engine's default (R2 catalogue, google/embeddinggemma-2 model card): mean pooling,
+# Matryoshka 128/256/512/768.
+[embed."embeddinggemma-2"]
+dimension = 768
+normalize = true
+query_prefix = "task: search result | query: "
+document_prefix = "title: none | text: "
+max_tokens = 8192
+
+[embed."text-embedding-3-small"]
+dimension = 1536
+normalize = true
+max_tokens = 8191

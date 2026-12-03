@@ -16,14 +16,27 @@ pub enum Recovery {
 /// `project` pairs them: each call claims the first unclaimed Result with its id after its own
 /// Turn, so a repeated (or empty) id is judged per Turn, never log-wide.
 pub fn recover(entries: &[Entry], retryable: impl Fn(&Call) -> bool) -> Vec<(Call, Recovery)> {
-    let mut results: HashMap<&CallId, (usize, Vec<usize>)> = HashMap::new();
+    enum Seen {
+        One(usize),
+        Done,
+        Many(usize, Vec<usize>),
+    }
+    let mut results: HashMap<&CallId, Seen> = HashMap::new();
     for (j, e) in entries.iter().enumerate() {
         if let Entry::Result { call, .. } = e {
-            results
-                .entry(call)
-                .or_insert_with(|| (0, Vec::new()))
-                .1
-                .push(j);
+            match results.get_mut(call) {
+                None => {
+                    results.insert(call, Seen::One(j));
+                }
+                Some(slot) => match slot {
+                    Seen::One(first) => {
+                        let v = vec![*first, j];
+                        *slot = Seen::Many(0, v);
+                    }
+                    Seen::Many(_, v) => v.push(j),
+                    Seen::Done => {}
+                },
+            }
         }
     }
     let mut open = Vec::new();
@@ -32,17 +45,24 @@ pub fn recover(entries: &[Entry], retryable: impl Fn(&Call) -> bool) -> Vec<(Cal
             continue;
         };
         for c in calls {
-            let hit = results.get_mut(&c.id).is_some_and(|(cur, v)| {
-                while let Some(&j) = v.get(*cur)
-                    && j <= i
-                {
-                    *cur += 1;
-                }
-                if v.get(*cur).is_some() {
-                    *cur += 1;
+            let hit = results.get_mut(&c.id).is_some_and(|slot| match slot {
+                Seen::One(j) if *j > i => {
+                    *slot = Seen::Done;
                     true
-                } else {
-                    false
+                }
+                Seen::One(_) | Seen::Done => false,
+                Seen::Many(cur, v) => {
+                    while let Some(&j) = v.get(*cur)
+                        && j <= i
+                    {
+                        *cur += 1;
+                    }
+                    if v.get(*cur).is_some() {
+                        *cur += 1;
+                        true
+                    } else {
+                        false
+                    }
                 }
             });
             if !hit {

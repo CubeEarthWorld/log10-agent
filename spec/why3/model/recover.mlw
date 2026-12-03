@@ -1,0 +1,186 @@
+(* The restart rule: crates/log10-kernel/src/recover.rs.
+
+   `recover` is modelled as the Rust code runs it: for each call, in log order, the cursor of
+   its id (a HashMap entry) is advanced past the Results at or before the call's own Turn,
+   and the call claims the next one if there is any. The cursor of an id is a function of the
+   earlier calls with that id alone, so the HashMap is written as `rem_after` over the
+   turn indices of those earlier calls; a cursor is the list of the Results not yet passed.
+   `spec_go` is the same pairing as crates/log10-kernel/src/project.rs and project.mlw
+   (`find_res` with a list of used positions). The entries are projected to project.mlw's
+   `entry` by `to_pent`, so both models read the same positions. *)
+
+module Recover
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+
+
+  (* mirrors crates/log10-proto/src/entry.rs:Call (id and tool; the arguments are not read) *)
+  type call = { cl_id: int; cl_tool: int }
+
+  (* the entries recover.rs distinguishes *)
+  type rentry = RTurn (list call) | RResult int | ROther
+
+  (* mirrors crates/log10-kernel/src/recover.rs:Recovery *)
+  type recovery = RcRetry | RcUnknown
+
+  type opened = { o_call: call; o_rec: recovery }
+
+  (* the tool's declaration (`ToolSpec::retryable`): left abstract *)
+  function retryable (c: call) : bool
+
+  function call_ids (cs: list call) : list int =
+    match cs with Nil -> Nil | Cons c r -> Cons c.cl_id (call_ids r) end
+
+  (* the entries as project.mlw reads them, reduced to what the pairing looks at: a Turn's
+     call ids, a Result's call id (`recover_bridge.mlw` ties this to project.mlw) *)
+  type pent = PTurn (list int) | PRes int | POth
+
+  (* mirrors crates/log10-kernel/src/project.rs:project (the first unused Result j > i) *)
+  function find_res (tail: list (int, pent)) (i: int) (used: list int) (c: int) : option int =
+    match tail with
+    | Nil -> None
+    | Cons (j, e) rest -> (match e with
+      | PRes c' -> if c' = c /\ i < j /\ not (mem j used) then Some j else find_res rest i used c
+      | _ -> find_res rest i used c
+      end)
+    end
+
+  function ix (l: list pent) (n: int) : list (int, pent) =
+    match l with Nil -> Nil | Cons a r -> Cons (n, a) (ix r (n + 1)) end
+
+  (* project.mlw's view of the same log *)
+  function to_pent (es: list rentry) : list pent =
+    match es with
+    | Nil -> Nil
+    | Cons e r -> Cons (match e with
+        | RTurn cs -> PTurn (call_ids cs)
+        | RResult id -> PRes id
+        | ROther -> POth
+        end) (to_pent r)
+    end
+
+  (* the positions of the Results of call id x, ascending (`results[x].1`) *)
+  function res_pos (tail: list (int, pent)) (x: int) : list int =
+    match tail with
+    | Nil -> Nil
+    | Cons (j, e) r -> (match e with
+      | PRes c -> if c = x then Cons j (res_pos r x) else res_pos r x
+      | _ -> res_pos r x
+      end)
+    end
+
+  (* `while let Some(&j) = v.get(cur) && j <= i { cur += 1 }` *)
+  function drop_le (i: int) (rem: list int) : list int =
+    match rem with
+    | Nil -> Nil
+    | Cons j t -> if j <= i then drop_le i t else rem
+    end
+
+  (* the cursor after one call at turn i: a hit takes the head; a miss leaves nothing *)
+  function claim_step (i: int) (rem: list int) : list int =
+    match drop_le i rem with Nil -> Nil | Cons _ t -> t end
+
+  (* the cursor of an id after its earlier calls, at turns qs, in order *)
+  function rem_after (rem: list int) (qs: list int) : list int =
+    match qs with Nil -> rem | Cons i r -> rem_after (claim_step i rem) r end
+
+  (* the turn indices of the earlier calls with id x *)
+  function qs_of (hist: list (int, int)) (x: int) : list int =
+    match hist with
+    | Nil -> Nil
+    | Cons (id, t) r -> if id = x then Cons t (qs_of r x) else qs_of r x
+    end
+
+  type step = { sr_out: list opened; sr_hist: list (int, int) }
+
+  (* the calls of one Turn, at index i *)
+  function calls_step (tail: list (int, pent)) (i: int) (cs: list call)
+    (hist: list (int, int)) : step =
+    match cs with
+    | Nil -> { sr_out = Nil; sr_hist = hist }
+    | Cons c r ->
+      let x = c.cl_id in
+      let rem = rem_after (res_pos tail x) (qs_of hist x) in
+      let rest = calls_step tail i r (hist ++ Cons (x, i) Nil) in
+      if drop_le i rem = Nil
+      then { sr_out = Cons { o_call = c; o_rec = (if retryable c then RcRetry else RcUnknown) }
+                        rest.sr_out;
+             sr_hist = rest.sr_hist }
+      else rest
+    end
+
+  function go (tail: list (int, pent)) (es: list rentry) (i: int) (hist: list (int, int))
+    : list opened =
+    match es with
+    | Nil -> Nil
+    | Cons e r -> (match e with
+      | RTurn cs -> let s = calls_step tail i cs hist in s.sr_out ++ go tail r (i + 1) s.sr_hist
+      | _ -> go tail r (i + 1) hist
+      end)
+    end
+
+  (* mirrors crates/log10-kernel/src/recover.rs:recover *)
+  function recover (es: list rentry) : list opened = go (ix (to_pent es) 0) es 0 Nil
+
+  (* ---- the pairing of project.rs / project.mlw ---- *)
+
+  type sstep = { sp_out: list opened; sp_used: list int }
+
+  (* one Turn: each call takes `find_res` over the positions not used yet *)
+  function spec_calls (tail: list (int, pent)) (i: int) (cs: list call) (used: list int)
+    : sstep =
+    match cs with
+    | Nil -> { sp_out = Nil; sp_used = used }
+    | Cons c r -> (match find_res tail i used c.cl_id with
+      | None -> let rest = spec_calls tail i r used in
+        { sp_out = Cons { o_call = c; o_rec = (if retryable c then RcRetry else RcUnknown) }
+                     rest.sp_out;
+          sp_used = rest.sp_used }
+      | Some j -> spec_calls tail i r (Cons j used)
+      end)
+    end
+
+  function spec_go (tail: list (int, pent)) (es: list rentry) (i: int) (used: list int)
+    : sstep =
+    match es with
+    | Nil -> { sp_out = Nil; sp_used = used }
+    | Cons e r -> (match e with
+      | RTurn cs ->
+        let s = spec_calls tail i cs used in
+        let rest = spec_go tail r (i + 1) s.sp_used in
+        { sp_out = s.sp_out ++ rest.sp_out; sp_used = rest.sp_used }
+      | _ -> spec_go tail r (i + 1) used
+      end)
+    end
+
+  (* every call of the log, in order, with its Turn's index *)
+  function all_calls (es: list rentry) : list call =
+    match es with
+    | Nil -> Nil
+    | Cons e r -> (match e with RTurn cs -> cs ++ all_calls r | _ -> all_calls r end)
+    end
+
+  (* the calls of an output, in order *)
+  function out_calls (o: list opened) : list call =
+    match o with Nil -> Nil | Cons x r -> Cons x.o_call (out_calls r) end
+
+  (* `sub` is `l` with some elements removed *)
+  predicate subseq (sub l: list call) =
+    match sub with
+    | Nil -> true
+    | Cons x s -> (match l with
+      | Nil -> false
+      | Cons y t -> (x = y /\ subseq s t) \/ subseq sub t
+      end)
+    end
+
+  (* the Results appended for a list of opened calls: one per call, in order *)
+  function results_for (o: list opened) : list rentry =
+    match o with Nil -> Nil | Cons x r -> Cons (RResult x.o_call.cl_id) (results_for r) end
+
+end

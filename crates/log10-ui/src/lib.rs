@@ -5,6 +5,8 @@ pub mod msg;
 pub mod store;
 
 #[cfg(feature = "view")]
+mod artifact;
+#[cfg(feature = "view")]
 mod contrib;
 #[cfg(feature = "view")]
 mod fleet;

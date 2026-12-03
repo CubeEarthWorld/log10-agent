@@ -160,6 +160,13 @@ pub enum Admin {
         /// The name of a connection the person configured in the home; `None` is the default one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<String>,
+        /// Digest of the blob holding the session's tools array with each tool's origin, fixed
+        /// at its start and kept by every later Config and on resume (design §3.6).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<String>,
+        /// Digest of the blob holding the data of the session's role, fixed the same way.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_data: Option<String>,
     },
     /// A task of a plan.
     Spawn {
@@ -372,6 +379,8 @@ mod tests {
             course: Course::Paused,
             effort: Some("low".into()),
             provider: Some("fast".into()),
+            tools: Some("t".into()),
+            role_data: Some("r".into()),
         })));
         entries.push(Entry::Admin(Box::new(Admin::Spawn {
             session: SessionId("s".into()),

@@ -67,7 +67,8 @@ module LemmasDecide
     | Nil -> ()
     | Cons r rest ->
       roles_le_meet_left a (roles_of r);
-      mfold_self (meet a (roles_of r)) rest
+      mfold_self (meet a (roles_of r)) rest;
+      roles_le_trans a (meet a (roles_of r)) (mfold (meet a (roles_of r)) rest)
     end
 
   let rec lemma filter_app (p: rule -> bool) (a b: list rule)
@@ -208,9 +209,6 @@ module LemmasDecide
 
   lemma permit_rank_le_deny: forall p: permit. permit_rank p <= permit_rank Deny
 
-  goal layer_none_none: forall rules: list rule, s: subject, ls ls': list int.
-    subset ls ls' -> layer rules s ls = None -> layer rules s ls' = None
-
   let lemma layer_labels_opt (rules: list rule) (s: subject) (ls ls': list int)
     requires { subset ls ls' }
     ensures { opt_layer_le (layer rules s ls) (layer rules s ls') }
@@ -220,16 +218,10 @@ module LemmasDecide
     assert { hits rules s ls' = filter (hit s ls') (hits rules s ls) };
     layer_of_hits_mono (hits rules s ls) (hit s ls')
 
-  goal replace_by_mono: forall a a' b b': option (permit, list rule).
-    opt_layer_le a a' -> opt_layer_le b b' ->
-    opt_layer_le (replace_by a b) (replace_by a' b')
-
-  (* unproved scaffolding removed; the obligation is recorded in README.md: top_layer_mono *)
-  goal layer_or_base_mono: forall top top': option (permit, list rule), b: permit.
-    opt_permit_le (layer_value top) (layer_value top') ->
-    (layer_value top = None -> layer_value top' = None) ->
-    permit_rank (layer_or_base top b) <= permit_rank (layer_or_base top' b)
-
+  (* the layer choice across a label growth (replace_by, layer_or_base, top_layer) and the
+     decision monotonicity (`more_labels_never_loosen`, `tightening_never_loosens`) are
+     proved in lemmas_lay and lemmas_mono; the former `goal replace_by_mono` was false
+     without the none-preservation premise that `lay_le` carries *)
   lemma finish_le_weak: forall dA dC: decision, rA rC: option (list int), fl: bool.
     decision_le dA dC -> (dC = DenyD \/ roles_le rA rC) ->
     decision_le (finish dA rA fl).dec (finish dC rC fl).dec
@@ -251,16 +243,6 @@ module LemmasDecide
     mem r (tight s { rs with project_rules = rs.project_rules ++ p; votes = rs.votes ++ v;
                              label_rules = rs.label_rules ++ l } ls m)
 
-  (* unproved scaffolding removed; the obligation is recorded in README.md: decide_touch_mono *)
-  lemma more_labels_never_loosen: forall s: subject, rs: rules, a b: list int, m: mandate.
-    decision_le (decide_touch s rs a m).dec (decide_touch s rs (a ++ b) m).dec
-
-  lemma tightening_never_loosens: forall s: subject, rs: rules, ls: list int, m: mandate,
-    p v l: list rule.
-    decision_le (decide_touch s rs ls m).dec
-      (decide_touch s { rs with project_rules = rs.project_rules ++ p; votes = rs.votes ++ v;
-                               label_rules = rs.label_rules ++ l } ls m).dec
-
 
   (* ---------- deny, allow and restricted ---------- *)
 
@@ -277,48 +259,13 @@ module LemmasDecide
     | Cons r rest -> dfold_deny rest
     end
 
-  goal decide_touch_deny: forall s: subject, rs: rules, ls: list int, m: mandate,
-    w: list rule.
-    layer rs.developer s ls = Some (Deny, w) -> (decide_touch s rs ls m).dec = DenyD
-
   lemma restricted_hit_labels_mono: forall rs: rules, ls ls': list int, t: list int.
     subset ls ls' -> restricted_hit rs ls t -> restricted_hit rs ls' t
-
-  goal decide_touch_restricted: forall s: subject, rs: rules, ls: list int, m: mandate.
-    restricted_hit rs ls s.st_target ->
-    decision_le AskHuman (decide_touch s rs ls m).dec
-
-  goal layer_allow_rule: forall rules: list rule, s: subject, ls: list int,
-    w: list rule.
-    layer rules s ls = Some (Allow, w) ->
-    exists r. mem r rules /\ r.value = Allow /\ matches r s /\ subset ls r.labels
-
-  lemma replace_chain: forall a b c t: option (permit, list rule).
-    t = replace_by (replace_by a b) c ->
-    t = c \/ (c = None /\ t = b) \/ (c = None /\ b = None /\ t = a)
 
   lemma base_allow_outside: forall m: mode, s: subject.
     inside s.st_target = false -> base m s = Allow -> m = Full
 
-  goal decide_loose_allow_rule: forall s: subject, rs: rules, ls: list int, m: mandate.
-    inside s.st_target = false -> loose_dec s rs ls m = AllowD ->
-    m.mode = Full \/
-    (exists r. mem r (rs.developer ++ rs.operator ++ rs.answers)
-      /\ r.value = Allow /\ matches r s /\ subset ls r.labels)
-
-  goal outside_allow_needs_rule: forall s: subject, rs: rules, ls: list int, m: mandate.
-    inside s.st_target = false -> (decide_touch s rs ls m).dec = AllowD ->
-      m.mode = Full \/
-      (exists r. mem r (rs.developer ++ rs.operator ++ rs.answers)
-        /\ r.value = Allow /\ matches r s /\ subset ls r.labels)
-
-  lemma developer_deny_final: forall s: subject, rs: rules, ls: list int, m: mandate,
-    w: list rule.
-    layer rs.developer s ls = Some (Deny, w) -> (decide_touch s rs ls m).dec = DenyD
-
-  lemma restricted_needs_human: forall s: subject, rs: rules, ls: list int, m: mandate.
-    restricted_hit rs ls s.st_target ->
-      decision_le AskHuman (decide_touch s rs ls m).dec
-
+  (* the deny, restricted and outside-allow facts about `decide_touch` are proved in
+     lemmas_mono, on top of the label monotonicity *)
 
 end

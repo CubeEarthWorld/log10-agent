@@ -1,0 +1,4 @@
+# The official extensions (extensions.md §4.2), built into log10 with `include_str!`: a unit is
+# "official" when its hash is the one named here. Made by `scripts/ext-index`; do not edit.
+# The units in `extensions/` that are built in (browser, desktop) are not listed: they come with
+# the build, not as an archive.

@@ -1,0 +1,264 @@
+(* Witnesses that the statements in statements_kernel.mlw are not vacuous: concrete inputs on
+   which the main success paths and the premises hold. Every goal here is proved. *)
+
+(* ---- NAME: key.rs ---- *)
+module StatementsKNameW
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use name.Name
+  use lemmas_k_name.LemmasKName
+  use lemmas_k_name.LemmasKHost
+
+  (* witnesses: a non-vacuous `under`, wildcard cover, and host forms *)
+  goal w_under: under (Cons 97 Nil) (Cons 97 (Cons 47 (Cons 98 Nil)))
+
+  goal w_covers_wildcard:
+    covers (Cons 1 (Cons 42 (Cons 46 (Cons 97 Nil)))) (Cons 1 (Cons 98 (Cons 46 (Cons 97 Nil))))
+
+  goal w_covers_wildcard_path:
+    covers (Cons 1 (Cons 42 (Cons 46 (Cons 97 (Cons 47 (Cons 115 Nil))))))
+      (Cons 1 (Cons 98 (Cons 46 (Cons 97 (Cons 47 (Cons 115 (Cons 47 (Cons 120 Nil))))))))
+
+  goal w_not_covers_bare_domain:
+    not (covers (Cons 1 (Cons 42 (Cons 46 (Cons 97 Nil)))) (Cons 1 (Cons 97 Nil)))
+
+  goal w_host_forms_net_port:
+    host_forms (net_pre ++ Cons 97 (Cons 58 (Cons 56 Nil))) = Cons (net_pre ++ Cons 97 Nil) Nil
+
+end
+
+(* ---- NAME: the instance key preimage ---- *)
+module StatementsKPreW
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Append
+  use name.KeyPre
+  use lemmas_k_name.LemmasKPre
+
+  (* the premises are met by a 32-byte hash, and calls that differ have different bytes *)
+  goal w_preimage_premises:
+    length (zeros 32) = 32
+    /\ pre (Cons 1 Nil) (Cons 2 Nil) 0 (zeros 32) <> pre (Cons 2 Nil) (Cons 1 Nil) 0 (zeros 32)
+    /\ pre (Cons 1 Nil) (Cons 2 Nil) 0 (zeros 32) <> pre Nil (Cons 1 (Cons 2 Nil)) 0 (zeros 32)
+
+end
+
+(* ---- COND: decide.rs ---- *)
+module StatementsKCondW
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use core.Core
+  use cond.Cond
+  use lemmas_k_cond.LemmasKCond
+
+  (* witnesses: a call that is allowed, one that an unjudged rule turns into Ask, one that
+     takes the early return, and a rule that matches *)
+  goal w_allow_reachable: (run True env_allow).dec = AllowD
+
+  goal w_unjudged_asks:
+    forall c0. holds c0 = None ->
+      mem (rule_unjudged c0) (all_sources (env_unjudged c0)) /\ unjudged (rule_unjudged c0)
+      /\ (run True (env_unjudged c0)).dec = AskD
+
+  goal w_early_return_reachable:
+    (run False env_deny).dec = DenyD /\ env_deny.e_floor = False /\ env_deny.e_refused = False
+
+  goal w_matches_reachable:
+    matches { rtm = True; rconds = Nil; rvalue = Ask; rlabels = Nil; rroles = Nil }
+
+end
+
+(* ---- SEAL: seal.rs ---- *)
+module StatementsKSealW
+
+  use int.Int
+  use list.List
+  use option.Option
+  use seal.Seal
+  use lemmas_k_seal.LemmasKSeal
+
+  goal w_s1_first_call_gets_it: takes False 1 = 1
+
+  goal w_s2_restore_gives_a_rule:
+    forall k. restore { ad_req = 1; ad_inst = 2; ad_key = k; ad_labels = Nil;
+      ad_choice = CAllow; ad_scope = Always; ad_by = Operator 3 }
+      = Some (answer_rule k Nil CAllow)
+
+end
+
+(* ---- CHAIN: log.rs ---- *)
+module StatementsKChainW
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Append
+  use option.Option
+  use chain.Chain
+  use lemmas_k_chain.LemmasKChain
+
+  (* witness for L4: a log of two entries, cut to one, and cut to none *)
+  goal w_l4_two_entries_cut_to_one:
+    forall e1 e2. verify (Cons e1 (Cons e2 Nil)) (chain_of zero_link (Cons e1 (Cons e2 Nil))) = VOk
+      /\ verify (take_l 1 (Cons e1 (Cons e2 Nil)))
+           (take_l 1 (chain_of zero_link (Cons e1 (Cons e2 Nil)))) = VOk
+      /\ length (take_l 1 (Cons e1 (Cons e2 Nil))) = 1
+      /\ verify Nil Nil = VOk
+
+  (* witness: a verified non-empty log *)
+  goal w_verified_log_is_reachable:
+    forall e. verify (Cons e Nil) (chain_of zero_link (Cons e Nil)) = VOk
+
+  (* witness for L3's premise: a log whose one entry is changed fails *)
+  goal w_l3_tamper_detected:
+    hash_injective -> forall e e'. e <> e' ->
+      verify (Cons e' Nil) (chain_of zero_link (Cons e Nil)) = VCorrupt 0
+
+end
+
+(* ---- CHAIN: canonical JSON ---- *)
+module StatementsKCanonW
+
+  use int.Int
+  use list.List
+  use list.Append
+  use chain.Canonical
+  use lemmas_k_chain.LemmasKCanon
+
+  (* the empty array, the empty object and a one-element array differ *)
+  goal w_l5_empty_containers:
+    canon AEmpty <> canon OEmpty
+    /\ canon AEmpty <> canon (ACons AEmpty AEmpty)
+    /\ canon OEmpty <> canon (ACons OEmpty AEmpty)
+
+end
+
+(* ---- RECOVER: recover.rs ---- *)
+module StatementsKRecW
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use project.Project
+  use recover.Recover
+  use recover_bridge.RecoverBridge
+  use lemmas_k_rec.LemmasKRecS
+  use lemmas_k_rec.LemmasKRecB
+  use lemmas_k_rec.LemmasKRecC
+  use lemmas_k_rec.LemmasKRecD
+  use lemmas_k_rec.LemmasKRecW
+
+  (* witnesses: a call whose Result is in the log claims it; a call without one is open; a
+     repeated and an empty id are judged per Turn; closing the open call closes the log *)
+  goal w_claimed:
+    recover (Cons (RTurn (Cons c1 Nil)) (Cons (RResult 1) Nil)) = Nil
+
+  goal w_open:
+    length (recover (Cons (RTurn (Cons c1 Nil)) Nil)) = 1
+
+end
+
+
+(* ---- attention.rs: a successful ask, join, answer and withdraw on concrete values ---- *)
+module WitnessesKAtt
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use verdict.Verdict
+  use seal.Seal
+  use attention.Attention
+  use lemmas_k_att.LemmasKAttWit
+
+  (* a first ask opens a card *)
+  goal w_ask_opens_a_card:
+    ask Nil 7 pend1 = AskOk 7 (Cons (new_card 7 pend1) Nil)
+
+  (* a second ask for the same call joins: one card, one instance, two waiters *)
+  goal w_ask_joins:
+    ask q1 8 pend2 = AskOk 7 (Cons card2 Nil)
+    /\ n_insts (Cons card2 Nil) = 1 /\ n_waiters (Cons card2 Nil) = 2
+
+  (* Allow by an operator, once: one grant per waiter, and the queue is empty after *)
+  goal w_answer_allow_gives_one_grant_per_waiter:
+    match answer_in (Cons card2 Nil) (operator_answer 3 7 5 CAllow Once) with
+    | AnsOk res q' -> length res.rs_grants = 2 /\ q' = Nil
+    | AnsErr _ _ -> false
+    end
+
+  (* a reviewer's Deny of a request whose decision is Ask succeeds and grants nothing *)
+  goal w_reviewer_answers_ask:
+    match answer_in q1 (reviewer_answer 7 5 CDeny) with
+    | AnsOk res _ -> res.rs_grants = Nil
+    | AnsErr _ _ -> false
+    end
+
+  (* withdrawing one of two waiters keeps the card; withdrawing the last one removes it *)
+  goal w_withdraw:
+    (withdraw (Cons card2 Nil) 1).w_gone = Nil
+    /\ n_waiters (withdraw (Cons card2 Nil) 1).w_q = 1
+    /\ (withdraw q1 1).w_gone = Cons 7 Nil
+
+end
+
+(* ---- PIN ---- *)
+module StatementsKPinW
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use pin.Pin
+  use lemmas_k_pin.LemmasKPin
+
+  (* a session starts with array 1; settings change, the mode changes, and it is resumed where
+     the registry now builds array 2: the requests still send array 1 *)
+  goal w_pin_survives:
+    let l = run Nil (Cons (Open 1 5 0) (Cons (Refresh 7) (Cons (Set 8) (Cons (Open 2 6 9) Nil)))) in
+    array l = Some 1 /\ role l = Some 5
+
+  constant tl : tool = { t_name = 3; t_def = 4; t_org = 5; t_exp = Deferred }
+  constant th : tool = { t_name = 6; t_def = 4; t_org = 5; t_exp = Hidden }
+
+  (* a hidden tool is left out, a deferred one is declared and loadable *)
+  goal w_declared:
+    declared (Cons tl (Cons th Nil)) = Cons tl Nil /\ loadable (Cons tl (Cons th Nil)) 3
+    /\ not (loadable (Cons tl (Cons th Nil)) 6)
+
+  (* the recorded tool runs; the same name with another definition does not *)
+  goal w_runs:
+    runs (Cons tl Nil) (Cons tl Nil) 3
+    /\ not (runs (Cons tl Nil) (Cons { tl with t_def = 9 } Nil) 3)
+
+end
+
+(* ---- WIRE ---- *)
+module StatementsKWireW
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use wire.Wire
+
+  (* another command is logged, and its event can show a value *)
+  goal w_other_logged: logged (Other 3) = Cons 3 Nil /\ shows 3 (OtherEv 3)
+
+end

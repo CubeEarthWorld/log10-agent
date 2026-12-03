@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Makes extensions/index.toml from the folders of extensions/ (extensions.md §4.2).
+# Usage: scripts/ext-index [URL_BASE]   (where the units' archives are published)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo run --quiet -p log10-host --example ext_index -- "$@"

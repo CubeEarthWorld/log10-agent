@@ -1,0 +1,421 @@
+(* Proof scaffolding for Opt 3 (`layer_single_pass_equiv`): the single-pass accumulator of
+   `layer_step` is, after any prefix `h` of the hits, exactly `layer_of_hits h` (plus its
+   top spec). Not frozen. *)
+
+module LemmasLayer
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use list.FoldLeft
+  use option.Option
+  use core.Core
+
+  type acc3 = option (list int, permit, list rule)
+  type step4 = subject -> list int -> acc3 -> rule -> acc3
+
+  (* the accumulator's two shapes; kept as symbols (see `layer_fast_bridge`) *)
+  function mk (top: list int) (v: permit) (win: list rule) : acc3 = Some (top, v, win)
+  function mk0 : acc3 = None
+  meta "inline:no" function mk
+  meta "inline:no" function mk0
+
+  (* the rules of `w` whose value is `v` *)
+  function fv (v: permit) (w: list rule) : list rule =
+    filter (fun (r: rule) -> permit_eq r.value v) w
+
+  (* the accumulator of the single pass after the hits `h` *)
+  function acc_of (h: list rule) : option (list int, permit, list rule) =
+    match h with
+    | Nil -> None
+    | Cons x t ->
+      let top = max_spec t (rule_spec x) in
+      let win = win_of h top in
+      let v = win_value win in
+      Some (top, v, fv v win)
+    end
+
+  function hitb (s: subject) (ls: list int) (r: rule) : bool = hit s ls r
+
+  (* ---------- local copies of the few lemmas_core facts used (keeps the context of the
+     frozen goals small) ---------- *)
+
+  function ly_eq (a b: rule) : bool = a = b
+
+  let rec lemma ly_antisym (x y: list int)
+    requires { lex_le x y } requires { lex_le y x }
+    ensures { x = y }
+    variant { x }
+  = match x with
+    | Nil -> ()
+    | Cons _ as_ -> match y with
+      | Nil -> ()
+      | Cons _ bs -> ly_antisym as_ bs
+      end
+    end
+
+  let rec lemma ly_refl (x: list int)
+    ensures { lex_le x x }
+    variant { x }
+  = match x with
+    | Nil -> ()
+    | Cons _ r -> ly_refl r
+    end
+
+  let rec lemma ly_trans (x y z: list int)
+    requires { lex_le x y } requires { lex_le y z }
+    ensures { lex_le x z }
+    variant { x }
+  = match x with
+    | Nil -> ()
+    | Cons a as_ -> match y with
+      | Nil -> ()
+      | Cons b bs -> match z with
+        | Nil -> ()
+        | Cons c cs ->
+          if a < b then ()
+          else if a = b then
+            if b < c then ()
+            else begin
+              assert { b = c };
+              assert { a = c };
+              ly_trans as_ bs cs
+            end
+          else ()
+        end
+      end
+    end
+
+  let rec lemma ly_total (x y: list int)
+    ensures { lex_le x y \/ lex_le y x }
+    variant { x }
+  = match x with
+    | Nil -> ()
+    | Cons _ as_ -> match y with
+      | Nil -> ()
+      | Cons _ bs -> ly_total as_ bs
+      end
+    end
+
+  let rec lemma ly_max_ge (l: list rule) (m: list int)
+    ensures { lex_le m (max_spec l m) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest ->
+      ly_max_ge rest (if lex_le m (rule_spec r) then rule_spec r else m)
+    end
+
+  let rec lemma ly_max_mem (l: list rule) (m: list int) (r: rule)
+    requires { mem r l }
+    ensures { lex_le (rule_spec r) (max_spec l m) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons q rest ->
+      if ly_eq q r then ly_max_ge rest (if lex_le m (rule_spec q) then rule_spec q else m)
+      else ly_max_mem rest (if lex_le m (rule_spec q) then rule_spec q else m) r
+    end
+
+  let rec lemma ly_vfold_ge (l: list rule) (acc: permit)
+    ensures { permit_rank acc <= permit_rank (vfold l acc) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest -> ly_vfold_ge rest (permit_join acc r.value)
+    end
+
+  (* ---------- list helpers ---------- *)
+
+  let rec lemma filter_snoc (p: 'a -> bool) (l: list 'a) (x: 'a)
+    ensures { filter p (l ++ Cons x Nil) = filter p l ++ (if p x then Cons x Nil else Nil) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> filter_snoc p r x
+    end
+
+  let rec lemma filter_none (p: 'a -> bool) (l: list 'a)
+    requires { forall x. mem x l -> p x = false }
+    ensures { filter p l = Nil }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> filter_none p r
+    end
+
+  let lemma fv_snoc (v: permit) (w: list rule) (r: rule)
+    ensures { fv v (w ++ Cons r Nil) = fv v w ++ (if permit_eq r.value v then Cons r Nil else Nil) }
+  = ()
+
+  let lemma fv_none (v: permit) (w: list rule)
+    requires { forall q. mem q w -> q.value <> v }
+    ensures { fv v w = Nil }
+  = ()
+
+  let rec lemma max_spec_snoc (l: list rule) (m: list int) (r: rule)
+    ensures { max_spec (l ++ Cons r Nil) m =
+      (if lex_le (max_spec l m) (rule_spec r) then rule_spec r else max_spec l m) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons q rest ->
+      max_spec_snoc rest (if lex_le m (rule_spec q) then rule_spec q else m) r
+    end
+
+  let rec lemma vfold_snoc (w: list rule) (a: permit) (r: rule)
+    ensures { vfold (w ++ Cons r Nil) a = permit_join (vfold w a) r.value }
+    variant { w }
+  = match w with
+    | Nil -> ()
+    | Cons q rest -> vfold_snoc rest (permit_join a q.value) r
+    end
+
+  (* every member of `w` is below the fold *)
+  let rec lemma vfold_ub (w: list rule) (a: permit) (q: rule)
+    requires { mem q w }
+    ensures { permit_rank q.value <= permit_rank (vfold w a) }
+    variant { w }
+  = match w with
+    | Nil -> ()
+    | Cons p rest ->
+      if ly_eq p q then ly_vfold_ge rest (permit_join a p.value)
+      else vfold_ub rest (permit_join a p.value) q
+    end
+
+  let lemma win_of_snoc (h: list rule) (r: rule) (top: list int)
+    ensures { win_of (h ++ Cons r Nil) top =
+      win_of h top ++ (if rule_spec r = top then Cons r Nil else Nil) }
+  = ()
+
+  let rec lemma win_of_mem (h: list rule) (top: list int) (q: rule)
+    ensures { mem q (win_of h top) <-> (mem q h /\ rule_spec q = top) }
+    variant { h }
+  = match h with
+    | Nil -> ()
+    | Cons _ r -> win_of_mem r top q
+    end
+
+  (* all of `h` is at most `top` *)
+  let lemma top_ub (x: rule) (t: list rule) (q: rule)
+    requires { mem q (Cons x t) }
+    ensures { lex_le (rule_spec q) (max_spec t (rule_spec x)) }
+  = ly_max_ge t (rule_spec x);
+    if not (ly_eq q x) then ly_max_mem t (rule_spec x) q
+
+  (* ---------- one step: the three cases of the new rule's spec ---------- *)
+
+  let rec lemma win_of_none (h: list rule) (top: list int)
+    requires { forall q. mem q h -> rule_spec q <> top }
+    ensures { win_of h top = Nil }
+    variant { h }
+  = match h with Nil -> () | Cons _ r -> win_of_none r top end
+
+  let lemma higher_neq (q r: rule) (top: list int)
+    requires { lex_le (rule_spec q) top }
+    requires { lex_le top (rule_spec r) }
+    requires { rule_spec r <> top }
+    ensures { rule_spec q <> rule_spec r }
+  = if spec_eq (rule_spec q) (rule_spec r) then ly_antisym top (rule_spec r)
+
+  let ghost app_snoc_assoc (h: list rule) (r: rule) (l: list rule)
+    ensures { h ++ Cons r l = (h ++ Cons r Nil) ++ l }
+  = ()
+
+  (* the same spec as the top: `r` joins the window; the value is the join *)
+  let ghost sb_same (x: rule) (t: list rule) (r: rule)
+    requires { rule_spec r = max_spec t (rule_spec x) }
+    ensures { let h = Cons x t in
+      let top = max_spec t (rule_spec x) in
+      let win = win_of h top in
+      let vv = permit_join (win_value win) r.value in
+      acc_of (h ++ Cons r Nil) = Some (top, vv, fv vv (win ++ Cons r Nil)) }
+  = let h = Cons x t in
+    let top = max_spec t (rule_spec x) in
+    let win = win_of h top in
+    max_spec_snoc t (rule_spec x) r;
+    assert { h ++ Cons r Nil = Cons x (t ++ Cons r Nil) };
+    assert { max_spec (t ++ Cons r Nil) (rule_spec x) = top };
+    assert { win_of (h ++ Cons r Nil) top = win ++ Cons r Nil };
+    vfold_snoc win Allow r;
+    assert { win_value (win ++ Cons r Nil) = permit_join (win_value win) r.value }
+
+  let ghost sb_same_gt (win: list rule) (r: rule)
+    requires { permit_rank (win_value win) < permit_rank r.value }
+    ensures { fv (permit_join (win_value win) r.value) (win ++ Cons r Nil) = Cons r Nil }
+  = assert { permit_join (win_value win) r.value = r.value };
+    assert { forall q. mem q win -> permit_rank q.value <= permit_rank (win_value win) };
+    fv_none r.value win
+
+  let ghost sb_same_le (win: list rule) (r: rule)
+    requires { permit_rank r.value <= permit_rank (win_value win) }
+    ensures { permit_join (win_value win) r.value = win_value win }
+  = ()
+
+  (* a strictly higher spec: `r` is alone *)
+  let ghost sb_higher (x: rule) (t: list rule) (r: rule)
+    requires { rule_spec r <> max_spec t (rule_spec x) }
+    requires { lex_le (max_spec t (rule_spec x)) (rule_spec r) }
+    ensures { acc_of ((Cons x t) ++ Cons r Nil) = Some (rule_spec r, r.value, Cons r Nil) }
+  = let h = Cons x t in
+    let top = max_spec t (rule_spec x) in
+    max_spec_snoc t (rule_spec x) r;
+    assert { h ++ Cons r Nil = Cons x (t ++ Cons r Nil) };
+    assert { max_spec (t ++ Cons r Nil) (rule_spec x) = rule_spec r };
+    assert { forall q. mem q h -> lex_le (rule_spec q) top };
+    assert { forall q. mem q h -> rule_spec q <> rule_spec r };
+    win_of_none h (rule_spec r);
+    assert { win_of (h ++ Cons r Nil) (rule_spec r) = Cons r Nil };
+    assert { win_value (Cons r Nil) = r.value };
+    assert { fv r.value (Cons r Nil) = Cons r Nil }
+
+
+  (* a lower spec: nothing changes *)
+  let ghost sb_lower (x: rule) (t: list rule) (r: rule)
+    requires { rule_spec r <> max_spec t (rule_spec x) }
+    requires { not (lex_le (max_spec t (rule_spec x)) (rule_spec r)) }
+    ensures { acc_of ((Cons x t) ++ Cons r Nil) = acc_of (Cons x t) }
+  = let h = Cons x t in
+    max_spec_snoc t (rule_spec x) r;
+    assert { h ++ Cons r Nil = Cons x (t ++ Cons r Nil) };
+    assert { max_spec (t ++ Cons r Nil) (rule_spec x) = max_spec t (rule_spec x) }
+
+  function proj (o: option (list int, permit, list rule)) : option (permit, list rule) =
+    match o with
+    | None -> None
+    | Some (_, v, win) -> Some (v, win)
+    end
+
+  let ghost layer_of_acc (h: list rule)
+    ensures { layer_of_hits h = proj (acc_of h) }
+  = match h with
+    | Nil -> ()
+    | Cons x t ->
+      let top = max_spec t (rule_spec x) in
+      let win = win_of h top in
+      let v = win_value win in
+      assert { layer_of_hits h =
+        Some (v, filter (fun (r: rule) -> permit_eq r.value v) win) };
+      assert { fv v win = filter (fun (r: rule) -> permit_eq r.value v) win };
+      assert { acc_of h = Some (top, v, fv v win) }
+    end
+
+  (* ---------- the step on the accumulator's two shapes, first order ---------- *)
+
+  (* a new hit `r` on a non-empty accumulator (the text of the frozen `layer_step`) *)
+  function step_some (top: list int) (v: permit) (win: list rule) (r: rule) : acc3 =
+    if rule_spec r = top then
+      if permit_rank v < permit_rank r.value then mk top r.value (Cons r Nil)
+      else if r.value = v then mk top v (win ++ Cons r Nil)
+      else mk top v win
+    else if lex_le top (rule_spec r) then mk (rule_spec r) r.value (Cons r Nil)
+    else mk top v win
+
+  function full_none (s: subject) (ls: list int) (r: rule) : acc3 =
+    if hit s ls r then mk (rule_spec r) r.value (Cons r Nil) else mk0
+
+  function full_some (s: subject) (ls: list int) (top: list int) (v: permit)
+    (win: list rule) (r: rule) : acc3 =
+    if hit s ls r then step_some top v win r else mk top v win
+
+  let ghost step_first (r: rule)
+    ensures { acc_of (Cons r Nil) = mk (rule_spec r) r.value (Cons r Nil) }
+  = assert { max_spec Nil (rule_spec r) = rule_spec r };
+    assert { win_of (Cons r Nil) (rule_spec r) = Cons r Nil };
+    assert { win_value (Cons r Nil) = r.value };
+    assert { fv r.value (Cons r Nil) = Cons r Nil }
+
+  let ghost step_next (x: rule) (t: list rule) (r: rule)
+    ensures { let top = max_spec t (rule_spec x) in
+      let win = win_of (Cons x t) top in
+      let v = win_value win in
+      step_some top v (fv v win) r = acc_of (Cons x t ++ Cons r Nil) }
+  = let top = max_spec t (rule_spec x) in
+    let win = win_of (Cons x t) top in
+    let v = win_value win in
+    if spec_eq (rule_spec r) top then begin
+      sb_same x t r;
+      if permit_rank v < permit_rank r.value then sb_same_gt win r
+      else begin
+        sb_same_le win r;
+        fv_snoc v win r
+      end
+    end
+    else if lex_le top (rule_spec r) then sb_higher x t r
+    else sb_lower x t r
+
+  (* ---------- the fold ---------- *)
+
+  let ghost hits_cons_yes (r: rule) (rest: list rule) (s: subject) (ls: list int)
+    requires { hitb s ls r = True }
+    ensures { hits (Cons r rest) s ls = Cons r (hits rest s ls) }
+  = assert { hit s ls r };
+    assert { filter (hit s ls) (Cons r rest) = Cons r (filter (hit s ls) rest) }
+
+  let ghost hits_cons_no (r: rule) (rest: list rule) (s: subject) (ls: list int)
+    requires { hitb s ls r = False }
+    ensures { hits (Cons r rest) s ls = hits rest s ls }
+  = assert { not (hit s ls r) };
+    assert { filter (hit s ls) (Cons r rest) = filter (hit s ls) rest }
+
+  (* one step of any `h s ls` that has the two pointwise equations *)
+  let ghost one_step (h: step4) (s: subject) (ls: list int) (pre: list rule) (r: rule)
+    requires { forall top v win r.
+      h s ls mk0 r = full_none s ls r /\ h s ls (mk top v win) r = full_some s ls top v win r }
+    ensures { h s ls (acc_of pre) r =
+      (if hit s ls r then acc_of (pre ++ Cons r Nil) else acc_of pre) }
+  = match pre with
+    | Nil ->
+      step_first r;
+      assert { acc_of pre = mk0 };
+      assert { h s ls mk0 r = full_none s ls r }
+    | Cons x t ->
+      step_next x t r;
+      let top = max_spec t (rule_spec x) in
+      let win = win_of (Cons x t) top in
+      let v = win_value win in
+      let w = fv v win in
+      assert { acc_of pre = mk top v w };
+      assert { h s ls (mk top v w) r = full_some s ls top v w r }
+    end
+
+  let rec ghost fold_acc (h: step4) (s: subject) (ls: list int) (l: list rule) (pre: list rule)
+    requires { forall top v win r.
+      h s ls mk0 r = full_none s ls r /\ h s ls (mk top v win) r = full_some s ls top v win r }
+    ensures { fold_left (h s ls) (acc_of pre) l = acc_of (pre ++ hits l s ls) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons r rest ->
+      one_step h s ls pre r;
+      if hitb s ls r then begin
+        hits_cons_yes r rest s ls;
+        app_snoc_assoc pre r (hits rest s ls);
+        fold_acc h s ls rest (pre ++ Cons r Nil)
+      end else begin
+        hits_cons_no r rest s ls;
+        fold_acc h s ls rest pre
+      end
+    end
+
+  (* Opt 3 for any four-place step `h` with the two pointwise equations. Its shape is what
+     lets the frozen goal use it:
+     - `h s ls` (not `g`): the polymorphic `fold_left` takes its step as an encoded term, and
+       only the applied four-place closure has the shape of `layer_step s ls`;
+     - one premise with one set of variables, through `mk`/`mk0` (`inline:no`): the prover
+       only unfolds `layer_step` next to a `Some (_, _, _)` term.
+     The frozen goal also needs `layer_fast` unfolded (`inline_goal`, scripts/why3-prove.sh). *)
+  let lemma layer_fast_bridge (h: step4) (rules: list rule) (s: subject) (ls: list int)
+    requires { forall top v win r.
+      h s ls mk0 r = full_none s ls r /\ h s ls (mk top v win) r = full_some s ls top v win r }
+    ensures { match fold_left (h s ls) None rules with
+      | None -> layer rules s ls = None
+      | Some (_, v, win) -> layer rules s ls = Some (v, win)
+      end }
+  = fold_acc h s ls rules Nil;
+    assert { acc_of Nil = None };
+    assert { fold_left (h s ls) None rules = acc_of (hits rules s ls) };
+    layer_of_acc (hits rules s ls)
+
+end

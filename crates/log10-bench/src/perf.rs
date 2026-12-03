@@ -233,7 +233,9 @@ fn bench_encode(entries: &[Entry], blobs: &HashMap<Blob, Vec<u8>>) -> u128 {
     let provider = Provider::new(Format::Chat, "https://x.invalid", "k", "m");
     let t0 = Instant::now();
     for _ in 0..50 {
-        let out = encode(&req, &settings, &provider, &|b| blobs.get(b).map(Vec::as_slice));
+        let out = encode(&req, &settings, &provider, &|b| {
+            blobs.get(b).map(Vec::as_slice)
+        });
         black_box(out.len());
     }
     t0.elapsed().as_micros()

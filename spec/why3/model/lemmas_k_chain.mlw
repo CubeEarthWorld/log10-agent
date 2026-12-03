@@ -1,0 +1,228 @@
+(* Proof scaffolding for chain.mlw. *)
+
+module LemmasKChain
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Append
+  use option.Option
+  use chain.Chain
+
+  let rec lemma verify_ok_iff (prev: link) (es: list (list int)) (ls: list link) (i: int) : unit
+    variant { es }
+    ensures { verify_go prev es ls i = VOk <-> ls = chain_of prev es }
+  = match es with
+    | Nil -> ()
+    | Cons e r -> (match ls with Nil -> () | Cons _ ls' -> verify_ok_iff (hash prev e) r ls' (i + 1) end)
+    end
+
+  let rec lemma chain_len (prev: link) (es: list (list int)) : unit
+    variant { es }
+    ensures { length (chain_of prev es) = length es }
+  = match es with Nil -> () | Cons e r -> chain_len (hash prev e) r end
+
+  let rec lemma last_or_indep (p q: link) (ls: list link) : unit
+    variant { ls }
+    requires { ls <> Nil }
+    ensures { last_or p ls = last_or q ls }
+  = match ls with
+    | Nil -> ()
+    | Cons _ Nil -> ()
+    | Cons _ r -> last_or_indep p q r
+    end
+
+  let rec lemma chain_snoc (prev: link) (es: list (list int)) (e: list int) : unit
+    variant { es }
+    ensures { chain_of prev (es ++ Cons e Nil)
+      = chain_of prev es ++ Cons (hash (last_or prev (chain_of prev es)) e) Nil }
+  = match es with
+    | Nil -> ()
+    | Cons e0 r ->
+      let h = hash prev e0 in
+      chain_snoc h r e;
+      match chain_of h r with Nil -> () | _ -> last_or_indep prev h (chain_of h r) end
+    end
+
+  (* L2, per position: the k-th link hashes the previous link and the k-th entry *)
+  let rec lemma chain_nth (prev: link) (es: list (list int)) (k: int) : unit
+    variant { es }
+    requires { 0 <= k < length es }
+    ensures { link_at (chain_of prev es) k
+      = hash (if k <= 0 then prev else link_at (chain_of prev es) (k - 1)) (entry_at es k) }
+  = match es with
+    | Nil -> ()
+    | Cons e r -> if k > 0 then chain_nth (hash prev e) r (k - 1)
+    end
+
+  let rec lemma chain_inj (prev: link) (es es': list (list int)) : unit
+    variant { es }
+    requires { hash_injective }
+    requires { chain_of prev es = chain_of prev es' }
+    ensures { es = es' }
+  = match es with
+    | Nil -> ()
+    | Cons e r -> match es' with
+      | Nil -> ()
+      | Cons e' r' -> chain_inj (hash prev e) r r'
+      end
+    end
+
+  (* L3: the first changed entry is where verification stops *)
+  let rec lemma first_change (prev: link) (pre: list (list int)) (e e': list int)
+      (rest rest': list (list int)) (ls: list link) (i: int) : unit
+    variant { pre }
+    requires { hash_injective }
+    requires { ls = chain_of prev (pre ++ Cons e rest) }
+    requires { e <> e' }
+    ensures { verify_go prev (pre ++ Cons e' rest') ls i = VCorrupt (i + length pre) }
+  = match pre with
+    | Nil -> ()
+    | Cons x pr -> first_change (hash prev x) pr e e' rest rest' (chain_of (hash prev x) (pr ++ Cons e rest)) (i + 1)
+    end
+
+  (* L4: every prefix, of entries and links alike, verifies *)
+  let rec lemma take_chain (prev: link) (n: int) (es: list (list int)) : unit
+    variant { es }
+    ensures { take_l n (chain_of prev es) = chain_of prev (take_l n es) }
+  = match es with Nil -> () | Cons e r -> if n > 0 then take_chain (hash prev e) (n - 1) r end
+
+end
+
+(* L5: the canonical encoding is injective, given an injective self-delimiting scalar
+   encoding. The premises are predicates here; the goal takes them as hypotheses. *)
+module LemmasKCanon
+
+  use int.Int
+  use list.List
+  use list.Append
+  use chain.Canonical
+
+  function hd (l: list int) : int =
+    match l with Nil -> -1 | Cons x _ -> x end
+
+  (* what may follow an encoded value: the end, or one of `,` `]` `}` `:` *)
+  predicate delim_start (r: list int) =
+    r = Nil \/ hd r = 44 \/ hd r = 93 \/ hd r = 125 \/ hd r = 58
+
+  (* premise 1: an encoded scalar or key is not empty and does not begin with a bracket *)
+  predicate enc_first_ok =
+    forall s. hd (enc s) >= 0 /\ hd (enc s) <> 91 /\ hd (enc s) <> 93
+      /\ hd (enc s) <> 123 /\ hd (enc s) <> 125
+
+  (* premise 2: an encoded scalar or key ends where the next delimiter (or the end) is *)
+  predicate enc_self_delimiting =
+    forall a b r r'. delim_start r -> delim_start r' -> enc a ++ r = enc b ++ r' ->
+      a = b /\ r = r'
+
+  let lemma canon_first (j: json) : unit
+    requires { enc_first_ok }
+    ensures { hd (canon j) >= 0 /\ hd (canon j) <> 93 /\ hd (canon j) <> 125 }
+  = match j with
+    | Sc _ -> ()
+    | AEmpty -> ()
+    | ACons _ _ -> ()
+    | OEmpty -> ()
+    | OCons _ _ _ -> ()
+    end
+
+  let lemma enc_same (a b: int) (r r': list int) : unit
+    requires { enc_self_delimiting /\ delim_start r /\ delim_start r' }
+    requires { enc a ++ r = enc b ++ r' }
+    ensures { a = b /\ r = r' }
+  = ()
+
+  let lemma canon_acons (x t: json) (r: list int) : unit
+    ensures { canon (ACons x t) ++ r = Cons 91 (canon x ++ (atail t ++ Cons 93 r)) }
+  = ()
+
+  let lemma canon_ocons (k: int) (v t: json) (r: list int) : unit
+    ensures { canon (OCons k v t) ++ r
+      = Cons 123 (enc k ++ Cons 58 (canon v ++ (otail t ++ Cons 125 r))) }
+  = ()
+
+  let rec ghost pj (j: json) (r: list int) (j': json) (r': list int) : unit
+    variant { j }
+    requires { enc_first_ok /\ enc_self_delimiting }
+    requires { wf j /\ wf j' /\ delim_start r /\ delim_start r' }
+    requires { canon j ++ r = canon j' ++ r' }
+    ensures { j = j' /\ r = r' }
+  = match j with
+    | Sc s -> (match j' with Sc s' -> enc_same s s' r r' | _ -> () end)
+    | AEmpty -> (match j' with ACons x' _ -> canon_first x' | _ -> () end)
+    | OEmpty -> (match j' with OCons k' _ _ -> () | _ -> () end)
+    | ACons x t -> (match j' with
+      | ACons x' t' ->
+        canon_acons x t r; canon_acons x' t' r';
+        assert { delim_start (atail t ++ Cons 93 r) /\ delim_start (atail t' ++ Cons 93 r') };
+        pj x (atail t ++ Cons 93 r) x' (atail t' ++ Cons 93 r');
+        pta t r t' r'
+      | AEmpty -> canon_first x
+      | _ -> ()
+      end)
+    | OCons k v t -> (match j' with
+      | OCons k' v' t' ->
+        canon_ocons k v t r; canon_ocons k' v' t' r';
+        assert { delim_start (Cons 58 (canon v ++ (otail t ++ Cons 125 r)))
+          /\ delim_start (Cons 58 (canon v' ++ (otail t' ++ Cons 125 r'))) };
+        enc_same k k' (Cons 58 (canon v ++ (otail t ++ Cons 125 r)))
+          (Cons 58 (canon v' ++ (otail t' ++ Cons 125 r')));
+        assert { delim_start (otail t ++ Cons 125 r) /\ delim_start (otail t' ++ Cons 125 r') };
+        pj v (otail t ++ Cons 125 r) v' (otail t' ++ Cons 125 r');
+        pto t r t' r'
+      | OEmpty -> ()
+      | _ -> ()
+      end)
+    end
+
+  with ghost pta (t: json) (r: list int) (t': json) (r': list int) : unit
+    variant { t }
+    requires { enc_first_ok /\ enc_self_delimiting }
+    requires { wf_arr t /\ wf_arr t' /\ delim_start r /\ delim_start r' }
+    requires { atail t ++ Cons 93 r = atail t' ++ Cons 93 r' }
+    ensures { t = t' /\ r = r' }
+  = match t with
+    | ACons x u -> (match t' with
+      | ACons x' u' ->
+        assert { delim_start (atail u ++ Cons 93 r) /\ delim_start (atail u' ++ Cons 93 r') };
+        pj x (atail u ++ Cons 93 r) x' (atail u' ++ Cons 93 r');
+        pta u r u' r'
+      | _ -> ()
+      end)
+    | _ -> ()
+    end
+
+  with ghost pto (t: json) (r: list int) (t': json) (r': list int) : unit
+    variant { t }
+    requires { enc_first_ok /\ enc_self_delimiting }
+    requires { wf_obj t /\ wf_obj t' /\ delim_start r /\ delim_start r' }
+    requires { otail t ++ Cons 125 r = otail t' ++ Cons 125 r' }
+    ensures { t = t' /\ r = r' }
+  = match t with
+    | OCons k v u -> (match t' with
+      | OCons k' v' u' ->
+        assert { delim_start (Cons 58 (canon v ++ (otail u ++ Cons 125 r)))
+          /\ delim_start (Cons 58 (canon v' ++ (otail u' ++ Cons 125 r'))) };
+        enc_same k k' (Cons 58 (canon v ++ (otail u ++ Cons 125 r)))
+          (Cons 58 (canon v' ++ (otail u' ++ Cons 125 r')));
+        assert { delim_start (otail u ++ Cons 125 r) /\ delim_start (otail u' ++ Cons 125 r') };
+        pj v (otail u ++ Cons 125 r) v' (otail u' ++ Cons 125 r');
+        pto u r u' r'
+      | _ -> ()
+      end)
+    | _ -> ()
+    end
+
+  let lemma witness_empty (u: unit) : unit
+    ensures { canon AEmpty = Cons 91 (Cons 93 Nil) /\ canon OEmpty = Cons 123 (Cons 125 Nil)
+      /\ canon (ACons AEmpty AEmpty) = Cons 91 (Cons 91 (Cons 93 (Cons 93 Nil)))
+      /\ canon (ACons OEmpty AEmpty) = Cons 91 (Cons 123 (Cons 125 (Cons 93 Nil))) }
+  = ()
+
+  let lemma canon_injective (j j': json) : unit
+    requires { enc_first_ok /\ enc_self_delimiting }
+    requires { wf j /\ wf j' /\ canon j = canon j' }
+    ensures { j = j' }
+  = pj j Nil j' Nil
+
+end

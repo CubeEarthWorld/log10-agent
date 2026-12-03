@@ -193,45 +193,54 @@ impl State {
         if self.stopped {
             return Err(Refusal::Stopped);
         }
-        let mut index: HashMap<String, (usize, u32)> = self
-            .tasks
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.task.name.clone(), (i, t.phase)))
-            .collect();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(tasks.len());
         for t in &tasks {
-            if index.contains_key(&t.name) || !seen.insert(t.name.as_str()) {
+            if self.index.contains_key(&t.name) || !seen.insert(t.name.as_str()) {
                 return Err(Refusal::Duplicate(t.name.clone()));
             }
         }
         if let Some(a) = tasks
             .iter()
             .flat_map(|t| &t.after)
-            .find(|a| !index.contains_key(*a) && !seen.contains(a.as_str()))
+            .find(|a| !self.index.contains_key(*a) && !seen.contains(a.as_str()))
         {
             return Err(Refusal::Unknown(a.clone()));
         }
-        let mut new = Vec::new();
+        let base = self.tasks.len();
+        let mut batch_index: HashMap<String, (usize, u32)> = HashMap::with_capacity(tasks.len());
+        let lookup = |name: &str,
+                      existing: &HashMap<String, usize>,
+                      slots: &[Slot],
+                      batch: &HashMap<String, (usize, u32)>| {
+            if let Some(&i) = existing.get(name) {
+                slots.get(i).map(|s| (i, s.phase))
+            } else {
+                batch.get(name).copied()
+            }
+        };
+        let mut new = Vec::with_capacity(tasks.len());
         let mut rest = tasks;
         while !rest.is_empty() {
-            let (now, later): (Vec<Task>, Vec<Task>) = rest
-                .into_iter()
-                .partition(|t| t.after.iter().all(|a| index.contains_key(a)));
+            let (now, later): (Vec<Task>, Vec<Task>) = rest.into_iter().partition(|t| {
+                t.after
+                    .iter()
+                    .all(|a| self.index.contains_key(a) || batch_index.contains_key(a))
+            });
             if now.is_empty() {
                 return Err(Refusal::Cycle);
             }
             for task in now {
-                let deps: Vec<(usize, u32)> = task
-                    .after
-                    .iter()
-                    .filter_map(|a| index.get(a).copied())
-                    .collect();
-                let phase = deps.iter().map(|&(_, p)| p.saturating_add(1)).max();
-                let phase = phase.unwrap_or(0);
-                index.insert(task.name.clone(), (self.tasks.len() + new.len(), phase));
+                let mut deps = Vec::with_capacity(task.after.len());
+                let mut phase = 0u32;
+                for a in &task.after {
+                    if let Some((i, p)) = lookup(a, &self.index, &self.tasks, &batch_index) {
+                        deps.push(i);
+                        phase = phase.max(p.saturating_add(1));
+                    }
+                }
+                batch_index.insert(task.name.clone(), (base + new.len(), phase));
                 new.push(Slot {
-                    deps: deps.into_iter().map(|(i, _)| i).collect(),
+                    deps,
                     task,
                     phase,
                     status: Status::Submitted,
@@ -239,18 +248,18 @@ impl State {
             }
             rest = later;
         }
-        let base = self.tasks.len();
         for (offset, slot) in new.iter().enumerate() {
             self.index.insert(slot.task.name.clone(), base + offset);
         }
         self.tasks.extend(new);
-        self.cancel_orphans();
+        self.cancel_orphans_from(base);
         Ok(())
     }
 
     /// Pending tasks that depend on a failed or cancelled task can never run.
-    fn cancel_orphans(&mut self) {
-        for i in 0..self.tasks.len() {
+    /// Tasks are topologically ordered (`deps` always `< i`), so scanning from `start` suffices.
+    fn cancel_orphans_from(&mut self, start: usize) {
+        for i in start..self.tasks.len() {
             let dead = self.tasks.get(i).is_some_and(|t| {
                 t.status == Status::Submitted
                     && t.deps
@@ -313,7 +322,7 @@ pub fn step_mut(s: &mut State, ev: Event) -> Vec<Action> {
                     s.spent = s.spent.saturating_add(tokens);
                     if !ok {
                         out.push(Action::WakeLeader(Wake::Failed));
-                        s.cancel_orphans();
+                        s.cancel_orphans_from(i.saturating_add(1));
                     }
                     if s.tasks.iter().all(|t| terminal(t.status)) {
                         out.push(Action::WakeLeader(Wake::Finished));
@@ -383,11 +392,13 @@ pub fn step_mut(s: &mut State, ev: Event) -> Vec<Action> {
             sum(s.spent, r, t.tokens) <= u128::from(s.budget.tokens) && started < s.budget.agents
         };
         for i in 0..s.tasks.len() {
+            if running >= cap || started >= s.budget.agents {
+                break;
+            }
             let ok = s.tasks.get(i).is_some_and(|t| {
                 t.status == Status::Submitted
                     && s.deps_done(t)
                     && fits(&t.task, reserved, started)
-                    && running < cap
                     && (!t.task.write || writers < writers_max)
             });
             if ok && let Some(t) = s.tasks.get_mut(i) {

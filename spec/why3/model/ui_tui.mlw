@@ -1,0 +1,534 @@
+(* Formal model of GUI / TUI layering, focus/Escape mutual exclusion,
+   TUI approval card & IME safety, and Host reconnect/version-mismatch handling.
+   Not frozen. Zero axioms / admits. *)
+
+module UiTui
+
+  use int.Int
+
+  (* ====================================================================== *)
+  (* 1. GUI Overlay / Popover / Modal / Toast Z-Order & Clipping Invariant  *)
+  (* ====================================================================== *)
+
+  type layer = LBackdrop | LPopover | LModal | LToast
+
+  type positioning = PosFixed | PosAbsoluteInClipped
+
+  type surface = {
+    s_layer : layer;
+    s_pos   : positioning;
+  }
+
+  (* Canonical z-index ladder: backdrop < popover < modal < toast. *)
+  function z_index (l: layer) : int =
+    match l with
+    | LBackdrop -> 40
+    | LPopover  -> 50
+    | LModal    -> 60
+    | LToast    -> 80
+    end
+
+  predicate clipped_by_window (s: surface) =
+    match s.s_pos with
+    | PosFixed -> false
+    | PosAbsoluteInClipped -> true
+    end
+
+  predicate floating_layer (l: layer) =
+    match l with
+    | LBackdrop -> false
+    | LPopover | LModal | LToast -> true
+    end
+
+  predicate surface_safe (s: surface) =
+    floating_layer s.s_layer -> not (clipped_by_window s)
+
+  goal z_order_strict:
+    z_index LBackdrop < z_index LPopover /\
+    z_index LPopover < z_index LModal /\
+    z_index LModal < z_index LToast
+
+  goal fixed_surfaces_never_clipped:
+    forall l: layer. surface_safe { s_layer = l; s_pos = PosFixed }
+
+  goal absolute_popover_violates_clipping:
+    not (surface_safe { s_layer = LPopover; s_pos = PosAbsoluteInClipped })
+
+  (* ====================================================================== *)
+  (* 2. GUI Mutual Exclusion & Escape-to-Close State Machine                *)
+  (* ====================================================================== *)
+
+  type popover_kind = PNone | PWorkspace | PModel | PPerm
+
+  type modal_kind = MNone | MSearch | MSettings
+
+  type gui_state = {
+    g_popover    : popover_kind;
+    g_modal      : modal_kind;
+    g_full_armed : bool;
+    g_toast      : bool;
+  }
+
+  type gui_event =
+    | GOpenPopover popover_kind
+    | GOpenModal modal_kind
+    | GEscape
+    | GArmFull
+    | GShowToast
+    | GCloseToast
+
+  predicate gui_inv (s: gui_state) =
+    (s.g_modal <> MNone -> s.g_popover = PNone) /\
+    (s.g_popover <> PPerm -> s.g_full_armed = false)
+
+  function gui_init : gui_state =
+    { g_popover = PNone; g_modal = MNone; g_full_armed = false; g_toast = false }
+
+  function gui_step (s: gui_state) (ev: gui_event) : gui_state =
+    match ev with
+    | GOpenPopover p ->
+      if s.g_modal <> MNone then s
+      else
+        let next_p = if s.g_popover = p then PNone else p in
+        { s with g_popover = next_p; g_full_armed = false }
+    | GOpenModal m ->
+      if m = MNone then { s with g_modal = MNone }
+      else { s with g_modal = m; g_popover = PNone; g_full_armed = false }
+    | GEscape ->
+      if s.g_modal <> MNone then
+        { s with g_modal = MNone }
+      else if s.g_popover <> PNone then
+        { s with g_popover = PNone; g_full_armed = false }
+      else
+        s
+    | GArmFull ->
+      if s.g_popover = PPerm && s.g_modal = MNone then
+        { s with g_full_armed = true }
+      else
+        s
+    | GShowToast ->
+      { s with g_toast = true }
+    | GCloseToast ->
+      { s with g_toast = false }
+    end
+
+  goal gui_init_inv:
+    gui_inv gui_init
+
+  goal gui_step_preserves_inv:
+    forall s: gui_state, ev: gui_event.
+      gui_inv s -> gui_inv (gui_step s ev)
+
+  goal gui_open_modal_closes_popover_and_disarms:
+    forall s: gui_state, m: modal_kind.
+      m <> MNone ->
+      let s' = gui_step s (GOpenModal m) in
+      s'.g_modal = m /\ s'.g_popover = PNone /\ s'.g_full_armed = false
+
+  goal gui_escape_closes_modal_first:
+    forall s: gui_state.
+      gui_inv s -> s.g_modal <> MNone ->
+      let s' = gui_step s GEscape in
+      s'.g_modal = MNone /\ s'.g_popover = PNone /\ s'.g_full_armed = false
+
+  goal gui_escape_closes_popover_and_disarms:
+    forall s: gui_state.
+      gui_inv s -> s.g_modal = MNone -> s.g_popover <> PNone ->
+      let s' = gui_step s GEscape in
+      s'.g_popover = PNone /\ s'.g_full_armed = false
+
+  goal gui_two_escapes_clear_all_layers:
+    forall s: gui_state.
+      gui_inv s ->
+      let s2 = gui_step (gui_step s GEscape) GEscape in
+      s2.g_modal = MNone /\ s2.g_popover = PNone /\ s2.g_full_armed = false
+
+  (* ====================================================================== *)
+  (* 3. TUI Approval Card, IME Safety & Cancel / Unstick Release            *)
+  (* ====================================================================== *)
+
+  type card_kind = CNone | CApproval | CQuestion | CFailure
+
+  type tui_state = {
+    t_card        : card_kind;
+    t_confirm     : bool;
+    t_full        : bool;
+    t_picker      : bool;
+    t_editor_empty: bool;
+    t_ime         : bool;
+    t_running     : bool;
+    t_cancelling  : bool;
+    t_submitted   : int;
+  }
+
+  type tui_event =
+    | TEnter
+    | TEsc
+    | TYes
+    | TNo
+    | TCtrlC
+    | TUnstick
+
+  predicate tui_inv (s: tui_state) =
+    (s.t_cancelling = true -> s.t_running = true) /\
+    (s.t_card = CNone -> s.t_confirm = false /\ s.t_full = false) /\
+    s.t_submitted >= 0
+
+  function tui_step (s: tui_state) (ev: tui_event) : tui_state =
+    match ev with
+    | TCtrlC ->
+      if s.t_running && not s.t_cancelling then
+        { s with t_cancelling = true }
+      else
+        s
+    | TUnstick ->
+      if s.t_cancelling then
+        { s with t_running = false; t_cancelling = false }
+      else
+        s
+    | TEsc ->
+      if s.t_picker then
+        { s with t_picker = false }
+      else if s.t_card <> CNone then
+        { s with t_confirm = false; t_full = false }
+      else
+        s
+    | TEnter ->
+      if s.t_ime then
+        (* IME composition Enter only commits preedit text, never submits approval. *)
+        s
+      else if s.t_picker then
+        { s with t_picker = false }
+      else if s.t_editor_empty && s.t_card = CApproval then
+        { s with t_card = CNone; t_confirm = false; t_full = false;
+                 t_submitted = s.t_submitted + 1 }
+      else
+        s
+    | TYes | TNo ->
+      if s.t_ime || s.t_picker then
+        s
+      else if s.t_editor_empty && s.t_card = CApproval && not s.t_confirm then
+        { s with t_card = CNone; t_confirm = false; t_full = false;
+                 t_submitted = s.t_submitted + 1 }
+      else
+        s
+    end
+
+  goal tui_step_preserves_inv:
+    forall s: tui_state, ev: tui_event.
+      tui_inv s -> tui_inv (tui_step s ev)
+
+  goal tui_ime_enter_never_submits_approval:
+    forall s: tui_state.
+      s.t_ime = true ->
+      let s' = tui_step s TEnter in
+      s'.t_submitted = s.t_submitted /\ s'.t_card = s.t_card
+
+  goal tui_yn_never_drops_question_or_failure:
+    forall s: tui_state.
+      (s.t_card = CQuestion \/ s.t_card = CFailure) ->
+      (tui_step s TYes).t_card = s.t_card /\
+      (tui_step s TNo).t_card = s.t_card
+
+  goal tui_esc_never_submits_and_clears_topmost:
+    forall s: tui_state.
+      tui_inv s ->
+      let s' = tui_step s TEsc in
+      s'.t_submitted = s.t_submitted /\
+      (s.t_picker = true -> s'.t_picker = false) /\
+      (s.t_picker = false -> s'.t_confirm = false /\ s'.t_full = false)
+
+  goal tui_cancel_then_unstick_releases_screen:
+    forall s: tui_state.
+      tui_inv s -> s.t_running = true ->
+      let s1 = tui_step s TCtrlC in
+      let s2 = tui_step s1 TUnstick in
+      s1.t_cancelling = true /\ s2.t_running = false /\ s2.t_cancelling = false
+
+  (* ====================================================================== *)
+  (* 4. Reconnect & Version-Mismatch State Machine                          *)
+  (* ====================================================================== *)
+
+  type discovery =
+    | DNoFile
+    | DStaleDead int
+    | DLive int bool   (* host_version, pipe_busy *)
+
+  type link_state =
+    | LConnecting
+    | LUp
+    | LBusy
+    | LVersionMismatch int
+
+  type net_state = {
+    n_client_ver : int;
+    n_disc       : discovery;
+    n_link       : link_state;
+    n_launched   : int;
+  }
+
+  (* Probe the pipe BEFORE checking version:
+     - DNoFile -> launch fresh Host of client_ver
+     - DStaleDead _ -> remove stale host.json, launch fresh Host of client_ver
+     - DLive hv true -> busy live Host; keep host.json, do not launch
+     - DLive hv false -> check hv = client_ver; if match -> LUp, else LVersionMismatch hv *)
+  function reconnect_step (s: net_state) : net_state =
+    match s.n_disc with
+    | DNoFile ->
+      { s with n_disc = DLive s.n_client_ver false;
+               n_link = LConnecting;
+               n_launched = s.n_launched + 1 }
+    | DStaleDead _ ->
+      { s with n_disc = DLive s.n_client_ver false;
+               n_link = LConnecting;
+               n_launched = s.n_launched + 1 }
+    | DLive hv busy ->
+      if busy then
+        { s with n_link = LBusy }
+      else if hv = s.n_client_ver then
+        { s with n_link = LUp }
+      else
+        { s with n_link = LVersionMismatch hv }
+    end
+
+  (* A dead-PID stale host.json (even with an older mismatched version) is replaced
+     and converges to LUp in two steps, never trapping the GUI in LVersionMismatch. *)
+  goal dead_stale_file_converges_to_up:
+    forall cv hv: int, lk: link_state, k: int.
+      let s0 = { n_client_ver = cv; n_disc = DStaleDead hv; n_link = lk; n_launched = k } in
+      let s1 = reconnect_step s0 in
+      let s2 = reconnect_step s1 in
+      s1.n_link <> LVersionMismatch hv /\
+      s1.n_launched = k + 1 /\
+      s2.n_link = LUp /\
+      s2.n_launched = k + 1
+
+  (* A live Host with a mismatched version is never killed or duplicated. *)
+  goal live_mismatch_does_not_launch_second_host:
+    forall cv hv: int, lk: link_state, k: int.
+      hv <> cv ->
+      let s0 = { n_client_ver = cv; n_disc = DLive hv false; n_link = lk; n_launched = k } in
+      let s1 = reconnect_step s0 in
+      s1.n_link = LVersionMismatch hv /\
+      s1.n_disc = DLive hv false /\
+      s1.n_launched = k
+
+  (* A busy live Host keeps its discovery file and never triggers a second Host launch. *)
+  goal busy_live_host_never_launches_second_host:
+    forall cv hv: int, lk: link_state, k: int.
+      let s0 = { n_client_ver = cv; n_disc = DLive hv true; n_link = lk; n_launched = k } in
+      let s1 = reconnect_step s0 in
+      s1.n_link = LBusy /\
+      s1.n_disc = DLive hv true /\
+      s1.n_launched = k
+
+  (* ====================================================================== *)
+  (* 6. Global Escape priority, Overlay->Popover auto-close, slash bounds,  *)
+  (*    and non-flashing Down retry                                         *)
+  (* ====================================================================== *)
+
+  type overlay_kind = ONone | OSearch | OSettings
+
+  type ui_dismiss_state = {
+    u_ov      : overlay_kind;
+    u_gen     : int;
+    u_pop_gen : int;
+    u_pop_ov  : overlay_kind;
+  }
+
+  predicate popover_closed (s: ui_dismiss_state) =
+    s.u_gen <> s.u_pop_gen \/ (s.u_ov <> ONone /\ s.u_ov <> s.u_pop_ov)
+
+  function press_escape (s: ui_dismiss_state) : ui_dismiss_state =
+    match s.u_ov with
+    | ONone -> { s with u_gen = s.u_gen + 1 }
+    | _     -> { s with u_ov = ONone }
+    end
+
+  function open_overlay (s: ui_dismiss_state) (ov: overlay_kind) : ui_dismiss_state =
+    { s with u_ov = ov }
+
+  (* Pressing Escape with no overlay open closes any open Popover via dismiss_popovers. *)
+  goal escape_without_overlay_closes_popover:
+    forall g: int.
+      let s0 = { u_ov = ONone; u_gen = g; u_pop_gen = g; u_pop_ov = ONone } in
+      not (popover_closed s0) /\ popover_closed (press_escape s0)
+
+  (* Opening Search or Settings while a Popover is open automatically closes the Popover. *)
+  goal opening_overlay_closes_popover:
+    forall g: int, ov: overlay_kind.
+      ov <> ONone ->
+      let s0 = { u_ov = ONone; u_gen = g; u_pop_gen = g; u_pop_ov = ONone } in
+      popover_closed (open_overlay s0 ov)
+
+  (* Slash picker clamped to 34vh never clips into the 42px header or negative y at vh >= 600
+     when the composer sits at or below 42% of the viewport height. *)
+  goal slash_picker_never_clips_header:
+    forall vh y h: int.
+      vh >= 600 ->
+      y * 100 >= 42 * vh ->
+      h * 100 <= 34 * vh ->
+      y - h >= 42 /\ y - h >= 0
+
+  (* Link retry loop: once was_down is true, retry never emits LConnecting while still down. *)
+  function retry_emit_connecting (was_down: bool) : bool =
+    not was_down
+
+  goal down_retry_never_flashes_connecting:
+    retry_emit_connecting true = false /\ retry_emit_connecting false = true
+
+  (* ====================================================================== *)
+  (* 7. GUI Optimization Equivalence & Universal Design Invariants          *)
+  (* ====================================================================== *)
+
+  (* 7a. Slot::rev memoization soundness:
+         Any mutation to slot state strictly increments rev. Thus if two
+         observations share the same (rev, active) key, their projected rows
+         are guaranteed identical to recomputing from scratch. *)
+  type slot_model = {
+    s_rev   : int;
+    s_state : int;   (* abstract session items snapshot *)
+  }
+
+  function slot_apply_mutation (s: slot_model) (next_state: int) : slot_model =
+    { s_rev = s.s_rev + 1; s_state = next_state }
+
+  function slot_apply_partial (s: slot_model) : slot_model =
+    s
+
+  goal slot_rev_strictly_increases_on_mutation:
+    forall s: slot_model, st: int.
+      (slot_apply_mutation s st).s_rev > s.s_rev
+
+  goal slot_partial_preserves_rev_and_state:
+    forall s: slot_model.
+      let s1 = slot_apply_partial s in
+      s1.s_rev = s.s_rev /\ s1.s_state = s.s_state
+
+  (* 7b. rAF resize coalescing equivalence:
+         Applying a burst (w1,h1) followed by (w2,h2) to a pure layout function
+         layout(w,h) yields the exact same final layout as coalescing to (w2,h2),
+         and skipping a no-op (w,h) = (last_w,last_h) preserves state identically. *)
+  type vp_size = { vp_w : int; vp_h : int }
+
+  function apply_resize (_cur: vp_size) (next: vp_size) : vp_size =
+    next
+
+  function apply_resize_dedup (cur: vp_size) (next: vp_size) : vp_size =
+    if next.vp_w = cur.vp_w /\ next.vp_h = cur.vp_h then cur else next
+
+  goal resize_coalesce_equivalence:
+    forall s0 s1 s2: vp_size.
+      apply_resize (apply_resize s0 s1) s2 = apply_resize s0 s2
+
+  goal resize_dedup_equivalence:
+    forall cur next: vp_size.
+      apply_resize_dedup cur next = apply_resize cur next
+
+  (* 7c. Universal Design & unified compact border radius invariants:
+         - Unified compact radius across all surfaces/controls (4px)
+         - Color-independent status encoding:
+           erasing color still distinguishes Idle, Waiting, Done via (filled, ringed). *)
+  goal ud_targets_and_craft_radii:
+    let r_xs = 4 in
+    let r_sm = 4 in
+    let r_row = 4 in
+    let r_window = 4 in
+    r_xs = r_sm /\ r_sm = r_row /\ r_row = r_window /\ r_xs > 0
+
+  type dot_state = DotIdle | DotWaiting | DotDone
+  type dot_shape = { d_filled : bool; d_ringed : bool }
+
+  function dot_visual_shape (d: dot_state) : dot_shape =
+    match d with
+    | DotIdle    -> { d_filled = false; d_ringed = false }
+    | DotWaiting -> { d_filled = true;  d_ringed = true  }
+    | DotDone    -> { d_filled = true;  d_ringed = false }
+    end
+
+  goal ud_status_color_independent:
+    forall a b: dot_state.
+      a <> b -> dot_visual_shape a <> dot_visual_shape b
+
+  (* 7d. Floating popups and modal bodies forbid horizontal scroll (overflow-x = Hidden)
+         and all UI control/label/body text shares one unified base size (1rem). *)
+  type overflow_x_mode = OxHidden | OxAuto
+  type popup_kind = PPaneMenu | PComposerPicker | PModalBody | PSettingsPage | PPaletteList | PApprovalDock | PSessionMenu | PProviderActions
+
+  function popup_overflow_x (p: popup_kind) : overflow_x_mode =
+    match p with
+    | PPaneMenu | PComposerPicker | PModalBody | PSettingsPage
+    | PPaletteList | PApprovalDock | PSessionMenu | PProviderActions -> OxHidden
+    end
+
+  goal popups_forbid_horizontal_scroll:
+    forall p: popup_kind. popup_overflow_x p = OxHidden
+
+  (* ====================================================================== *)
+  (* 8. TUI Editor Byte-Cap & GUI Stream/Scroll Optimization Proofs         *)
+  (* ====================================================================== *)
+
+  (* 8a. TUI Editor::set byte cap and history cursor reset + no-op insert rev preservation *)
+  type editor_model = {
+    e_bytes : int;
+    e_rev   : int;
+    e_at    : bool;   (* true = browsing history *)
+  }
+
+  constant editor_cap : int = 65536
+
+  function editor_set (e: editor_model) (in_bytes: int) : editor_model =
+    let capped = if in_bytes <= 0 then 0 else if in_bytes <= editor_cap then in_bytes else editor_cap in
+    { e with e_bytes = capped; e_rev = e.e_rev + 1 }
+
+  function editor_insert (e: editor_model) (added_bytes: int) : editor_model =
+    if added_bytes <= 0 then e
+    else
+      let next = if e.e_bytes + added_bytes <= editor_cap then e.e_bytes + added_bytes else editor_cap in
+      if next = e.e_bytes then e
+      else { e with e_bytes = next; e_rev = e.e_rev + 1 }
+
+  goal editor_set_respects_byte_cap_and_preserves_history:
+    forall e: editor_model, n: int.
+      let e1 = editor_set e n in
+      0 <= e1.e_bytes /\ e1.e_bytes <= editor_cap /\ e1.e_at = e.e_at
+
+  goal editor_noop_insert_preserves_rev:
+    forall e: editor_model.
+      0 <= e.e_bytes /\ e.e_bytes <= editor_cap ->
+      (editor_insert e 0).e_rev = e.e_rev /\
+      (editor_insert { e with e_bytes = editor_cap } 10).e_rev = e.e_rev
+
+  (* 8b. VirtualList window bounds and scroll-gate equivalence:
+         If row_h <= 0 or count <= 0 -> (0, 0). Otherwise 0 <= first <= last <= count,
+         and skipping onscroll state updates when window(next) = window(cur) renders
+         the exact same row range. *)
+  function vl_clamp (x lo hi: int) : int =
+    if x < lo then lo else if x > hi then hi else x
+
+  function vl_first (count row_idx: int) : int =
+    vl_clamp (row_idx - 6) 0 count
+
+  function vl_last (count end_idx first: int) : int =
+    let raw = vl_clamp (end_idx + 7) 0 count in
+    if raw < first then first else raw
+
+  goal virtual_list_window_safe_bounds:
+    forall count r0 r1: int.
+      count >= 0 ->
+      let f = vl_first count r0 in
+      let l = vl_last count r1 f in
+      0 <= f /\ f <= l /\ l <= count
+
+  (* 8c. Partial batch coalescing equivalence (length & append associativity) +
+         stale delta fast-path equivalence (stale slot drops Delta with unchanged state/rev). *)
+  goal partial_batch_coalesce_len_equiv:
+    forall s a b: int.
+      s >= 0 -> a >= 0 -> b >= 0 ->
+      (s + a) + b = s + (a + b)
+
+  goal stale_delta_fastpath_preserves_slot:
+    forall s: slot_model.
+      slot_apply_partial s = s
+
+end

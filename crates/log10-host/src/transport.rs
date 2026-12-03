@@ -224,6 +224,28 @@ fn snapshot_event<S: Store, M: Model>(
     Ok((ev, seq.0))
 }
 
+/// Pre-auth Hello line cap (prevents unauthenticated local OOM).
+const HELLO_MAX: usize = 8 * 1024;
+/// Post-auth command line cap (attachments up to `ATTACH_MAX` plus JSON/base64 overhead).
+const CMD_MAX: usize = 32 * 1024 * 1024;
+
+async fn read_line_limited<R: AsyncRead + Unpin>(
+    rd: &mut BufReader<R>,
+    buf: &mut String,
+    limit: usize,
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncReadExt;
+    buf.clear();
+    let n = (&mut *rd).take(limit as u64 + 1).read_line(buf).await?;
+    if n > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "line too long",
+        ));
+    }
+    Ok(n)
+}
+
 /// One connection: authenticate, then serve commands and push topic changes. Reads and writes
 /// happen in this one task (a split pipe's two halves can deadlock each other on Windows). A
 /// front that stops reading stalls only its own task: the bus drops the deltas it cannot hold
@@ -237,7 +259,11 @@ async fn connection<S: Store + 'static, M: Model + 'static>(
     let mut rd = BufReader::new(io);
     let mut buf = String::new();
     // The first message must be a Hello that passes every check.
-    let hello = tokio::time::timeout(HELLO_TIMEOUT, rd.read_line(&mut buf)).await;
+    let hello = tokio::time::timeout(
+        HELLO_TIMEOUT,
+        read_line_limited(&mut rd, &mut buf, HELLO_MAX),
+    )
+    .await;
     let Ok(Ok(n)) = hello else {
         return;
     };
@@ -288,7 +314,7 @@ async fn connection<S: Store + 'static, M: Model + 'static>(
     loop {
         let mut send: Vec<Event> = Vec::new();
         tokio::select! {
-            r = rd.read_line(&mut buf) => {
+            r = read_line_limited(&mut rd, &mut buf, CMD_MAX) => {
                 if matches!(r, Ok(0) | Err(_)) {
                     break;
                 }
@@ -561,6 +587,32 @@ async fn dispatch<S: Store + 'static, M: Model + 'static>(
                 )));
             }
             host.put_blob(&data).await.map(|_| Vec::new())
+        }
+        Command::SetSecret { provider, value } => {
+            host.set_key(&provider, &value.0).await?;
+            Ok(Vec::new())
+        }
+        Command::Library { npm, sha256 } => {
+            crate::fetch::place_library(host.home(), &npm, &sha256)
+                .await
+                .map_err(Error::Refused)?;
+            Ok(Vec::new())
+        }
+        Command::Models { provider } => {
+            host.connections()?;
+            let (h, tx) = (Rc::clone(host), out.clone());
+            tokio::task::spawn_local(async move {
+                let (models, error) = match h.models_of(&provider).await {
+                    Ok(m) => (m, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                };
+                drop(tx.send(Event::Models {
+                    provider,
+                    models,
+                    error,
+                }));
+            });
+            Ok(Vec::new())
         }
     }
 }
@@ -1319,5 +1371,23 @@ mod tests {
             assert!(err.contains("OS-isolated"), "{err}");
         })
         .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_line_limited_rejects_oversized_lines() {
+        let ok_data = b"hello\n".to_vec();
+        let mut rd = BufReader::new(std::io::Cursor::new(ok_data));
+        let mut buf = String::new();
+        let n = read_line_limited(&mut rd, &mut buf, 16).await.unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(buf, "hello\n");
+
+        let huge = vec![b'x'; HELLO_MAX + 64];
+        let mut rd = BufReader::new(std::io::Cursor::new(huge));
+        assert!(
+            read_line_limited(&mut rd, &mut buf, HELLO_MAX)
+                .await
+                .is_err()
+        );
     }
 }

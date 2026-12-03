@@ -1,0 +1,63 @@
+(* FROZEN. The memory-label merge (spec/v2/extensions.md §6.2, design.md §3.10, unit P11):
+   crates/log10-kernel/src/memory.rs. Proof scaffolding lives in `lemmas_memory.mlw`; a
+   helper lemma may only add facts, it never weakens a statement. *)
+
+module StatementsMemory
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use core.Core
+  use memory.Memory
+  use lemmas_core.LemmasCore
+  use lemmas_mono.LemmasMono
+  use lemmas_memory.LemmasMemory
+
+  (* M1: the strictest labels are the strictest: no context labels give a tighter decision. *)
+  goal strictest_is_strictest:
+    forall s rs ls m.
+      decision_le (decide_touch s rs ls m).dec (decide_touch s rs (strictest rs m) m).dec
+
+  (* M2: a result carries the labels of every trace in it. *)
+  goal carried_covers_rows:
+    forall rows top r. mem r rows -> subset r.held (carried rows top)
+
+  (* M3: a trace with no row (or one made from such a trace) brings the strictest labels. *)
+  goal carried_strict_is_strictest:
+    forall rows top r. mem r rows -> r.strict = True -> subset top (carried rows top)
+
+  (* M3': a trace with no row comes out with exactly the strictest labels. *)
+  goal missing_is_strictest:
+    forall top. carried (Cons missing Nil) top = top ++ Nil
+
+  (* M4: and with nothing more than M2 and M3 require. *)
+  goal carried_least:
+    forall rows top u.
+      (forall r. mem r rows -> subset r.held u) ->
+      (forall r. mem r rows -> r.strict = True -> subset top u) ->
+      subset (carried rows top) u
+
+  (* M5: a result is never looser than any one trace in it. *)
+  goal carried_never_looser:
+    forall s rs m rows r. mem r rows ->
+      decision_le (decide_touch s rs (carried (Cons r Nil) (strictest rs m)) m).dec
+        (decide_touch s rs (carried rows (strictest rs m)) m).dec
+
+  (* M6: a trace made from others (a dream gist) carries exactly their labels. *)
+  goal merge_carries_the_same:
+    forall rows top.
+      subset (carried (Cons (merge rows) Nil) top) (carried rows top)
+      /\ subset (carried rows top) (carried (Cons (merge rows) Nil) top)
+
+  (* M7: saving the same text again never lowers its labels. *)
+  goal save_never_lowers:
+    forall r ctx top.
+      subset (carried (Cons r Nil) top) (carried (Cons (save_row (Some r) ctx) Nil) top)
+
+  (* M8: a saved trace carries every label of the context that saved it. *)
+  goal save_carries_the_context:
+    forall prev ctx top. subset ctx (carried (Cons (save_row prev ctx) Nil) top)
+
+end

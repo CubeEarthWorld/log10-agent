@@ -1,0 +1,83 @@
+(* Invariants of ext_model.mlw. Each is a separate predicate so that the generated lemma files can
+   prove them one at a time (a failing goal then names the operation that breaks it). *)
+
+module ExtInv
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+
+  (* S1: a stored table always names the hash of the version it was made for (it is made at approval,
+     from the files whose hash equals the folder name) *)
+  predicate inv_tbl (s: st) = forall u h t. (s.fl[u][h]).vtbl = Some t -> t = h
+
+  (* S5: only built-in units vote *)
+  predicate inv_vote (s: st) = forall u. (s.units[u]).vote -> (s.units[u]).builtin
+
+  (* S12: an installed unit is enabled only after an approval *)
+  predicate inv_en (s: st) = forall u. (s.units[u]).present -> not (s.units[u]).builtin -> (s.units[u]).enabled ->
+    (s.units[u]).approved <> None
+
+  (* the approved folder exists while the unit is present *)
+  predicate inv_apr (s: st) = forall u h. (s.units[u]).present -> not (s.units[u]).builtin ->
+    (s.units[u]).approved = Some h -> (s.fl[u][h]).vin
+
+  (* installed declarations are checked: no duplicate names, no built-in-only fields *)
+  predicate inv_decl (s: st) =
+    (forall u h. (s.fl[u][h]).vin -> decl_ok (s.fl[u][h]).vdecl /\ not (s.fl[u][h]).vdecl.d_vote /\ not (s.fl[u][h]).vdecl.d_front) /\
+    (forall u. (s.units[u]).builtin -> decl_ok (s.units[u]).bdecl)
+
+  (* S4 / S12: tool names (and role names) are unique among the built-ins and enabled approved units *)
+  predicate inv_uniq_t (s: st) = forall u v t t2. u <> v -> other_t s u -> other_t s v ->
+    mem t (adecl s u).d_tools -> mem t2 (adecl s v).d_tools -> t.tname = t2.tname -> false
+  predicate inv_uniq_r (s: st) = forall u v r r2. u <> v -> other_r s u -> other_r s v ->
+    mem r (adecl s u).d_roles -> mem r2 (adecl s v).d_roles -> r.rn = r2.rn -> false
+
+  (* S8: the official mark of a version is the compiled-in index's fact about its hash *)
+  predicate inv_off (s: st) = forall u h. (s.fl[u][h]).vin -> (s.fl[u][h]).voff = s.idx[h]
+
+  (* S11/S1: a running session's generation keeps its folders, as long as the unit is the same one *)
+  predicate inv_sess (s: st) = forall i u h. (s.sess[i]).live -> (s.sess[i]).sapr[u] = Some h ->
+    (s.units[u]).present -> (s.units[u]).epoch = (s.sess[i]).sep[u] -> (s.fl[u][h]).vin
+
+  (* S3: the array only holds what the role names (Direct only from named units) *)
+  predicate inv_arr (s: st) = forall i u n t. (s.sess[i]).sarr[u][n] = Some t ->
+    (mem u (s.sess[i]).srole.rexts \/ (s.sess[i]).srole.rstar) /\
+    (t.texpo = Direct -> mem u (s.sess[i]).srole.rexts)
+
+
+  (* every epoch ever handed out is below the clock, so a fresh installation never matches an old session's epoch *)
+  predicate inv_clock (s: st) = (forall u. (s.units[u]).epoch < s.clock) /\ (forall i u. (s.sess[i]).sep[u] < s.clock) /\ (forall i u. (s.sess[i]).saep[u] < s.clock)
+
+
+  (* §2.3 (H1): a voting unit has no needs, so its activity is its own `enabled` and nothing a front can reach through a need *)
+  predicate inv_vneeds (s: st) = forall u. (s.units[u]).vote -> (s.units[u]).bdecl.d_needs = Nil
+
+  (* §2.2 (H2): MCP server names are unique among the built-ins and the enabled approved units *)
+  predicate inv_uniq_srv (s: st) = forall u v. u <> v -> other_t s u -> other_t s v -> (adecl s u).d_srv >= 0 ->
+    (adecl s v).d_srv <> (adecl s u).d_srv
+
+
+  (* §2.3 H9: a running server's tools carry the name space of ITS version's server name *)
+  predicate inv_fresh (s: st) = forall u h t. mem t s.mcp_live[u][h] -> (decl_v s u h).d_srv >= 0 /\
+    1000000 * ((decl_v s u h).d_srv + 1) <= t.tname < 1000000 * ((decl_v s u h).d_srv + 2)
+
+
+  (* servers: no list for a version that is not in a folder (a server stops with its version), nothing left of a removed unit *)
+  predicate inv_dropped (s: st) = forall u h. not (s.units[u]).builtin -> not (s.fl[u][h]).vin -> s.mcp_live[u][h] = Nil
+  predicate inv_gone (s: st) = forall u h. not (s.units[u]).present -> not (s.fl[u][h]).vin
+  predicate inv_bnone (s: st) = forall u. (s.units[u]).builtin -> (s.units[u]).approved = None
+
+  predicate inv_absent (s: st) = forall u. not (s.units[u]).present -> not (s.units[u]).builtin
+
+  predicate inv_all (s: st) =
+    inv_tbl s /\ inv_vote s /\ inv_en s /\ inv_apr s /\ inv_decl s /\ inv_uniq_t s /\ inv_uniq_r s /\
+    inv_off s /\ inv_sess s /\ inv_arr s /\ inv_clock s /\ inv_vneeds s /\ inv_uniq_srv s /\ inv_fresh s /\ inv_dropped s /\ inv_gone s /\ inv_bnone s /\ inv_absent s
+
+
+
+end

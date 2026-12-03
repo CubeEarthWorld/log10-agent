@@ -719,6 +719,10 @@ fn spawn_refuses_a_cycle_an_unknown_agent_and_bad_names() {
             session: &p,
             cell: &FakeCell::new("/w", &[]),
             cancel: tokio::sync::watch::channel(false).1,
+            rules: &Default::default(),
+            mandate: &[],
+            labels: log10_proto::Labels::default(),
+            role: "",
         };
         for args in [
             json!({"tasks": [{"name": "a", "prompt": "x", "after": ["b"]}, {"name": "b", "prompt": "y", "after": ["a"]}]}),
@@ -757,6 +761,10 @@ fn duplicate_names_are_refused_and_a_task_that_cannot_start_says_why() {
                     session: &p,
                     cell: &cell,
                     cancel: tokio::sync::watch::channel(false).1,
+                    rules: &Default::default(),
+                    mandate: &[],
+                    labels: log10_proto::Labels::default(),
+                    role: "",
                 };
                 Inner::spawn(&me, &p, $args, &cx).await
             }};

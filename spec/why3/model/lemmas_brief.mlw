@@ -15,6 +15,7 @@ module LemmasBrief
   use core.Core
   use lemmas_core.LemmasCore
   use brief.Brief
+  use lemmas_budget.LemmasBudget
 
   function piece_eq (a b: piece) : bool = a = b
 

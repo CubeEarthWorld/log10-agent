@@ -5,9 +5,9 @@ use crate::gate::Gate;
 use crate::link::Out;
 use crate::report;
 use crate::state::{self, GuiState};
-use log10_proto::Command;
+use log10_proto::{Choice, Command};
 use log10_ui::msg::{FileRef, FromPage, Link, MESSAGE_LIMIT, STATE_LIMIT, ToPage};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,100 +21,7 @@ const BATCH: usize = 256;
 /// Ids of the commands the shell sends itself (gated answers), apart from the page's.
 const SHELL_IDS: u64 = 1 << 62;
 
-fn unquote_toml(s: &str) -> String {
-    let s = s.trim();
-    if let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        inner.replace("\\\"", "\"").replace("\\\\", "\\")
-    } else if let Some(inner) = s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        inner.to_owned()
-    } else {
-        s.to_owned()
-    }
-}
-
-fn quote_toml(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-fn parse_providers_toml(text: &str) -> BTreeMap<String, crate::db::ProviderRow> {
-    let mut out = BTreeMap::new();
-    let mut cur_name: Option<String> = None;
-    let mut cur = crate::db::ProviderRow {
-        format: "chat".into(),
-        base_url: String::new(),
-        api_key_env: String::new(),
-        key: String::new(),
-        enabled: true,
-    };
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if let Some(n) = cur_name.take() {
-                out.insert(n, cur.clone());
-            }
-            let n = unquote_toml(name.trim());
-            if !n.is_empty() {
-                cur_name = Some(n);
-                cur = crate::db::ProviderRow {
-                    format: "chat".into(),
-                    base_url: String::new(),
-                    api_key_env: String::new(),
-                    key: String::new(),
-                    enabled: true,
-                };
-            }
-        } else if let Some((k, v)) = line.split_once('=')
-            && cur_name.is_some()
-        {
-            let trimmed = v.trim();
-            match k.trim() {
-                "format" => cur.format = unquote_toml(trimmed),
-                "base_url" => cur.base_url = unquote_toml(trimmed),
-                "api_key_env" => cur.api_key_env = unquote_toml(trimmed),
-                "key" => cur.key = unquote_toml(trimmed),
-                "enabled" => cur.enabled = trimmed != "false",
-                _ => {}
-            }
-        }
-    }
-    if let Some(n) = cur_name {
-        out.insert(n, cur);
-    }
-    out
-}
-
-fn providers_to_toml(map: &BTreeMap<String, crate::db::ProviderRow>) -> String {
-    let mut out = String::new();
-    for (name, r) in map {
-        out.push_str(&format!("[{name}]\n"));
-        out.push_str(&format!("format = {}\n", quote_toml(&r.format)));
-        out.push_str(&format!("base_url = {}\n", quote_toml(&r.base_url)));
-        if !r.api_key_env.is_empty() {
-            out.push_str(&format!("api_key_env = {}\n", quote_toml(&r.api_key_env)));
-        }
-        if !r.key.is_empty() {
-            out.push_str(&format!("key = {}\n", quote_toml(&r.key)));
-        }
-        if !r.enabled {
-            out.push_str("enabled = false\n");
-        }
-        out.push('\n');
-    }
-    out
-}
-
-/// `path` if it names an existing folder (the page's choice of where a session runs).
-pub(crate) fn existing_dir(path: &str) -> Option<String> {
-    let p = std::path::Path::new(path);
-    (!path.is_empty() && p.is_absolute() && p.is_dir())
-        .then(|| std::fs::canonicalize(p).ok())
-        .flatten()
-        // canonicalize gives `\\?\C:\...` on Windows; the Host wants the plain form.
-        .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_owned())
-}
+const NO_DIALOG: &str = "この操作はデスクトップのアプリか CLI で行ってください";
 
 pub(crate) struct Shell {
     pub(crate) queue: VecDeque<ToPage>,
@@ -126,7 +33,8 @@ pub(crate) struct Shell {
     pub(crate) nonces: u64,
     pub(crate) answers: u64,
     pub(crate) host: UnboundedSender<String>,
-    pub(crate) models: UnboundedSender<crate::models::FetchReq>,
+    /// Connections whose model list was asked without the person asking: an error is not shown.
+    pub(crate) quiet: std::collections::BTreeSet<String>,
     pub(crate) async_tx: Option<Arc<dyn Fn(ToPage) + Send + Sync>>,
     pub(crate) gui: GuiState,
     pub(crate) state_path: PathBuf,
@@ -136,6 +44,8 @@ pub(crate) struct Shell {
     pub(crate) writes: Writes,
     /// A new card arrived: ask for the person's attention if the window is in the background.
     pub(crate) alert: bool,
+    /// What this shell may run of an artifact, and its open frames.
+    pub(crate) artifacts: crate::artifacts::Artifacts,
 }
 
 impl Shell {
@@ -146,7 +56,184 @@ impl Shell {
         }
     }
 
+    /// Asks the Host for model lists (and hands it a key): the shell never reads one.
+    pub(crate) fn fetch(&mut self, req: crate::models::FetchReq) {
+        let (cmds, quiet) = crate::models::commands(&self.home, req);
+        for c in cmds {
+            if let Command::Models { provider } = &c {
+                if quiet.contains(provider) {
+                    self.quiet.insert(provider.clone());
+                } else {
+                    self.quiet.remove(provider);
+                }
+            }
+            self.to_host(0, c);
+        }
+    }
+
+    /// The folders the page may see (extensions.md §6.7): the default workspace, the stored
+    /// sessions' workspaces, and what the person picked in the OS dialog.
+    pub(crate) fn roots(&self) -> Vec<String> {
+        std::iter::once(&self.workspace)
+            .chain(&self.gui.seen)
+            .chain(&self.gui.roots)
+            .filter_map(|r| std::fs::canonicalize(r).ok())
+            .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_owned())
+            .collect()
+    }
+
+    /// `path` if it is a folder inside the roots.
+    fn inside(&self, path: &str) -> Option<String> {
+        files::within(path, &self.roots())
+    }
+
+    fn sessions(&mut self) -> Vec<log10_ui::msg::SessionMeta> {
+        let list = files::sessions(&self.home);
+        self.gui.seen = list
+            .iter()
+            .map(|s| s.workspace.clone())
+            .filter(|w| !w.is_empty())
+            .collect();
+        list
+    }
+
+    /// Runs `work` once the person says yes to `question` in an OS dialog (extensions.md §3.2),
+    /// off the page's thread; its answer, if any, goes to the page. Without a dialog (the
+    /// browser-served shell) it is refused.
+    fn confirmed(
+        &mut self,
+        question: String,
+        work: impl FnOnce() -> Option<ToPage> + Send + 'static,
+    ) {
+        let (Some(ok), Some(tx)) = (self.writes.confirm.clone(), self.async_tx.clone()) else {
+            self.push(ToPage::Refused {
+                reason: NO_DIALOG.into(),
+            });
+            return;
+        };
+        std::thread::Builder::new()
+            .name("log10-confirm".into())
+            .spawn(move || {
+                let m = if ok(&question) {
+                    work()
+                } else {
+                    Some(ToPage::Refused {
+                        reason: "取り消しました".into(),
+                    })
+                };
+                if let Some(m) = m {
+                    tx(m);
+                }
+            })
+            .ok();
+    }
+
+    /// Off the page's thread (a child process, a dialog), its answer to the page.
+    fn later(&self, work: impl FnOnce() -> ToPage + Send + 'static) {
+        if let Some(tx) = self.async_tx.clone() {
+            std::thread::Builder::new()
+                .name("log10-work".into())
+                .spawn(move || tx(work()))
+                .ok();
+        }
+    }
+
+    /// A settings file's new text. What can raise trust waits for the person's yes outside the
+    /// page; keys go to the Host's secrets store, never to a file.
+    fn propose(&mut self, file: FileRef, text: String) {
+        let name = match &file {
+            FileRef::Home(p) => p.clone(),
+            FileRef::Place { workspace, path } => format!("{workspace}/{path}"),
+        };
+        let host = self.host.clone();
+        let home = self.home.clone();
+        let send = move |cmds: Vec<Command>| {
+            for (i, cmd) in cmds.into_iter().enumerate() {
+                if let Ok(s) = serde_json::to_string(&log10_proto::Envelope {
+                    id: SHELL_IDS / 2 + i as u64,
+                    cmd,
+                }) {
+                    host.send(s).ok();
+                }
+            }
+        };
+        if let FileRef::Home(p) = &file
+            && let Some(id) = p.strip_prefix("keys/")
+        {
+            let id = id.to_owned();
+            let key = crate::models::KeyText(text);
+            let question = format!("接続「{id}」の API キーを保存しますか？");
+            return self.confirmed(question, move || {
+                send(crate::models::commands(&home, crate::models::FetchReq::SetKey { id, key }).0);
+                Some(ToPage::Written { file })
+            });
+        }
+        let path = match files::resolve(&file, &self.home, true) {
+            Ok(p) => p,
+            Err(reason) => return self.push(ToPage::Refused { reason }),
+        };
+        if let FileRef::Place { workspace, .. } = &file
+            && self.inside(workspace).is_none()
+        {
+            return self.push(ToPage::Refused {
+                reason: "このフォルダは扱えません".into(),
+            });
+        }
+        // Checked now, so a refusal does not wait for the dialog.
+        let checked = match &file {
+            FileRef::Home(p) if p == log10_host::config::PROVIDERS => {
+                log10_host::config::parse_table(&text).map(drop)
+            }
+            _ if path.extension().is_some_and(|e| e == "json") => {
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .map(drop)
+                    .map_err(|_| "JSON として読めません".to_owned())
+            }
+            _ => Ok(()),
+        };
+        if let Err(reason) = checked {
+            return self.push(ToPage::Refused { reason });
+        }
+        let trusted = files::trusted(&file);
+        let preview: String = text.chars().take(1500).collect();
+        let write = move || -> Option<ToPage> {
+            let done = match &file {
+                FileRef::Home(p) if p == log10_host::config::PROVIDERS => {
+                    log10_host::config::parse_table(&text)
+                        .and_then(|t| log10_host::config::save_table(&home, &t))
+                }
+                FileRef::Home(p) if p == "config.json" => {
+                    crate::db::set_setting(&home, "config", &text)
+                }
+                _ => files::write(&path, &text),
+            };
+            let connections = matches!(&file, FileRef::Home(p)
+                if p == log10_host::config::PROVIDERS || p == "config.json");
+            Some(match done {
+                Ok(()) => {
+                    if connections {
+                        send(crate::models::commands(&home, crate::models::FetchReq::All).0);
+                    }
+                    ToPage::Written { file }
+                }
+                Err(reason) => ToPage::Refused { reason },
+            })
+        };
+        if trusted {
+            self.confirmed(format!("{name} を書き換えますか？\n\n{preview}"), write);
+        } else if let Some(m) = write() {
+            self.push(m);
+        }
+    }
+
     pub(crate) fn push(&mut self, m: ToPage) {
+        // A folder the person picked in the OS dialog: the page may see inside it from now on.
+        if let ToPage::PickedFolder { path: Some(p) } = &m
+            && !self.gui.roots.contains(p)
+        {
+            self.gui.roots.push(p.clone());
+            self.save();
+        }
         if let ToPage::Event {
             ev: log10_proto::Event::Partial { session, text },
         } = &m
@@ -204,9 +291,20 @@ impl Shell {
                 self.push(ToPage::Workspace {
                     path: self.workspace.clone(),
                 });
-                self.push(ToPage::Sessions {
-                    list: files::sessions(&self.home),
+                self.push(ToPage::Builtins {
+                    list: log10_genai::providers::BUILTINS
+                        .iter()
+                        .map(|b| log10_ui::msg::BuiltinProvider {
+                            name: b.name.into(),
+                            label: b.label.into(),
+                            adapter: b.adapter.into(),
+                            base_url: b.base_url.into(),
+                            env: b.env.into(),
+                        })
+                        .collect(),
                 });
+                let list = self.sessions();
+                self.push(ToPage::Sessions { list });
                 if let Ok(cache) = crate::db::list_model_cache(&self.home) {
                     for (provider, models) in cache {
                         self.push(ToPage::ProviderModels {
@@ -216,12 +314,15 @@ impl Shell {
                         });
                     }
                 }
-                self.models.send(crate::models::FetchReq::All).ok();
+                self.fetch(crate::models::FetchReq::All);
             }
             FromPage::Command { id, cmd } => match cmd {
-                Command::Hello { .. } | Command::Answer { .. } => self.push(ToPage::Refused {
-                    reason: "この操作は画面から送れません".into(),
-                }),
+                // A key reaches the Host only after the person's yes (`Propose` of `keys/…`).
+                Command::Hello { .. } | Command::Answer { .. } | Command::SetSecret { .. } => {
+                    self.push(ToPage::Refused {
+                        reason: "この操作は画面から送れません".into(),
+                    });
+                }
                 // The page names the session; where it runs is the shell's to say.
                 Command::Start {
                     session,
@@ -239,7 +340,8 @@ impl Shell {
                         model,
                         mode,
                         approver,
-                        workspace: existing_dir(&workspace)
+                        workspace: self
+                            .inside(&workspace)
                             .unwrap_or_else(|| self.workspace.clone()),
                         env: Vec::new(),
                         cell: "host".into(),
@@ -252,12 +354,55 @@ impl Shell {
                 nonce,
                 choice,
                 scope,
-            } => match self.gate.answer(&nonce, choice, scope) {
-                Ok(cmd) => {
+            } => match (
+                self.gate
+                    .approves(&nonce)
+                    .filter(|_| choice == Choice::Allow),
+                self.gate.answer(&nonce, choice, scope),
+            ) {
+                // An approval for good (an MCP server): the person says yes outside the page.
+                (Some(what), Ok(cmd)) => {
+                    self.answers += 1;
+                    let id = SHELL_IDS + self.answers;
+                    // A "no" in the dialog denies the card, so it does not wait on a used nonce.
+                    let deny = match &cmd {
+                        Command::Answer {
+                            request, instance, ..
+                        } => Command::Answer {
+                            request: request.clone(),
+                            instance: instance.clone(),
+                            choice: Choice::Deny,
+                            scope: log10_proto::Scope::Once,
+                        },
+                        other => other.clone(),
+                    };
+                    let host = self.host.clone();
+                    let Some(ok) = self.writes.confirm.clone() else {
+                        self.to_host(id, deny);
+                        return self.push(ToPage::Refused {
+                            reason: NO_DIALOG.into(),
+                        });
+                    };
+                    std::thread::Builder::new()
+                        .name("log10-confirm".into())
+                        .spawn(move || {
+                            let cmd = if ok(&format!("承認しますか？\n\n{what}")) {
+                                cmd
+                            } else {
+                                deny
+                            };
+                            if let Ok(s) = serde_json::to_string(&log10_proto::Envelope { id, cmd })
+                            {
+                                host.send(s).ok();
+                            }
+                        })
+                        .ok();
+                }
+                (None, Ok(cmd)) => {
                     self.answers += 1;
                     self.to_host(SHELL_IDS + self.answers, cmd);
                 }
-                Err(reason) => self.push(ToPage::Refused { reason }),
+                (_, Err(reason)) => self.push(ToPage::Refused { reason }),
             },
             FromPage::Save { state } => {
                 if state.len() <= STATE_LIMIT {
@@ -268,6 +413,9 @@ impl Shell {
             FromPage::Ack => self.in_flight = self.in_flight.saturating_sub(1),
             FromPage::Read { file } => {
                 let (text, error) = match &file {
+                    FileRef::Place { workspace, .. } if self.inside(workspace).is_none() => {
+                        (None, Some("このフォルダは扱えません".to_owned()))
+                    }
                     FileRef::Home(p) if p == "config.json" => {
                         match crate::db::get_setting(&self.home, "config") {
                             Ok(Some(t)) => (Some(t), None),
@@ -292,18 +440,21 @@ impl Shell {
                             Err(e) => (None, Some(e)),
                         }
                     }
-                    FileRef::Home(p) if p == "providers.toml" => {
-                        match crate::db::list_providers(&self.home) {
-                            Ok(map) if !map.is_empty() => (Some(providers_to_toml(&map)), None),
-                            Ok(_) => match files::resolve(&file, &self.home, false)
-                                .and_then(|p| files::read(&p))
-                            {
-                                Ok(t) => (t, None),
-                                Err(e) => (None, Some(e)),
-                            },
+                    // The old tables move into the file first (once).
+                    FileRef::Home(p) if p == log10_host::config::PROVIDERS => {
+                        match log10_host::config::convert_legacy(&self.home).and_then(|_| {
+                            files::resolve(&file, &self.home, false).and_then(|p| files::read(&p))
+                        }) {
+                            Ok(t) => (t, None),
                             Err(e) => (None, Some(e)),
                         }
                     }
+                    FileRef::Place { .. } => match files::resolve(&file, &self.home, false)
+                        .and_then(|p| files::read_view(&p))
+                    {
+                        Ok(t) => (t, None),
+                        Err(e) => (None, Some(e)),
+                    },
                     _ => match files::resolve(&file, &self.home, false)
                         .and_then(|p| files::read(&p))
                     {
@@ -313,57 +464,7 @@ impl Shell {
                 };
                 self.push(ToPage::File { file, text, error });
             }
-            FromPage::Propose { file, text } => match files::resolve(&file, &self.home, true) {
-                Ok(path) => {
-                    // Provider and key settings save immediately to the Rust DB / key store.
-                    match &file {
-                        FileRef::Home(p) if p == "providers.toml" => {
-                            let map = parse_providers_toml(&text);
-                            match crate::db::replace_providers(&self.home, &map) {
-                                Ok(()) => {
-                                    self.push(ToPage::Written { file });
-                                    self.models.send(crate::models::FetchReq::All).ok();
-                                }
-                                Err(reason) => self.push(ToPage::Refused { reason }),
-                            }
-                        }
-                        FileRef::Home(p) if p == "config.json" => {
-                            if serde_json::from_str::<serde_json::Value>(&text).is_err() {
-                                self.push(ToPage::Refused {
-                                    reason: "JSON として読めません".into(),
-                                });
-                            } else {
-                                match crate::db::set_setting(&self.home, "config", &text) {
-                                    Ok(()) => {
-                                        self.push(ToPage::Written { file });
-                                        self.models.send(crate::models::FetchReq::All).ok();
-                                    }
-                                    Err(reason) => self.push(ToPage::Refused { reason }),
-                                }
-                            }
-                        }
-                        FileRef::Home(p) if p.starts_with("keys/") => {
-                            let key_id = p.trim_start_matches("keys/").to_owned();
-                            match files::write(&path, &text) {
-                                Ok(()) => {
-                                    self.push(ToPage::Written { file });
-                                    self.models.send(crate::models::FetchReq::One(key_id)).ok();
-                                }
-                                Err(reason) => self.push(ToPage::Refused { reason }),
-                            }
-                        }
-                        _ => {
-                            let nonce = self.writes.propose(file.clone(), path, text);
-                            self.push(ToPage::Proposed { file, nonce });
-                        }
-                    }
-                }
-                Err(reason) => self.push(ToPage::Refused { reason }),
-            },
-            FromPage::Commit { nonce } => match self.writes.commit(&nonce) {
-                Ok(file) => self.push(ToPage::Written { file }),
-                Err(reason) => self.push(ToPage::Refused { reason }),
-            },
+            FromPage::Propose { file, text } => self.propose(file, text),
             FromPage::WriteGui { text } => {
                 let file = FileRef::Home(GUI_FILE.into());
                 if serde_json::from_str::<serde_json::Value>(&text).is_err() {
@@ -383,7 +484,7 @@ impl Shell {
                 }
             }
             FromPage::ListSessions => {
-                let list = files::sessions(&self.home);
+                let list = self.sessions();
                 self.push(ToPage::Sessions { list });
             }
             FromPage::FetchModels { provider } => {
@@ -391,22 +492,58 @@ impl Shell {
                     Some(p) => crate::models::FetchReq::One(p),
                     None => crate::models::FetchReq::All,
                 };
-                self.models.send(req).ok();
+                self.fetch(req);
             }
-            FromPage::PickFolder { initial } => {
-                if let Some(tx) = self.async_tx.clone() {
-                    std::thread::Builder::new()
-                        .name("log10-folder".into())
-                        .spawn(move || {
-                            let path = files::pick_folder_blocking(initial.as_deref());
-                            tx(ToPage::PickedFolder { path });
-                        })
-                        .ok();
-                }
+            // Without a dialog of its own (the browser-served shell) no OS picker opens: it
+            // would open on the computer serving the page, before whoever sits there.
+            FromPage::PickFolder { .. } if self.writes.confirm.is_none() => {
+                self.push(ToPage::PickedFolder { path: None });
             }
+            FromPage::PickFolder { initial } => self.later(move || ToPage::PickedFolder {
+                path: crate::ext::pick_folder(initial.as_deref()),
+            }),
             FromPage::ListDirs { path } => {
-                let (path, parent, dirs) = files::list_dirs(&path, &self.workspace);
+                let (path, parent, dirs) = files::list_dirs(&path, &self.roots());
                 self.push(ToPage::Dirs { path, parent, dirs });
+            }
+            FromPage::OpenArtifact { workspace, path } => match self.inside(&workspace) {
+                Some(ws) => {
+                    let m = self.artifacts.open(&ws, &path, self.async_tx.clone());
+                    self.push(m);
+                }
+                None => self.push(ToPage::Refused {
+                    reason: "このフォルダは扱えません".into(),
+                }),
+            },
+            // Approving, installing (a picked folder or zip too) and updating are always a
+            // person's: without a dialog, refused before anything runs or any picker opens.
+            FromPage::Ext {
+                op:
+                    log10_ui::msg::ExtOp::Approve { .. }
+                    | log10_ui::msg::ExtOp::Add { .. }
+                    | log10_ui::msg::ExtOp::AddFolder
+                    | log10_ui::msg::ExtOp::AddZip
+                    | log10_ui::msg::ExtOp::Update { .. },
+            } if self.writes.confirm.is_none() => self.push(ToPage::Refused {
+                reason: NO_DIALOG.into(),
+            }),
+            FromPage::Ext { op } => {
+                let home = self.home.clone();
+                let confirm = self.writes.confirm.clone();
+                // Off the page's thread: the list is a child process, the question a dialog.
+                self.later(move || match crate::ext::question(&home, &op) {
+                    Ok(None) => crate::ext::run(&home, &op, false),
+                    Ok(Some(q)) => match confirm {
+                        Some(ok) if ok(&q) => crate::ext::run(&home, &op, true),
+                        Some(_) => ToPage::Refused {
+                            reason: "取り消しました".into(),
+                        },
+                        None => ToPage::Refused {
+                            reason: NO_DIALOG.into(),
+                        },
+                    },
+                    Err(reason) => ToPage::Refused { reason },
+                });
             }
         }
     }
@@ -419,6 +556,25 @@ impl Shell {
                 }
                 self.link = link.clone();
                 self.push(ToPage::Link { link });
+            }
+            // The Host's answer to a library this shell asked for: for the thread that waits.
+            Out::Event(ev)
+                if matches!(&*ev, log10_proto::Event::Reply { id, result }
+                    if self.artifacts.answer(*id, result)) => {}
+            Out::Event(ev) if matches!(*ev, log10_proto::Event::Models { .. }) => {
+                if let log10_proto::Event::Models {
+                    provider,
+                    models,
+                    error,
+                } = *ev
+                {
+                    let quiet = self.quiet.remove(&provider);
+                    if let Some(m) =
+                        crate::models::answer(&self.home, provider, models, error, quiet)
+                    {
+                        self.push(m);
+                    }
+                }
             }
             Out::Event(ev) => {
                 let n = &mut self.nonces;
@@ -457,7 +613,6 @@ mod tests {
 
     fn shell() -> (Shell, tokio::sync::mpsc::UnboundedReceiver<String>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let (models, _models_rx) = tokio::sync::mpsc::unbounded_channel();
         let s = Shell {
             queue: VecDeque::new(),
             in_flight: 0,
@@ -467,7 +622,7 @@ mod tests {
             nonces: 0,
             answers: 0,
             host: tx,
-            models,
+            quiet: Default::default(),
             async_tx: None,
             gui: GuiState::default(),
             state_path: std::env::temp_dir().join("log10-gui-window-test.json"),
@@ -475,8 +630,212 @@ mod tests {
             home: std::env::temp_dir(),
             writes: Writes::default(),
             alert: false,
+            artifacts: crate::artifacts::Artifacts::source_only(std::env::temp_dir()),
         };
         (s, rx)
+    }
+
+    type Page = std::sync::mpsc::Receiver<ToPage>;
+
+    /// A shell on a home of its own whose dialog answers `yes` (`None`: the browser-served
+    /// shell, no dialog), and what its threads send the page.
+    fn on_home(
+        name: &str,
+        yes: Option<bool>,
+    ) -> (
+        Shell,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        Page,
+        PathBuf,
+    ) {
+        let (mut s, rx) = shell();
+        let home = std::env::temp_dir().join(format!("log10-shell-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+        let (tx, page) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        s.async_tx = Some(Arc::new(move |m| {
+            if let Ok(t) = tx.lock() {
+                t.send(m).ok();
+            }
+        }));
+        s.writes = Writes {
+            confirm: yes.map(|y| Arc::new(move |_: &str| y) as crate::ext::Confirm),
+        };
+        s.home = home.clone();
+        s.workspace = home.join("ws").to_string_lossy().into_owned();
+        s.state_path = home.join("gui-state.json");
+        (s, rx, page, home)
+    }
+
+    fn wait(page: &Page) -> Option<ToPage> {
+        page.recv_timeout(std::time::Duration::from_secs(10)).ok()
+    }
+
+    const RULES: &str = r#"{"t":"propose","file":{"home":"settings.json"},"text":"{\"rules\":[{\"tool\":\"*\",\"value\":\"allow\"}]}"}"#;
+
+    #[test]
+    fn page_messages_alone_cannot_add_rules_keys_or_approve() {
+        let now = Instant::now();
+        // The browser-served shell has no dialog: refused, nothing written or sent.
+        let (mut s, mut rx, _page, home) = on_home("web", None);
+        s.page(RULES, now);
+        assert!(matches!(s.queue.pop_back(), Some(ToPage::Refused { .. })));
+        assert!(!home.join("settings.json").exists());
+        s.page(
+            r#"{"t":"propose","file":{"home":"keys/openai"},"text":"sk-x"}"#,
+            now,
+        );
+        s.page(
+            r#"{"t":"command","id":3,"cmd":{"set_secret":{"provider":"openai","value":"sk-x"}}}"#,
+            now,
+        );
+        assert!(rx.try_recv().is_err(), "no key reached the Host");
+        s.page(
+            r#"{"t":"ext","op":{"op":"approve","id":"a","hash":"b3:00"}}"#,
+            now,
+        );
+        assert!(matches!(s.queue.pop_back(), Some(ToPage::Refused { .. })));
+        // No OS picker opens on the serving computer: refused, or nothing picked.
+        for op in ["add_folder", "add_zip"] {
+            s.page(&format!(r#"{{"t":"ext","op":{{"op":"{op}"}}}}"#), now);
+            assert!(
+                matches!(s.queue.pop_back(), Some(ToPage::Refused { .. })),
+                "{op}"
+            );
+        }
+        s.page(r#"{"t":"pick_folder"}"#, now);
+        assert!(matches!(
+            s.queue.pop_back(),
+            Some(ToPage::PickedFolder { path: None })
+        ));
+        std::fs::remove_dir_all(&home).ok();
+        // The desktop: the person's "no" writes nothing, "yes" writes.
+        let (mut s, _rx, page, home) = on_home("no", Some(false));
+        s.page(RULES, now);
+        assert!(matches!(wait(&page), Some(ToPage::Refused { .. })));
+        assert!(!home.join("settings.json").exists());
+        std::fs::remove_dir_all(&home).ok();
+        let (mut s, _rx, page, home) = on_home("yes", Some(true));
+        s.page(RULES, now);
+        assert!(matches!(wait(&page), Some(ToPage::Written { .. })));
+        assert!(home.join("settings.json").exists());
+        // Instructions are the person's own text: written without a dialog.
+        s.page(
+            r#"{"t":"propose","file":{"home":"AGENTS.md"},"text":"be brief"}"#,
+            now,
+        );
+        assert!(matches!(s.queue.pop_back(), Some(ToPage::Written { .. })));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn allowing_an_mcp_server_needs_the_dialog() {
+        use log10_proto::{
+            CardView, Class, Event, InstanceKey, InstanceView, Labels, RequestId, ScopeKey, Seq,
+            SessionId, State, Target, Topic, Touch,
+        };
+        let now = Instant::now();
+        let (mut s, mut rx, _page, home) = on_home("mcp", None);
+        let target = Target("svc:mcp-approve/fs|/bin/fs|abcd".into());
+        let card = CardView {
+            request: RequestId("r".into()),
+            root: SessionId("s".into()),
+            scope: ScopeKey {
+                tool: "mcp-approve".into(),
+                target: target.clone(),
+                class: Class::Commit,
+            },
+            labels: Labels::default(),
+            instances: vec![InstanceView {
+                key: InstanceKey("k".into()),
+                touch: Touch {
+                    target,
+                    class: Class::Commit,
+                },
+                details: vec![],
+                more: 0,
+                count: 1,
+                scopes: vec![log10_proto::Scope::Once],
+                roles: vec![],
+                human: true,
+            }],
+            kind: Default::default(),
+        };
+        s.host_event(
+            Out::Event(Box::new(Event::Snapshot {
+                topic: Topic::Attention,
+                seq: Seq(1),
+                state: State::Attention(vec![card]),
+            })),
+            now,
+        );
+        let nonce = s
+            .queue
+            .iter()
+            .find_map(|m| match m {
+                ToPage::Card { nonce, .. } => Some(nonce.clone()),
+                _ => None,
+            })
+            .unwrap();
+        s.page(
+            &format!(r#"{{"t":"answer","nonce":"{nonce}","choice":"allow","scope":"once"}}"#),
+            now,
+        );
+        let sent: Envelope = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(
+                sent.cmd,
+                Command::Answer {
+                    choice: Choice::Deny,
+                    ..
+                }
+            ),
+            "the page's allow became a deny"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn the_page_reads_only_inside_workspaces_and_picked_folders() {
+        let now = Instant::now();
+        let (mut s, _rx, _page, home) = on_home("roots", None);
+        std::fs::write(home.join("ws/a.txt"), "in").unwrap();
+        std::fs::create_dir_all(home.join("out")).unwrap();
+        std::fs::write(home.join("out/b.txt"), "out").unwrap();
+        let read = |s: &mut Shell, ws: &std::path::Path, p: &str| {
+            let m = FromPage::Read {
+                file: FileRef::Place {
+                    workspace: ws.to_string_lossy().into_owned(),
+                    path: p.into(),
+                },
+            };
+            s.page(&serde_json::to_string(&m).unwrap(), now);
+            match s.queue.pop_back() {
+                Some(ToPage::File { text, .. }) => text,
+                _ => None,
+            }
+        };
+        assert_eq!(
+            read(&mut s, &home.join("ws"), "a.txt").as_deref(),
+            Some("in")
+        );
+        assert_eq!(read(&mut s, &home.join("out"), "b.txt"), None);
+        // A folder the person picked in the OS dialog opens from then on.
+        s.push(ToPage::PickedFolder {
+            path: Some(home.join("out").to_string_lossy().into_owned()),
+        });
+        assert_eq!(
+            read(&mut s, &home.join("out"), "b.txt").as_deref(),
+            Some("out")
+        );
+        // A picture opens as data for the viewer.
+        std::fs::write(home.join("ws/p.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        assert!(
+            read(&mut s, &home.join("ws"), "p.png")
+                .is_some_and(|t| t.starts_with("data:image/png;base64,"))
+        );
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]

@@ -36,8 +36,9 @@ LOG10_API_KEY_ENV (name of the variable holding the key), LOG10_EFFORT (reasonin
 e.g. low|medium|high; unset = provider default)\n\n\
 HOME: --home DIR, else %LOCALAPPDATA%\\log10 (Windows) or $XDG_DATA_HOME/log10. It holds\n  \
 config.json (provider, base_url, model, api_key_env or key, effort; ENV above overrides it),\n  \
-settings.json (rules and the exec cap), keys/<id> (owner-only API key files), store/ (the\n  \
-session logs) and host.json (the resident host's discovery). Keys are never printed or logged.\n";
+settings.json (rules and the exec cap), store/ (the\n  \
+session logs) and host.json (the resident host's discovery). API keys are kept in the OS secret store, never in\n  \
+HOME, and are never printed or logged.\n";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Exec {

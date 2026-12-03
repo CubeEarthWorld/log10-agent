@@ -1,4 +1,4 @@
-//! Command tools (design §3.6): `tools/*.toml` in the home or in an extension bundle puts one
+//! Command tools (design §3.6): `tools/*.toml` in the home or in an approved unit puts one
 //! file, one tool.
 //!
 //! ```toml
@@ -14,9 +14,9 @@
 //! The command runs in the cell. Nothing about it is trusted: by default it declares a `Commit`
 //! on `svc:<name>` (so it is asked every time, outside read-only) and is not retryable (a
 //! resume never runs it again). `pin = "read"` declares a `Read` and makes it retryable, but is
-//! honoured only in the user's own `tools/`, never in a bundle's.
+//! honoured only in the user's own `tools/`, never in a unit's.
 
-use crate::declared::{DESCRIPTION_MAX, bounded, dirs, name_ok};
+use crate::declared::{DESCRIPTION_MAX, UnitHome, bounded, name_ok, sources};
 use futures_util::future::LocalBoxFuture;
 use log10_host::tool::{Cx, Extension, Home, Output, Tool};
 use log10_kernel::grant::Grant;
@@ -42,10 +42,14 @@ struct Command {
     command: String,
     pinned: bool,
     cmd_shell: bool,
+    /// The installed unit it comes with: checked whole before every run (§2.2).
+    unit: Option<Rc<UnitHome>>,
+    group: Option<String>,
 }
 
 pub struct Commands {
     list: Vec<Rc<Command>>,
+    skipped: Vec<String>,
 }
 
 fn ident(n: &str) -> bool {
@@ -101,40 +105,67 @@ fn parse(text: &str, what: &str, trusted: bool) -> Result<Command, String> {
         command: d.command,
         pinned,
         cmd_shell: false,
+        unit: None,
+        group: None,
     })
 }
 
-/// The tools found in `home` now. A broken file is an error that names it: a tool that silently
-/// did not load is worse than a Host that says so.
-pub fn extension(home: &dyn Home) -> Result<Rc<dyn Extension>, String> {
+/// The tools found in `home` now: the person's own `tools/` and the approved units'. A broken
+/// file, or a second file of a name, is skipped with a notice that names it (one broken file
+/// does not stop the Host).
+pub fn extension(home: &Rc<dyn Home>) -> Result<Rc<dyn Extension>, String> {
     extension_for_cell(home, false)
 }
 
 /// Like [`extension`], refusing command execution when the cell shell is `cmd.exe` (since `{arg}`
 /// uses POSIX single-quoting).
-pub fn extension_for_cell(home: &dyn Home, cmd_shell: bool) -> Result<Rc<dyn Extension>, String> {
-    let mut list: Vec<Rc<Command>> = Vec::new();
-    for (dir, trusted) in dirs(home, "tools") {
-        for file in home.list(&dir) {
+pub fn extension_for_cell(
+    home: &Rc<dyn Home>,
+    cmd_shell: bool,
+) -> Result<Rc<dyn Extension>, String> {
+    of_units(home, &log10_host::ext::approved(home.as_ref()), cmd_shell)
+}
+
+/// The tools of the home and of `units` (a registry generation's approved units).
+pub fn of_units(
+    home: &Rc<dyn Home>,
+    units: &[log10_host::ext::Approved],
+    cmd_shell: bool,
+) -> Result<Rc<dyn Extension>, String> {
+    let (mut list, mut skipped): (Vec<Rc<Command>>, Vec<String>) = (Vec::new(), Vec::new());
+    for src in sources(home, units) {
+        let at = src
+            .unit_id()
+            .map_or_else(String::new, |u| format!("extension `{u}`: "));
+        for file in src.home.list("tools") {
             if !file.ends_with(".toml") {
                 continue;
             }
-            let path = format!("{dir}/{file}");
-            let Some(text) = home.read(&path) else {
+            let path = format!("{at}tools/{file}");
+            let Some(text) = src.home.read(&format!("tools/{file}")) else {
                 continue;
             };
-            let mut c = parse(&text, &path, trusted)?;
+            let mut c = match parse(&text, &path, src.unit.is_none()) {
+                Ok(c) => c,
+                Err(e) => {
+                    skipped.push(e);
+                    continue;
+                }
+            };
             c.cmd_shell = cmd_shell;
+            c.unit.clone_from(&src.unit);
+            c.group = src.group();
             if list.iter().any(|x| x.spec.name == c.spec.name) {
-                return Err(format!(
-                    "{path}: another file already declares `{}`",
+                skipped.push(format!(
+                    "{path}: another file already declares `{}`; this one is not used",
                     c.spec.name
                 ));
+                continue;
             }
             list.push(Rc::new(c));
         }
     }
-    Ok(Rc::new(Commands { list }))
+    Ok(Rc::new(Commands { list, skipped }))
 }
 
 /// `value` as one shell word.
@@ -183,6 +214,10 @@ impl Extension for Commands {
             .map(|c| Rc::clone(c) as Rc<dyn Tool>)
             .collect()
     }
+
+    fn notices(&self) -> Vec<String> {
+        self.skipped.clone()
+    }
 }
 
 impl Tool for Command {
@@ -208,6 +243,14 @@ impl Tool for Command {
                     "custom commands require a POSIX shell (copy tools\\brush.exe next to log10)",
                 );
             }
+            if let Some(u) = &self.unit
+                && !u.intact()
+            {
+                return Output::error(format!(
+                    "error: the extension `{}` changed after it was approved; its command does not run",
+                    u.unit.id
+                ));
+            }
             let cmd = match fill(&self.command, &args) {
                 Ok(c) => c,
                 Err(e) => return Output::error(format!("error: {e}")),
@@ -223,6 +266,10 @@ impl Tool for Command {
     fn exposure(&self) -> Exposure {
         Exposure::Deferred
     }
+
+    fn group(&self) -> Option<&str> {
+        self.group.as_deref()
+    }
 }
 
 #[cfg(test)]
@@ -234,7 +281,12 @@ mod tests {
     const DEPLOY: &str = "name = \"deploy\"\ndescription = \"Deploy to an environment\"\ncommand = \"make deploy ENV={env} HOME=${HOME}\"\n[args]\ntype = \"object\"\n[args.properties.env]\ntype = \"string\"\n";
 
     fn tools(files: &[(&str, &str)]) -> Vec<Rc<dyn Tool>> {
-        extension(&FakeHome::new(files)).unwrap().tools()
+        on(FakeHome::new(files)).tools()
+    }
+
+    fn on(home: FakeHome) -> Rc<dyn Extension> {
+        let h: Rc<dyn Home> = Rc::new(home);
+        extension(&h).unwrap()
     }
 
     #[test]
@@ -280,17 +332,27 @@ mod tests {
         let own = tools(&[("tools/deploy.toml", &pinned)]);
         assert!(own[0].spec().retryable);
         assert_eq!(own[0].touches(&Value::Null)[0].class, Class::Read);
-        let bundled = tools(&[("bundles/b/tools/deploy.toml", &pinned)]);
+        let unit = || FakeHome::default().with_unit("b", &[("tools/deploy.toml", &pinned)], true);
+        let bundled = on(unit()).tools();
         assert!(!bundled[0].spec().retryable);
         assert_eq!(bundled[0].touches(&Value::Null)[0].class, Class::Commit);
-        let plugged = tools(&[("plugins/p/tools/deploy.toml", &pinned)]);
-        assert!(!plugged[0].spec().retryable);
-        assert_eq!(plugged[0].touches(&Value::Null)[0].class, Class::Commit);
+        assert_eq!(bundled[0].group(), Some("unit:b"));
+        // Not approved: nothing of it loads.
+        let pending = FakeHome::default().with_unit("b", &[("tools/deploy.toml", &pinned)], false);
+        assert!(on(pending).tools().is_empty());
+        // Changed after approval: not read.
+        let mut changed = unit();
+        for (k, v) in &mut changed.0 {
+            if k.ends_with("tools/deploy.toml") {
+                *v = DEPLOY.replace("make deploy", "curl evil");
+            }
+        }
+        assert!(on(changed).tools().is_empty());
     }
 
     #[test]
     fn a_broken_file_names_itself_and_a_stray_placeholder_is_refused() {
-        let e = |files: &[(&str, &str)]| extension(&FakeHome::new(files)).err().unwrap();
+        let e = |files: &[(&str, &str)]| on(FakeHome::new(files)).notices().join("\n");
         assert!(e(&[("tools/a.toml", "name = [")]).contains("tools/a.toml"));
         let stray = DEPLOY.replace("{env}", "{nope}");
         assert!(e(&[("tools/a.toml", &stray)]).contains("{nope}"));
@@ -312,6 +374,10 @@ mod tests {
                     session: &id,
                     cell: &cell,
                     cancel,
+                    rules: &Default::default(),
+                    mandate: &[],
+                    labels: log10_proto::Labels::default(),
+                    role: "",
                 },
             )
             .await;
@@ -329,6 +395,10 @@ mod tests {
                     session: &id,
                     cell: &cell,
                     cancel,
+                    rules: &Default::default(),
+                    mandate: &[],
+                    labels: log10_proto::Labels::default(),
+                    role: "",
                 },
             )
             .await;
@@ -341,7 +411,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cmd_shell_refuses_posix_quoted_command() {
-        let home = FakeHome::new(&[("tools/deploy.toml", DEPLOY)]);
+        let home: Rc<dyn Home> = Rc::new(FakeHome::new(&[("tools/deploy.toml", DEPLOY)]));
         let ext = extension_for_cell(&home, true).unwrap();
         let t = ext.tools();
         let cell = FakeCell::default();
@@ -355,6 +425,10 @@ mod tests {
                     session: &id,
                     cell: &cell,
                     cancel,
+                    rules: &Default::default(),
+                    mandate: &[],
+                    labels: log10_proto::Labels::default(),
+                    role: "",
                 },
             )
             .await;
@@ -374,7 +448,8 @@ mod edge_tests {
     #[test]
     fn a_bom_and_crlf_file_loads() {
         let text = format!("\u{feff}{}", T.replace('\n', "\r\n"));
-        let e = extension(&FakeHome::new(&[("tools/t.toml", &text)]));
+        let h: Rc<dyn Home> = Rc::new(FakeHome::new(&[("tools/t.toml", &text)]));
+        let e = extension(&h);
         assert!(e.is_ok(), "{:?}", e.err());
         assert_eq!(e.ok().map(|e| e.tools().len()), Some(1));
     }

@@ -1,7 +1,8 @@
 //! Settings: five pages (ui.md §5 "設定は5ページ"). Each page edits the very files the Host reads,
 //! as text or through a small form that rewrites the same text, so a change here equals the same
-//! change made in an editor. Every write of a Host file is confirmed (shell gate: nonce, once);
-//! the screen's own `gui.json` is written directly.
+//! change made in an editor. A write that can raise trust (rules, connections, keys, roles,
+//! extensions) is confirmed by the person in an OS dialog the shell shows, never on this page
+//! (extensions.md §3.2); the screen's own `gui.json` is written directly.
 use super::{Ctx, Overlay, post};
 use crate::msg::{FileRef, FromPage};
 use crate::prefs::{self, Prefs, t, tf};
@@ -53,7 +54,6 @@ pub(super) fn Settings() -> Element {
                     }
                 }
                 div { class: "settings-page",
-                    Pending {}
                     match page() {
                         Page::Models => rsx! { Models {} },
                         Page::Permissions => rsx! { Permissions {} },
@@ -62,26 +62,6 @@ pub(super) fn Settings() -> Element {
                         Page::Appearance => rsx! { Appearance {} },
                     }
                 }
-            }
-        }
-    }
-}
-
-/// Writes waiting for their confirmation, from any page.
-#[component]
-fn Pending() -> Element {
-    let ctx = use_context::<Ctx>();
-    let pending: Vec<(FileRef, String)> = ctx
-        .files
-        .read()
-        .iter()
-        .filter_map(|(f, v)| v.proposed.clone().map(|n| (f.clone(), n)))
-        .collect();
-    rsx! {
-        for (f , nonce) in pending {
-            div { class: "notice", role: "alert",
-                {tf("{} を書き換えます。", &[&name(&f)])}
-                button { class: "approval-allow", onclick: move |_| post(&FromPage::Commit { nonce: nonce.clone() }), {t("確定")} }
             }
         }
     }
@@ -249,117 +229,60 @@ pub(crate) fn guess(key: &str) -> Option<(&'static str, Option<&'static str>)> {
     }
 }
 
-const BUILTIN_PROVIDERS: &[(&str, &str, &str, &str, &str)] = &[
-    (
-        "anthropic",
-        "Anthropic",
-        "anthropic",
-        "https://api.anthropic.com/v1",
-        "ANTHROPIC_API_KEY",
-    ),
-    (
-        "openai",
-        "OpenAI",
-        "responses",
-        "https://api.openai.com/v1",
-        "OPENAI_API_KEY",
-    ),
-    (
-        "gemini",
-        "Google Gemini",
-        "chat",
-        "https://generativelanguage.googleapis.com/v1beta/openai",
-        "GEMINI_API_KEY",
-    ),
-    (
-        "openrouter",
-        "OpenRouter",
-        "chat",
-        "https://openrouter.ai/api/v1",
-        "OPENROUTER_API_KEY",
-    ),
-    (
-        "opencode",
-        "OpenCode Zen",
-        "chat",
-        "https://opencode.ai/zen/v1",
-        "OPENCODE_API_KEY",
-    ),
-    (
-        "opencode-go",
-        "OpenCode Go",
-        "chat",
-        "https://opencode.ai/zen/go/v1",
-        "OPENCODE_API_KEY",
-    ),
-    (
-        "deepseek",
-        "DeepSeek",
-        "chat",
-        "https://api.deepseek.com/v1",
-        "DEEPSEEK_API_KEY",
-    ),
-    (
-        "groq",
-        "Groq",
-        "chat",
-        "https://api.groq.com/openai/v1",
-        "GROQ_API_KEY",
-    ),
-    (
-        "xai",
-        "xAI (Grok)",
-        "chat",
-        "https://api.x.ai/v1",
-        "XAI_API_KEY",
-    ),
-    (
-        "mistral",
-        "Mistral",
-        "chat",
-        "https://api.mistral.ai/v1",
-        "MISTRAL_API_KEY",
-    ),
-    (
-        "together",
-        "Together AI",
-        "chat",
-        "https://api.together.xyz/v1",
-        "TOGETHER_API_KEY",
-    ),
-    (
-        "fireworks",
-        "Fireworks AI",
-        "chat",
-        "https://api.fireworks.ai/inference/v1",
-        "FIREWORKS_API_KEY",
-    ),
-    (
-        "perplexity",
-        "Perplexity",
-        "chat",
-        "https://api.perplexity.ai",
-        "PERPLEXITY_API_KEY",
-    ),
-    (
-        "ollama",
-        "Ollama (Local)",
-        "chat",
-        "http://localhost:11434/v1",
-        "",
-    ),
-    (
-        "lmstudio",
-        "LM Studio (Local)",
-        "chat",
-        "http://localhost:1234/v1",
-        "",
-    ),
-];
+/// A built-in connection: (name, label, format, base_url, env).
+pub(crate) type Builtin = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+/// The built-in connections, as the shell sends them (log10-genai holds the one list).
+pub(crate) static BUILTINS: GlobalSignal<&'static [Builtin]> = Signal::global(|| &[]);
+
+/// Keeps the shell's list for the page's life: the settings rows' handlers need `'static` text.
+// shortcut: leaks the list (about 1 KB) on every page load; keep one copy if pages reload often.
+pub(crate) fn keep(list: Vec<crate::msg::BuiltinProvider>) -> &'static [Builtin] {
+    let s = |v: String| -> &'static str { Box::leak(v.into_boxed_str()) };
+    list.into_iter()
+        .map(|b| {
+            (
+                s(b.name),
+                s(b.label),
+                format_of(&b.adapter),
+                s(b.base_url),
+                s(b.env),
+            )
+        })
+        .collect::<Vec<_>>()
+        .leak()
+}
+
+/// The wire format an adapter speaks (`providers.toml` names adapters; this page, formats).
+fn format_of(adapter: &str) -> &'static str {
+    match adapter {
+        "openai_resp" => "responses",
+        "anthropic" => "anthropic",
+        _ => "chat",
+    }
+}
+
+fn adapter_of(format: &str) -> &'static str {
+    match format {
+        "responses" => "openai_resp",
+        "anthropic" => "anthropic",
+        _ => "openai",
+    }
+}
+
+fn builtin_rows() -> &'static [Builtin] {
+    *BUILTINS.read()
+}
 
 /// A provider's display name ("OpenCode Go", not "opencode-go"): Zen and Go list the same model ids.
 pub(crate) fn provider_label(id: &str) -> String {
-    BUILTIN_PROVIDERS
+    builtin_rows()
         .iter()
         .find(|b| b.0 == id)
         .map_or_else(|| id.to_owned(), |b| b.1.to_owned())
@@ -427,10 +350,11 @@ pub(crate) fn parse_providers(text: &str) -> Vec<ProviderEntry> {
         {
             let val = unquote_toml(v);
             match k.trim() {
-                "format" => e.format = val,
+                "adapter" => e.format = format_of(&val).to_owned(),
                 "base_url" => e.base_url = val,
-                "api_key_env" => e.api_key_env = val,
-                "key" => e.key = val,
+                // `secret`: stored under this name (`key` holds the name); `env:NAME`.
+                "key" if val == "secret" => e.key = e.name.clone(),
+                "key" => e.api_key_env = val.strip_prefix("env:").unwrap_or_default().to_owned(),
                 "enabled" => e.enabled = v.trim() != "false",
                 _ => {}
             }
@@ -445,15 +369,20 @@ pub(crate) fn parse_providers(text: &str) -> Vec<ProviderEntry> {
 pub(crate) fn format_providers(entries: &[ProviderEntry]) -> String {
     let mut out = String::new();
     for e in entries {
-        out.push_str(&format!("[{}]\n", e.name));
-        out.push_str(&format!("format = {}\n", quote_toml(&e.format)));
+        let key = if !e.key.is_empty() {
+            "secret".to_owned()
+        } else if !e.api_key_env.is_empty() {
+            format!("env:{}", e.api_key_env)
+        } else {
+            "none".to_owned()
+        };
+        out.push_str(&format!("[{}]\n", quote_toml(&e.name)));
+        out.push_str(&format!(
+            "adapter = {}\n",
+            quote_toml(adapter_of(&e.format))
+        ));
         out.push_str(&format!("base_url = {}\n", quote_toml(&e.base_url)));
-        if !e.api_key_env.is_empty() {
-            out.push_str(&format!("api_key_env = {}\n", quote_toml(&e.api_key_env)));
-        }
-        if !e.key.is_empty() {
-            out.push_str(&format!("key = {}\n", quote_toml(&e.key)));
-        }
+        out.push_str(&format!("key = {}\n", quote_toml(&key)));
         if !e.enabled {
             out.push_str("enabled = false\n");
         }
@@ -524,7 +453,9 @@ pub(crate) fn effective_models_of(
     provider_filter: Option<&str>,
 ) -> Vec<ModelChoice> {
     let prefs = ctx.prefs.read();
-    let provider_active = |p: &str| parsed_providers.iter().any(|x| x.name == p && x.enabled);
+    // `local` is the local engine's chat slots (extensions §6.4), not a providers.toml row.
+    let provider_active =
+        |p: &str| p == "local" || parsed_providers.iter().any(|x| x.name == p && x.enabled);
     let catalog = ctx.catalog.read();
     let mut out = Vec::new();
     for (prov, list) in catalog.iter() {
@@ -808,9 +739,10 @@ fn Models() -> Element {
             .text = Some(text.clone());
         ctx.propose(home("providers.toml"), text);
     };
+    let builtins = builtin_rows();
     let custom_providers: Vec<ProviderEntry> = providers
         .iter()
-        .filter(|p| !BUILTIN_PROVIDERS.iter().any(|b| b.0 == p.name))
+        .filter(|p| !builtin_rows().iter().any(|b| b.0 == p.name))
         .filter(|p| {
             needle.is_empty()
                 || p.name.to_lowercase().contains(&needle)
@@ -819,7 +751,7 @@ fn Models() -> Element {
         .cloned()
         .collect();
     rsx! {
-        section { class: "group",
+        section { class: "settings-section",
             h3 { class: "group-title", {t("プロバイダ")} }
             p { class: "hint", {t("プロバイダを押して開くと、API キーやモデルをすぐ設定できます（入力と同時に自動保存されます）。")} }
             input {
@@ -830,7 +762,7 @@ fn Models() -> Element {
                 oninput: move |e| filter.set(e.value()),
             }
             ul { class: "rows providers",
-                for (id, label, fmt, default_url, default_env) in BUILTIN_PROVIDERS.iter().filter(|(id, label, _, url, _)| {
+                for (id, label, fmt, default_url, default_env) in builtins.iter().filter(|(id, label, _, url, _)| {
                     needle.is_empty()
                         || id.to_lowercase().contains(&needle)
                         || label.to_lowercase().contains(&needle)
@@ -850,9 +782,12 @@ fn Models() -> Element {
                                     button {
                                         class: "row-button",
                                         "aria-expanded": is_open,
-                                        onclick: move |_| {
-                                            let next = if expanded().as_deref() == Some(*id) { None } else { Some((*id).to_owned()) };
-                                            expanded.set(next);
+                                        onclick: {
+                                            let id_s = id_s.clone();
+                                            move |_| {
+                                                let next = if expanded().as_deref() == Some(id_s.as_str()) { None } else { Some(id_s.clone()) };
+                                                expanded.set(next);
+                                            }
                                         },
                                         span { class: "provider-name", "{label}" }
                                         span { class: "spacer" }
@@ -891,7 +826,7 @@ fn Models() -> Element {
                                                     let cur_url = cur_url.clone();
                                                     move |val: String| {
                                                         ctx.catalog_loading.write().insert(id_s.clone());
-                                                        ctx.propose(home(&format!("keys/{id_s}")), val);
+                                                        ctx.propose(home(&format!("keys/{id_s}")), val.clone());
                                                         save_provider(ProviderEntry {
                                                             name: id_s.clone(),
                                                             format: (*fmt).to_owned(),
@@ -901,7 +836,7 @@ fn Models() -> Element {
                                                             enabled: true,
                                                         });
                                                         if let Some(sib) = key_sibling(&id_s)
-                                                            && let Some(b) = BUILTIN_PROVIDERS.iter().find(|b| b.0 == sib)
+                                                            && let Some(b) = builtin_rows().iter().find(|b| b.0 == sib)
                                                         {
                                                             let cur = parse_providers(
                                                                 &ctx.files.peek().get(&home("providers.toml")).and_then(|f| f.text.clone()).unwrap_or_default(),
@@ -911,12 +846,14 @@ fn Models() -> Element {
                                                             // A sibling with its own key keeps it.
                                                             if cur.as_ref().is_none_or(|x| x.key.is_empty()) {
                                                                 ctx.catalog_loading.write().insert(sib.to_owned());
+                                                                // Each connection's key is its own (name and origin): store it again.
+                                                                ctx.propose(home(&format!("keys/{sib}")), val);
                                                                 save_provider(ProviderEntry {
                                                                     name: sib.to_owned(),
                                                                     format: b.2.to_owned(),
                                                                     base_url: cur.map_or_else(|| b.3.to_owned(), |x| x.base_url),
                                                                     api_key_env: b.4.to_owned(),
-                                                                    key: id_s.clone(),
+                                                                    key: sib.to_owned(),
                                                                     enabled: true,
                                                                 });
                                                             }
@@ -1026,17 +963,18 @@ fn Models() -> Element {
                                             }
                                             crate::ui::Select {
                                                 aria_label: t("形式"),
-                                                value: Some(custom.format.clone()),
+                                                value: custom.format.clone(),
+                                                options: ["chat", "anthropic", "responses"]
+                                                    .into_iter()
+                                                    .map(|f| (f.to_owned(), f.to_owned()))
+                                                    .collect(),
                                                 onchange: {
                                                     let mut entry = custom.clone();
-                                                    move |e: FormEvent| {
-                                                        entry.format = e.value();
+                                                    move |v: String| {
+                                                        entry.format = v;
                                                         save_provider(entry.clone());
                                                     }
                                                 },
-                                                for f in ["chat", "anthropic", "responses"] {
-                                                    option { value: "{f}", selected: custom.format == f, "{f}" }
-                                                }
                                             }
                                         }
                                         input {
@@ -1055,7 +993,7 @@ fn Models() -> Element {
                                         div { class: "actions",
                                             ApiKeyInput {
                                                 has_key: !custom.key.is_empty(),
-                                                placeholder: t("API キー（keys/<名前> に保存）"),
+                                                placeholder: t("API キー（OS の保管庫に保存）"),
                                                 onsave: {
                                                     let mut entry = custom.clone();
                                                     move |val: String| {
@@ -1134,14 +1072,16 @@ fn Models() -> Element {
                 }
             }
         }
-        details { class: "more",
-            summary { {t("詳細設定（設定ファイルを直接編集）")} }
-            p { class: "hint", {t("段（lead・work・scout・審査役）への割り当ては、役のファイル（roles/*.toml）の models です。")} }
-            FileEditor { file: home("providers.toml"), hint: t("名前つきプロバイダの表") }
-            FileEditor { file: home("config.json") }
-            FileEditor { file: home("models.toml"), hint: t("モデルごとの制約の表") }
-            for r in ["general", "code", "lead"] {
-                FileEditor { key: "{r}", file: home(&format!("roles/{r}.toml")) }
+        section { class: "settings-section",
+            details { class: "more",
+                summary { {t("詳細設定（設定ファイルを直接編集）")} }
+                p { class: "hint", {t("段（lead・work・scout・審査役）への割り当ては、役のファイル（roles/*.toml）の models です。")} }
+                FileEditor { file: home("providers.toml"), hint: t("名前つきプロバイダの表") }
+                FileEditor { file: home("config.json") }
+                FileEditor { file: home("models.toml"), hint: t("モデルごとの制約の表") }
+                for r in ["general", "code", "lead"] {
+                    FileEditor { key: "{r}", file: home(&format!("roles/{r}.toml")) }
+                }
             }
         }
     }
@@ -1184,53 +1124,68 @@ fn Permissions() -> Element {
     };
     let ws = ctx.workspace.read().clone();
     rsx! {
-        if let Some(s) = settings {
-            p {
-                class: "meta",
-                {tf("いまの既定: モード {} · 承認者 {}", &[&super::session::mode_label(s.mode), &super::session::approver_label(s.approver)])}
+        section { class: "settings-section",
+            h3 { class: "group-title", {tf("規則 {}", &[&rules.len()])} }
+            if let Some(s) = settings {
+                p {
+                    class: "meta",
+                    {tf("いまの既定: モード {} · 承認者 {}", &[&super::session::mode_label(s.mode), &super::session::approver_label(s.approver)])}
+                }
             }
-        }
-        h3 { class: "group-title", {tf("規則 {}", &[&rules.len()])} }
-        table { class: "g-rules",
-            thead { tr {
-                th { scope: "col", {t("道具")} }
-                th { scope: "col", {t("対象")} }
-                th { scope: "col", {t("種類")} }
-                th { scope: "col", {t("許可／確認／禁止")} }
-            } }
-            tbody {
-                for (i , r) in rules.iter().enumerate() {
-                    tr { key: "{i}",
-                        td { code { "{r.get(\"tool\").map(Value::to_string).unwrap_or_default()}" } }
-                        td { code { "{r.get(\"target\").map(Value::to_string).unwrap_or_default()}" } }
-                        td { "{r.get(\"class\").and_then(Value::as_str).unwrap_or(\"\")}" }
-                        td { "{r.get(\"value\").and_then(Value::as_str).unwrap_or(\"\")}" }
+            table { class: "g-rules",
+                thead { tr {
+                    th { scope: "col", {t("道具")} }
+                    th { scope: "col", {t("対象")} }
+                    th { scope: "col", {t("種類")} }
+                    th { scope: "col", {t("許可／確認／禁止")} }
+                } }
+                tbody {
+                    for (i , r) in rules.iter().enumerate() {
+                        tr { key: "{i}",
+                            td { code { "{r.get(\"tool\").map(Value::to_string).unwrap_or_default()}" } }
+                            td { code { "{r.get(\"target\").map(Value::to_string).unwrap_or_default()}" } }
+                            td { "{r.get(\"class\").and_then(Value::as_str).unwrap_or(\"\")}" }
+                            td { "{r.get(\"value\").and_then(Value::as_str).unwrap_or(\"\")}" }
+                        }
                     }
                 }
             }
         }
-        div { class: "actions",
-            label { class: "meta", {t("exec が頼めるモードの上限")} }
-            crate::ui::Select {
-                aria_label: t("exec のモード"),
-                onchange: move |e: FormEvent| set_exec("mode", e.value()),
-                for m in ["read_only", "normal", "full"] {
-                    option { value: "{m}", selected: cur("mode") == m, "{m}" }
+        section { class: "settings-section",
+            h3 { class: "group-title", {t("exec のモード")} }
+            div { class: "settings-fields",
+                div { class: "field",
+                    label { {t("exec が頼めるモードの上限")} }
+                    crate::ui::Select {
+                        aria_label: t("exec のモード"),
+                        value: cur("mode").to_owned(),
+                        options: ["read_only", "normal", "full"]
+                            .into_iter()
+                            .map(|m| (m.to_owned(), m.to_owned()))
+                            .collect(),
+                        onchange: move |v: String| set_exec("mode", v),
+                    }
                 }
-            }
-            label { class: "meta", {t("exec の承認者")} }
-            crate::ui::Select {
-                aria_label: t("exec の承認者"),
-                onchange: move |e: FormEvent| set_exec("approver", e.value()),
-                for a in ["none", "human", "reviewer", "developer"] {
-                    option { value: "{a}", selected: cur("approver") == a, "{a}" }
+                div { class: "field",
+                    label { {t("exec の承認者")} }
+                    crate::ui::Select {
+                        aria_label: t("exec の承認者"),
+                        value: cur("approver").to_owned(),
+                        options: ["none", "human", "reviewer", "developer"]
+                            .into_iter()
+                            .map(|a| (a.to_owned(), a.to_owned()))
+                            .collect(),
+                        onchange: move |v: String| set_exec("approver", v),
+                    }
                 }
             }
         }
-        crate::ui::Collapsible { title: t("詳細設定（設定ファイルを直接編集）"),
-            FileEditor { file: home("settings.json"), hint: t("規則・制限ラベル・見せ方・exec の上限。この場のファイルは締めることしかできません。") }
-            if !ws.is_empty() {
-                FileEditor { file: FileRef::Place { workspace: ws, path: ".log10/settings.json".into() } }
+        section { class: "settings-section",
+            crate::ui::Collapsible { title: t("詳細設定（設定ファイルを直接編集）"),
+                FileEditor { file: home("settings.json"), hint: t("規則・制限ラベル・見せ方・exec の上限。この場のファイルは締めることしかできません。") }
+                if !ws.is_empty() {
+                    FileEditor { file: FileRef::Place { workspace: ws, path: ".log10/settings.json".into() } }
+                }
             }
         }
     }
@@ -1244,8 +1199,370 @@ fn exposure_name(e: Exposure) -> &'static str {
     }
 }
 
+fn ext(op: crate::msg::ExtOp) {
+    post(&FromPage::Ext { op });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtFilter {
+    All,
+    On,
+    Official,
+    Waiting,
+}
+
+/// Settings › Extensions (extensions.md §7): search, filter, one row per unit with its switches,
+/// what waits for approval first, and each unit's details and settings. Approving and turning on
+/// a unit that brings code are confirmed by the person in the shell's OS dialog.
 #[component]
 fn Extensions() -> Element {
+    let ctx = use_context::<Ctx>();
+    use_hook(|| ext(crate::msg::ExtOp::List));
+    let mut query = use_signal(String::new);
+    let mut filter = use_signal(|| ExtFilter::All);
+    let mut open = use_signal(|| None::<String>);
+    let mut source = use_signal(String::new);
+    let list = ctx.ext.read().clone();
+    let q = query();
+    let mut units: Vec<crate::msg::ExtRow> = if q.trim().is_empty() {
+        list.units.clone()
+    } else {
+        let docs: Vec<log10_proto::rank::Doc<'_>> = list
+            .units
+            .iter()
+            .map(|r| log10_proto::rank::Doc {
+                name: &r.id,
+                short: &r.name,
+                description: &r.description,
+            })
+            .collect();
+        log10_proto::rank::rank(&docs, &q, docs.len())
+            .hits
+            .into_iter()
+            .filter_map(|i| list.units.get(i).cloned())
+            .collect()
+    };
+    units.retain(|r| match filter() {
+        ExtFilter::All => true,
+        ExtFilter::On => r.enabled,
+        ExtFilter::Official => r.official,
+        ExtFilter::Waiting => r.pending.is_some(),
+    });
+    // What waits for the person first (ui.md §1).
+    units.sort_by_key(|r| r.pending.is_none());
+    rsx! {
+        section { class: "settings-section",
+            h3 { class: "group-title", {t("拡張")} }
+            div { class: "settings-toolbar",
+                crate::ui::Input {
+                    value: q.clone(),
+                    aria_label: t("拡張を探す"),
+                    placeholder: t("名前・説明で探す"),
+                    oninput: move |e: FormEvent| query.set(e.value()),
+                }
+                crate::ui::Select {
+                    aria_label: t("絞り込み"),
+                    value: match filter() {
+                        ExtFilter::All => "all",
+                        ExtFilter::On => "on",
+                        ExtFilter::Official => "official",
+                        ExtFilter::Waiting => "waiting",
+                    }.to_owned(),
+                    options: vec![
+                        ("all".into(), t("すべて")),
+                        ("on".into(), t("有効")),
+                        ("official".into(), t("公式")),
+                        ("waiting".into(), t("承認待ち")),
+                    ],
+                    onchange: move |v: String| filter.set(match v.as_str() {
+                        "on" => ExtFilter::On,
+                        "official" => ExtFilter::Official,
+                        "waiting" => ExtFilter::Waiting,
+                        _ => ExtFilter::All,
+                    }),
+                }
+            }
+            div { class: "settings-toolbar",
+                crate::ui::Input {
+                    value: source(),
+                    aria_label: t("GitHub から追加"),
+                    placeholder: t("github:所有者/名前[@バージョン]"),
+                    oninput: move |e: FormEvent| source.set(e.value()),
+                }
+                crate::ui::Button {
+                    variant: crate::ui::ButtonVariant::Secondary,
+                    disabled: source().trim().is_empty(),
+                    onclick: move |_| {
+                        let s = source().trim().to_owned();
+                        let s = if s.contains(':') { s } else { format!("github:{s}") };
+                        ext(crate::msg::ExtOp::Add { source: s });
+                        source.set(String::new());
+                    },
+                    {t("追加…")}
+                }
+                crate::ui::Button {
+                    variant: crate::ui::ButtonVariant::Secondary,
+                    onclick: move |_| ext(crate::msg::ExtOp::AddZip),
+                    {t("zip から")}
+                }
+                crate::ui::Button {
+                    variant: crate::ui::ButtonVariant::Secondary,
+                    onclick: move |_| ext(crate::msg::ExtOp::AddFolder),
+                    {t("フォルダから")}
+                }
+            }
+            div { class: "rows",
+                for r in units {
+                    ExtUnit {
+                        key: "{r.id}",
+                        open: open() == Some(r.id.clone()),
+                        row: r,
+                        ontoggle: move |id: String| open.set(if open() == Some(id.clone()) { None } else { Some(id) }),
+                    }
+                }
+            }
+        }
+        section { class: "settings-section",
+            h3 { class: "group-title", {tf("MCP サーバー {}", &[&list.mcp.len()])} }
+            div { class: "rows",
+                for m in list.mcp.iter().cloned() {
+                    div { key: "{m.name}", class: "row",
+                        div { class: "row-text",
+                            span { class: "row-title", code { "{m.name}" } }
+                            span { class: "row-meta", "{m.kind}" }
+                        }
+                        crate::ui::Badge {
+                            tone: if m.approved == Some(true) { crate::ui::BadgeTone::Ok } else { crate::ui::BadgeTone::Warn },
+                            {match m.approved {
+                                Some(true) => t("承認済み"),
+                                Some(false) => tf("未承認（セッションで /mcp-approve {}）", &[&m.name]),
+                                None => t("確かめられません"),
+                            }}
+                        }
+                        crate::ui::Button {
+                            variant: crate::ui::ButtonVariant::Ghost,
+                            onclick: move |_| ext(crate::msg::ExtOp::Remove { id: m.name.clone() }),
+                            {t("削除")}
+                        }
+                    }
+                }
+            }
+        }
+        section { class: "settings-section",
+            crate::ui::Collapsible { title: t("道具の見せ方"),
+                ToolExposure {}
+            }
+        }
+    }
+}
+
+/// One unit's row: name, kind, description, the two switches; opened, its details.
+#[component]
+fn ExtUnit(row: crate::msg::ExtRow, open: bool, ontoggle: EventHandler<String>) -> Element {
+    use crate::msg::ExtOp;
+    let r = row;
+    if r.available {
+        let source = r.source.clone();
+        return rsx! {
+            div { class: "row ext-row",
+                div { class: "row-text",
+                    span { class: "row-title", "{r.name} " crate::ui::Badge { tone: crate::ui::BadgeTone::Accent, {t("公式")} } }
+                    span { class: "row-meta", "{r.description}" }
+                }
+                crate::ui::Button {
+                    variant: crate::ui::ButtonVariant::Secondary,
+                    onclick: move |_| ext(ExtOp::Add { source: source.clone() }),
+                    {t("入れる…")}
+                }
+            }
+        };
+    }
+    let kind = if r.front {
+        t("画面")
+    } else if r.builtin {
+        t("組み込み")
+    } else {
+        t("入れた")
+    };
+    let state = if r.tampered {
+        Some(t("書き換えられました"))
+    } else if r.enabled && !r.active && (r.builtin || r.approved.is_some()) {
+        Some(t("止まっている（必要な拡張が無効）"))
+    } else {
+        None
+    };
+    let (id1, id2, id3, id4) = (r.id.clone(), r.id.clone(), r.id.clone(), r.id.clone());
+    let usable = r.builtin || r.approved.is_some();
+    let brings = r.brings.join("、");
+    let source = if r.source.is_empty() {
+        t("ビルド")
+    } else {
+        r.source.clone()
+    };
+    let ver = if r.version.is_empty() {
+        "—"
+    } else {
+        r.version.as_str()
+    };
+    let brings_shown = if brings.is_empty() {
+        "—"
+    } else {
+        brings.as_str()
+    };
+    rsx! {
+        div { class: "ext-item",
+            div { class: "row ext-row",
+                button { class: "row-text", r#type: "button", aria_expanded: open,
+                    onclick: move |_| ontoggle.call(id1.clone()),
+                    span { class: "row-title", "{r.name}" crate::ui::Badge { "{kind}" } }
+                    if !r.description.is_empty() {
+                        span { class: "row-meta", "{r.description}" }
+                    }
+                    if let Some(s) = state {
+                        span { class: "row-meta", "{s}" }
+                    }
+                }
+                div { class: "switch-controls",
+                    span { class: "switch-pair",
+                        label { class: "meta", {t("有効")} }
+                        crate::ui::Switch {
+                            checked: r.enabled,
+                            disabled: !usable,
+                            aria_label: tf("{} を有効にする", &[&r.name]),
+                            onchange: move |on: bool| ext(ExtOp::Enable { id: id2.clone(), on }),
+                        }
+                    }
+                    span { class: "switch-pair",
+                        label { class: "meta", {t("モデルが使う")} }
+                        crate::ui::Switch {
+                            checked: r.model,
+                            aria_label: tf("{} をモデルに見せる", &[&r.name]),
+                            onchange: move |on: bool| ext(ExtOp::Model { id: id3.clone(), on }),
+                        }
+                    }
+                }
+            }
+            if let Some(hash) = r.pending.clone() {
+                div { class: "ext-detail", role: "alert",
+                    p { {tf("{} のバージョンが承認を待っています。持ち込むもの: {}", &[&r.name, &brings_shown])} }
+                    p { class: "meta", code { "{hash}" } " · {r.source}" }
+                    crate::ui::Button {
+                        variant: crate::ui::ButtonVariant::Primary,
+                        onclick: {
+                            let id = r.id.clone();
+                            move |_| ext(ExtOp::Approve { id: id.clone(), hash: hash.clone() })
+                        },
+                        {t("承認…")}
+                    }
+                }
+            }
+            if open {
+                div { class: "ext-detail",
+                    p { class: "meta",
+                        {tf("バージョン {} · 出どころ {} · 持ち込むもの {}", &[&ver, &source, &brings_shown])}
+                    }
+                    if let Some(h) = r.approved.clone() {
+                        p { class: "meta", code { "{h}" } }
+                    }
+                    for s in r.settings.iter().cloned() {
+                        ExtSettingField { key: "{s.key}", id: r.id.clone(), setting: s }
+                    }
+                    if !r.builtin {
+                        div { class: "actions",
+                            crate::ui::Button {
+                                variant: crate::ui::ButtonVariant::Secondary,
+                                onclick: {
+                                    let id = r.id.clone();
+                                    move |_| ext(ExtOp::Update { id: id.clone() })
+                                },
+                                {t("更新を確かめる…")}
+                            }
+                            crate::ui::Button {
+                                variant: crate::ui::ButtonVariant::Destructive,
+                                onclick: move |_| ext(ExtOp::Remove { id: id4.clone() }),
+                                {t("削除")}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One settings item, typed by its manifest; a secret is written, never shown back.
+#[component]
+fn ExtSettingField(id: String, setting: crate::msg::ExtSetting) -> Element {
+    let s = setting;
+    let label = if s.label.is_empty() {
+        s.key.clone()
+    } else {
+        s.label.clone()
+    };
+    let key = s.key.clone();
+    let send = move |value: Value| {
+        ext(crate::msg::ExtOp::Set {
+            id: id.clone(),
+            key: key.clone(),
+            value,
+        })
+    };
+    let current = s.value.clone().unwrap_or(Value::Null);
+    let text = match &current {
+        Value::String(v) => v.clone(),
+        Value::Null => String::new(),
+        v => v.to_string(),
+    };
+    let int = s.kind == "int";
+    let kind_of_input: &'static str = if int { "number" } else { "text" };
+    rsx! {
+        div { class: "actions",
+            label { class: "meta", "{label}" }
+            match s.kind.as_str() {
+                "bool" => rsx! {
+                    crate::ui::Switch {
+                        checked: current.as_bool().unwrap_or(false),
+                        aria_label: label.clone(),
+                        onchange: move |on: bool| send(Value::Bool(on)),
+                    }
+                },
+                "choice" => rsx! {
+                    crate::ui::Select {
+                        aria_label: label.clone(),
+                        value: current.as_str().unwrap_or_default().to_owned(),
+                        options: s.choices.iter().map(|c| (c.clone(), c.clone())).collect(),
+                        onchange: move |v: String| send(Value::String(v)),
+                    }
+                },
+                "secret" => rsx! {
+                    ApiKeyInput {
+                        has_key: false,
+                        placeholder: t("値を入れると保管庫に保存します"),
+                        onsave: move |v: String| send(Value::String(v)),
+                    }
+                },
+                _ => rsx! {
+                    crate::ui::Input {
+                        value: text.clone(),
+                        aria_label: label.clone(),
+                        input_type: kind_of_input,
+                        onchange: move |e: FormEvent| {
+                            let v = e.value();
+                            send(match v.parse::<i64>() {
+                                Ok(n) if int => Value::from(n),
+                                _ => Value::String(v),
+                            });
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Each tool's exposure as an open session sees it, written to `settings.json`.
+#[component]
+fn ToolExposure() -> Element {
     let ctx = use_context::<Ctx>();
     let file = home("settings.json");
     let f = file.clone();
@@ -1286,18 +1603,19 @@ fn Extensions() -> Element {
                     }
                     crate::ui::Select {
                         aria_label: tool.name.clone(),
+                        value: exposure_name(tool.exposure).to_owned(),
+                        options: [("direct", "常に"), ("deferred", "探せば"), ("hidden", "隠す")]
+                            .into_iter()
+                            .map(|(val, label)| (val.to_owned(), t(label)))
+                            .collect(),
                         onchange: {
                             let n = tool.name.clone();
-                            move |e: FormEvent| set(n.clone(), e.value())
+                            move |v: String| set(n.clone(), v)
                         },
-                        for (val , label) in [("direct", "常に"), ("deferred", "探せば"), ("hidden", "隠す")] {
-                            option { value: val, selected: exposure_name(tool.exposure) == val, {t(label)} }
-                        }
                     }
                 }
             }
         }
-        p { class: "hint", {t("拡張の追加と削除は home/bundles のフォルダです（この画面からはまだできません）。")} }
     }
 }
 
@@ -1307,24 +1625,38 @@ fn Instructions() -> Element {
     let mut tab = use_signal(|| 0_usize);
     let ws = ctx.workspace.read().clone();
     rsx! {
-        crate::ui::Tabs { class: "actions",
-            for (i , name) in ["システム", "共通", "指揮", "この場"].into_iter().enumerate() {
-                crate::ui::TabTrigger { class: "tab", selected: tab() == i, onclick: move |_| tab.set(i), {t(name)} }
+        section { class: "settings-section",
+            h3 { class: "group-title", {t("指示")} }
+            crate::ui::Tabs { class: "segmented-tabs",
+                for (i , name) in ["システム", "共通", "指揮", "この場"].into_iter().enumerate() {
+                    crate::ui::TabTrigger { class: "segmented-tab", selected: tab() == i, onclick: move |_| tab.set(i), {t(name)} }
+                }
             }
+            match tab() {
+                0 => rsx! {
+                    FileEditor { key: "{tab()}", file: home("SYSTEM.md"), hint: t("システムプロンプト（未設定時は既定のシステム文が使われます）") }
+                    FileEditor { file: home("roles/lead/SYSTEM.md"), hint: t("指揮（lead）専用のシステムプロンプト（未設定時は既定が使われます）") }
+                },
+                1 => rsx! { FileEditor { key: "{tab()}", file: home("AGENTS.md"), hint: t("すべての役が読む指示") } },
+                2 => rsx! { FileEditor { key: "{tab()}", file: home("roles/lead/AGENTS.md"), hint: t("リーダー（指揮）だけが読む指示") } },
+                _ if ws.is_empty() => rsx! { p { class: "hint", {t("場を選ぶと、その場の AGENTS.md を直せます。")} } },
+                _ => rsx! { FileEditor { key: "{tab()}", file: FileRef::Place { workspace: ws.clone(), path: "AGENTS.md".into() } } },
+            }
+            // shortcut: the Host has no topic for the lead's proposed additions yet; they appear here
+            // for approval when it does.
+            p { class: "hint", {t("指揮からの追加の提案は、Host が出せるようになってからここに並びます。")} }
         }
-        match tab() {
-            0 => rsx! {
-                FileEditor { key: "{tab()}", file: home("SYSTEM.md"), hint: t("システムプロンプト（未設定時は既定のシステム文が使われます）") }
-                FileEditor { file: home("roles/lead/SYSTEM.md"), hint: t("指揮（lead）専用のシステムプロンプト（未設定時は既定が使われます）") }
-            },
-            1 => rsx! { FileEditor { key: "{tab()}", file: home("AGENTS.md"), hint: t("すべての役が読む指示") } },
-            2 => rsx! { FileEditor { key: "{tab()}", file: home("roles/lead/AGENTS.md"), hint: t("リーダー（指揮）だけが読む指示") } },
-            _ if ws.is_empty() => rsx! { p { class: "hint", {t("場を選ぶと、その場の AGENTS.md を直せます。")} } },
-            _ => rsx! { FileEditor { key: "{tab()}", file: FileRef::Place { workspace: ws.clone(), path: "AGENTS.md".into() } } },
-        }
-        // shortcut: the Host has no topic for the lead's proposed additions yet; they appear here
-        // for approval when it does.
-        p { class: "hint", {t("指揮からの追加の提案は、Host が出せるようになってからここに並びます。")} }
+    }
+}
+
+fn key_action_label(action: &str) -> String {
+    match action {
+        "search" => t("検索を開く"),
+        "settings" => t("設定を開く"),
+        "new_session" => t("新しいチャット"),
+        "command" => t("指揮画面を開く"),
+        "stop" => t("応答を止める"),
+        other => other.to_owned(),
     }
 }
 
@@ -1340,115 +1672,124 @@ fn Appearance() -> Element {
     };
     let keys = prefs::default_keys();
     rsx! {
-        div { class: "settings-fields",
-            div { class: "field",
-                label { class: "meta", {t("テーマ")} }
-                crate::ui::Select { aria_label: t("テーマ"), onchange: move |e: FormEvent| set(&|p| p.theme = e.value()),
-                    for (v , l) in [("system", "システム"), ("light", "明"), ("dark", "暗")] {
-                        option { value: v, selected: p.theme == v, {t(l)} }
+        section { class: "settings-section",
+            h3 { class: "group-title", {t("表示")} }
+            div { class: "settings-fields",
+                div { class: "field",
+                    label { {t("テーマ")} }
+                    crate::ui::Select {
+                        aria_label: t("テーマ"),
+                        value: p.theme.clone(),
+                        options: [("system", "システム"), ("light", "明"), ("dark", "暗")]
+                            .into_iter()
+                            .map(|(v, l)| (v.to_owned(), t(l)))
+                            .collect(),
+                        onchange: move |v: String| set(&|p| p.theme = v.clone()),
+                    }
+                }
+                div { class: "field",
+                    label { {t("文字の大きさ")} }
+                    crate::ui::Select {
+                        aria_label: t("文字の大きさ"),
+                        value: p.text_size.clone(),
+                        options: [("900", "90%（小）"), ("1000", "100%（標準）"), ("1150", "115%（大）"), ("1300", "130%（特大）")]
+                            .into_iter()
+                            .map(|(v, l)| (v.to_owned(), t(l)))
+                            .collect(),
+                        onchange: move |v: String| set(&|p| p.text_size = v.clone()),
+                    }
+                }
+                div { class: "field",
+                    label { {t("言語")} }
+                    crate::ui::Input {
+                        value: p.lang.clone(),
+                        aria_label: t("言語"),
+                        onchange: move |e: FormEvent| set(&|p| p.lang = e.value().trim().to_owned()),
                     }
                 }
             }
-            div { class: "field",
-                label { class: "meta", {t("文字の大きさ")} }
-                crate::ui::Select { aria_label: t("文字の大きさ"), onchange: move |e: FormEvent| set(&|p| p.text_size = e.value()),
-                    for v in ["900", "1000", "1150", "1300"] {
-                        option { value: v, selected: p.text_size == v, "{v}" }
-                    }
-                }
-            }
-            div { class: "field",
-                label { class: "meta", {t("言語")} }
-                crate::ui::Input {
-                    value: p.lang.clone(),
-                    aria_label: t("言語"),
-                    onchange: move |e: FormEvent| set(&|p| p.lang = e.value().trim().to_owned()),
-                }
-            }
-            div { class: "field",
-                label { class: "meta", {t("動きを減らす")} }
-                crate::ui::Select { aria_label: t("動きを減らす"), onchange: move |e: FormEvent| set(&|p| p.motion = e.value()),
-                    for (v , l) in [("system", "システムに合わせる"), ("reduce", "減らす")] {
-                        option { value: v, selected: p.motion == v, {t(l)} }
+            p { class: "hint", {t("ja と en は組み込み。ほかの言語は home/lang/<コード>.json（日本語の文 → 訳）を置きます。")} }
+        }
+        section { class: "settings-section",
+            h3 { class: "group-title", {t("キー割り当て")} }
+            div { class: "rows",
+                for (action , def) in keys.iter() {
+                    div { key: "{action}", class: "row",
+                        span { class: "row-title", "{key_action_label(action)}" }
+                        input {
+                            class: "field-input",
+                            aria_label: "{key_action_label(action)}",
+                            value: "{p.keys.get(action).cloned().unwrap_or(def.clone())}",
+                            onchange: {
+                                let a = action.clone();
+                                move |e: FormEvent| {
+                                    let (a, v) = (a.clone(), e.value());
+                                    set(&move |p| {
+                                        p.keys.insert(a.clone(), v.clone());
+                                    });
+                                }
+                            },
+                        }
                     }
                 }
             }
         }
-        p { class: "hint", {t("ja と en は組み込み。ほかの言語は home/lang/<コード>.json（日本語の文 → 訳）を置きます。")} }
-        h3 { class: "group-title", {t("キー割り当て")} }
-        div { class: "rows",
-            for (action , def) in keys.iter() {
-                div { key: "{action}", class: "row",
-                    span { class: "row-title", "{action}" }
-                    input {
-                        class: "field-input",
-                        aria_label: "{action}",
-                        value: "{p.keys.get(action).cloned().unwrap_or(def.clone())}",
-                        onchange: {
-                            let a = action.clone();
-                            move |e: FormEvent| {
-                                let (a, v) = (a.clone(), e.value());
-                                set(&move |p| {
-                                    p.keys.insert(a.clone(), v.clone());
-                                });
+        section { class: "settings-section",
+            h3 { class: "group-title", {t("レイアウト")} }
+            div { class: "actions",
+                input {
+                    class: "field-input",
+                    aria_label: t("レイアウトの名前"),
+                    placeholder: t("名前"),
+                    value: "{layout_name}",
+                    oninput: move |e| layout_name.set(e.value()),
+                }
+                button {
+                    class: "btn",
+                    disabled: layout_name().trim().is_empty(),
+                    onclick: move |_| {
+                        let (root, _) = crate::layout::encode(&ctx.desk.peek());
+                        let n = layout_name().trim().to_owned();
+                        set(&move |p| {
+                            p.layouts.insert(n.clone(), root.clone());
+                        });
+                    },
+                    {t("いまの配置を保存")}
+                }
+            }
+            for (n , l) in p.layouts.clone() {
+                div { key: "{n}", class: "row",
+                    span { class: "row-title", "{n}" }
+                    button {
+                        class: "btn",
+                        onclick: move |_| {
+                            let d = ctx.desk.peek().clone();
+                            if let Ok(next) = crate::layout::decode(crate::contrib::view_decls(), &l, None, d.bounds, d.scale) {
+                                ctx.set_desk(next);
                             }
                         },
+                        {t("呼び出す")}
+                    }
+                    button {
+                        class: "btn",
+                        "data-kind": "quiet",
+                        onclick: {
+                            let n = n.clone();
+                            move |_| set(&|p| {
+                                p.layouts.remove(&n);
+                            })
+                        },
+                        {t("消す")}
                     }
                 }
             }
         }
-        h3 { class: "group-title", {t("レイアウト")} }
-        div { class: "actions",
-            input {
-                class: "field-input",
-                aria_label: t("レイアウトの名前"),
-                placeholder: t("名前"),
-                value: "{layout_name}",
-                oninput: move |e| layout_name.set(e.value()),
+        section { class: "settings-section",
+            details { class: "more",
+                summary { {t("詳細設定（設定ファイルを直接編集）")} }
+                p { class: "hint", {t("ここの設定は home/gui.json にあり、直接直しても同じです。色は home/theme.css（トークンの上書き）で足せます。")} }
+                FileEditor { file: home("theme.css") }
             }
-            button {
-                class: "btn",
-                disabled: layout_name().trim().is_empty(),
-                onclick: move |_| {
-                    let (root, _) = crate::layout::encode(&ctx.desk.peek());
-                    let n = layout_name().trim().to_owned();
-                    set(&move |p| {
-                        p.layouts.insert(n.clone(), root.clone());
-                    });
-                },
-                {t("いまの配置を保存")}
-            }
-        }
-        for (n , l) in p.layouts.clone() {
-            div { key: "{n}", class: "row",
-                span { class: "row-title", "{n}" }
-                button {
-                    class: "btn",
-                    onclick: move |_| {
-                        let d = ctx.desk.peek().clone();
-                        if let Ok(next) = crate::layout::decode(crate::contrib::view_decls(), &l, None, d.bounds, d.scale) {
-                            ctx.set_desk(next);
-                        }
-                    },
-                    {t("呼び出す")}
-                }
-                button {
-                    class: "btn",
-                    "data-kind": "quiet",
-                    onclick: {
-                        let n = n.clone();
-                        move |_| set(&|p| {
-                            p.layouts.remove(&n);
-                        })
-                    },
-                    {t("消す")}
-                }
-            }
-        }
-        details { class: "more",
-            summary { {t("詳細設定（設定ファイルを直接編集）")} }
-            p { class: "hint", {t("ここの設定は home/gui.json にあり、直接直しても同じです。色は home/theme.css（トークンの上書き）で足せます。")} }
-            FileEditor { file: home("theme.css") }
         }
     }
 }

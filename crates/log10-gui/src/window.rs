@@ -33,6 +33,17 @@ fn app_page(url: &str) -> bool {
     )
 }
 
+/// `assets/logo.svg` as 64 x 64 RGBA: white lines, alpha = coverage. A light theme gets black lines.
+fn icon(light: bool) -> Option<tao::window::Icon> {
+    let mut rgba = include_bytes!("../assets/icon.rgba").to_vec();
+    if light {
+        for [r, g, b, _] in rgba.as_chunks_mut::<4>().0 {
+            (*r, *g, *b) = (0, 0, 0);
+        }
+    }
+    tao::window::Icon::from_rgba(rgba, 64, 64).ok()
+}
+
 fn place(window: &tao::window::Window) -> Place {
     let size = window.inner_size();
     let pos = window.outer_position().unwrap_or_default();
@@ -73,16 +84,13 @@ pub(crate) fn run(home: PathBuf, explicit_home: bool) -> Result<(), String> {
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0))
         .build(&event_loop)
         .map_err(|e| e.to_string())?;
+    window.set_window_icon(icon(window.theme() == tao::window::Theme::Light));
     if let Some(p) = gui.window {
         restore(&window, p);
     }
     let proxy = event_loop.create_proxy();
     let host = link::start(home.clone(), explicit_home, move |out| {
         proxy.send_event(Ev::Link(out)).ok();
-    })?;
-    let proxy_models = event_loop.create_proxy();
-    let models = crate::models::start(home.clone(), move |msg| {
-        proxy_models.send_event(Ev::Models(msg)).ok();
     })?;
     let workspace = std::env::current_dir()
         .map(|d| d.to_string_lossy().into_owned())
@@ -99,16 +107,18 @@ pub(crate) fn run(home: PathBuf, explicit_home: bool) -> Result<(), String> {
         gate: Gate::default(),
         nonces: 0,
         answers: 0,
-        host,
-        models,
+        host: host.clone(),
+        quiet: Default::default(),
         async_tx,
         gui,
         state_path,
         workspace,
         home: home.clone(),
-        writes: Writes::default(),
+        writes: Writes::desktop(),
         alert: false,
+        artifacts: crate::artifacts::Artifacts::desktop(home.clone(), host.clone()),
     };
+    let artifacts = shell.artifacts.clone();
     let user_css = home.join("theme.css");
     let mut context = WebContext::new(Some(home.join("gui-webview")));
     let ipc = event_loop.create_proxy();
@@ -144,6 +154,9 @@ pub(crate) fn run(home: PathBuf, explicit_home: bool) -> Result<(), String> {
             res.body(body.clone())
                 .unwrap_or_else(|_| Response::new(body))
         })
+        .with_custom_protocol(crate::artifacts::SCHEME.into(), move |_, req| {
+            artifacts.serve(&req)
+        })
         .with_ipc_handler(move |req| {
             if !app_page(&req.uri().to_string()) {
                 report("IPC refused: foreign frame origin");
@@ -156,11 +169,12 @@ pub(crate) fn run(home: PathBuf, explicit_home: bool) -> Result<(), String> {
         use wry::WebViewBuilderExtWindows;
         // The first flag is wry's default, which setting any arguments replaces.
         builder
-            .with_additional_browser_args(
+            .with_additional_browser_args(format!(
                 "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
                  --in-process-gpu --js-flags=--max-lazy --disable-background-networking \
-                 --disable-component-update",
-            )
+                 --disable-component-update {}",
+                crate::artifacts::BROWSER_ARGS
+            ))
             .with_browser_accelerator_keys(false)
             .with_default_context_menus(false)
     };
@@ -221,4 +235,15 @@ pub(crate) fn run(home: PathBuf, explicit_home: bool) -> Result<(), String> {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::icon;
+
+    #[test]
+    fn the_window_icon_is_a_valid_64_px_image_in_both_themes() {
+        assert!(icon(false).is_some());
+        assert!(icon(true).is_some());
+    }
 }

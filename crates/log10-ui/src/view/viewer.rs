@@ -52,6 +52,7 @@ pub(super) fn ViewerWindow(id: String) -> Element {
             rsx! { p { class: "hint", {t("デスクトップの画面は X3 で入ります。")} } }
         }
         Some(Viewer::Stats { session }) => rsx! { super::stats_panel::StatsTab { session } },
+        Some(Viewer::Artifact { session, path }) => rsx! { ArtifactView { session, path } },
         None => rsx! { p { class: "hint", {t("この窓の中身は、もうありません。")} } },
     }
 }
@@ -74,6 +75,9 @@ fn FileView(workspace: String, path: String) -> Element {
     let f = file.clone();
     use_hook(move || ctx.read(f));
     let view = ctx.files.read().get(&file).cloned().unwrap_or_default();
+    if !ctx.part_on("files-view") {
+        return rsx! { p { class: "hint", {t("ファイルビューは無効です（設定 › 拡張）。")} } };
+    }
     rsx! {
         div { class: "viewer-head",
             div { span { class: "viewer-kind meta", {t("ファイル")} } span { class: "viewer-title", "{path}" } }
@@ -81,6 +85,10 @@ fn FileView(workspace: String, path: String) -> Element {
         div { class: "viewer-document",
             if let Some(e) = view.error {
                 p { class: "hint", "{e}" }
+            } else if let Some(src) = view.text.clone().filter(|s| s.starts_with("data:image/")) {
+                img { class: "viewer-image", src: "{src}", alt: "{path}" }
+            } else if let Some(src) = view.text.clone().filter(|s| s.starts_with("data:audio/")) {
+                audio { controls: true, src: "{src}", aria_label: "{path}" }
             } else if let Some(text) = view.text {
                 pre { class: "viewer-page selectable",
                     for (n , line) in text.lines().enumerate() {
@@ -95,11 +103,81 @@ fn FileView(workspace: String, path: String) -> Element {
     }
 }
 
+/// An artifact (extensions.md §6.6). What runs, runs in a sandboxed frame on its own origin, and
+/// only where the shell gave it a frame; Markdown is drawn here, everything else is its source.
+#[component]
+fn ArtifactView(session: String, path: String) -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut source = use_signal(|| false);
+    let ws = with_items(&ctx, &session, workspace);
+    let asked = (ws.clone().unwrap_or_default(), path.clone());
+    let first = asked.clone();
+    use_hook(move || {
+        if !first.0.is_empty() {
+            ctx.open_artifact(first.0, first.1);
+        }
+    });
+    if ws.is_none() {
+        return not_open(ctx, session);
+    }
+    let shown = ctx.artifacts.read().get(&asked).cloned();
+    let name = crate::artifact::name(&path).to_owned();
+    let reload = asked.clone();
+    let runs = shown.as_ref().is_some_and(|s| s.url.is_some());
+    rsx! {
+        div { class: "viewer-head",
+            div { span { class: "viewer-kind meta", {t("アーティファクト")} } span { class: "viewer-title", "{name}" } }
+            div { class: "actions",
+                crate::ui::Button { onclick: move |_| ctx.open_artifact(reload.0.clone(), reload.1.clone()), {t("読み直す")} }
+                if runs {
+                    crate::ui::Button { onclick: move |_| source.toggle(), if source() { {t("動かす")} } else { {t("ソース")} } }
+                }
+            }
+        }
+        div { class: "viewer-document",
+            match shown {
+                None => rsx! { p { class: "hint", {t("読み込み中…")} } },
+                Some(s) => rsx! {
+                    if let Some(e) = s.error {
+                        p { class: "hint", "{e}" }
+                    }
+                    if let Some(n) = s.note {
+                        p { class: "hint", "{n}" }
+                    }
+                    if let (Some(url), false) = (s.url.clone(), source()) {
+                        iframe {
+                            class: "artifact-frame",
+                            src: "{url}",
+                            title: "{name}",
+                            "sandbox": "allow-scripts",
+                            "referrerpolicy": "no-referrer",
+                        }
+                    } else if let Some(text) = s.text {
+                        if s.kind == "markdown" {
+                            super::markdown::Markdown { text }
+                        } else {
+                            pre { class: "viewer-page selectable",
+                                for (n , line) in text.lines().enumerate() {
+                                    span { class: "meta tnum", "{n + 1:>5}  " }
+                                    "{line}\n"
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
 /// The turn's changes, file by file, as removed and added lines. Files that run by themselves
 /// (CI, hooks, build scripts) are red: a hint, not a guard (ui.md §5).
 #[component]
 fn DiffView(session: String, seq: u64) -> Element {
     let ctx = use_context::<Ctx>();
+    if !ctx.part_on("diff") {
+        return rsx! { p { class: "hint", {t("変更の表示は無効です（設定 › 拡張）。")} } };
+    }
     let Some((ws, files)) = with_items(&ctx, &session, |items| {
         (workspace(items), changes_at(items, Seq(seq)))
     }) else {

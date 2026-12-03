@@ -36,9 +36,9 @@ pub fn le(a: &Mandate, b: &Mandate) -> bool {
 
 /// blake3 (hex) of the canonical encoding.
 pub fn digest(m: &Mandate) -> String {
-    let mut buf = Vec::new();
-    if serde_json::to_value(m).is_ok_and(|v| canonical(&v, &mut buf).is_ok()) {
-        blake3::hash(&buf).to_hex().to_string()
+    let mut h = blake3::Hasher::new();
+    if serde_json::to_value(m).is_ok_and(|v| canonical(&v, &mut h).is_ok()) {
+        h.finalize().to_hex().to_string()
     } else {
         blake3::hash(format!("{m:?}").as_bytes())
             .to_hex()

@@ -60,8 +60,11 @@ async fn run(
 ) {
     let mut backoff = Duration::from_millis(250);
     let mut launched: Option<Instant> = None;
+    let mut was_down = false;
     loop {
-        sink(Out::Link(Link::Connecting));
+        if !was_down {
+            sink(Out::Link(Link::Connecting));
+        }
         let reason = match connect(&home).await {
             Ok(io) => {
                 backoff = Duration::from_millis(250);
@@ -88,6 +91,7 @@ async fn run(
             }
             Err(Missing::Refused(e)) => e,
         };
+        was_down = true;
         sink(Out::Link(Link::Down { reason }));
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(10));
@@ -101,22 +105,28 @@ enum Missing {
 }
 
 async fn connect(home: &Path) -> Result<BufReader<Box<dyn Io>>, Missing> {
-    let bytes = std::fs::read(home.join("host.json")).map_err(|_| Missing::Absent)?;
+    let path = home.join("host.json");
+    let bytes = std::fs::read(&path).map_err(|_| Missing::Absent)?;
     let d: Discovery = serde_json::from_slice(&bytes).map_err(|_| Missing::Absent)?;
-    if d.version != VERSION {
-        return Err(Missing::Refused(format!(
-            "Host の版 {} がこの画面 {VERSION} と違います",
-            d.version
-        )));
-    }
+    // Probe the pipe before checking the version so a stale `host.json` from a dead older Host
+    // is cleaned up and replaced instead of trapping the GUI in an infinite reconnect loop.
     // A busy pipe is a live Host taking another client: retry, never start a second Host.
     let io = open(&d.name).map_err(|e| {
         if e.raw_os_error() == Some(231) && cfg!(windows) {
             Missing::Refused("Host が混んでいます".into())
         } else {
+            if std::fs::read(&path).ok().as_deref() == Some(bytes.as_slice()) {
+                std::fs::remove_file(&path).ok();
+            }
             Missing::Absent
         }
     })?;
+    if d.version != VERSION {
+        return Err(Missing::Refused(format!(
+            "Host のバージョン {} がこの画面 {VERSION} と違います",
+            d.version
+        )));
+    }
     let mut io = BufReader::new(io);
     let hello = line(&Envelope {
         id: 0,

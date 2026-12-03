@@ -13,6 +13,7 @@ module LemmasGrant
   use core.Core
   use lemmas_core.LemmasCore
   use lemmas_decide.LemmasDecide
+  use lemmas_mono.LemmasMono
   use grant.Grant
 
   let rec lemma take_grant_num (gs: list grant) (s: subject) (gs': list grant) (g: grant)
@@ -107,11 +108,13 @@ module LemmasGrant
     ensures { r.r_rule = None }
   = ()
 
-  goal nested_labels_tighten_next: forall waits: bool, s next: subject, out: list int,
-    rs: rules, ls ls': list int, m: mandate, g: grant.
-    step_nested waits s out rs ls m = Some (g, ls') ->
-      subset ls ls' /\ mem external_label ls' /\ subset out ls'
-      /\ decision_le (decide_touch next rs ls m).dec (decide_touch next rs ls' m).dec
+  let lemma nested_labels_tighten_next_l (waits: bool) (s next: subject) (out: list int)
+    (rs: rules) (ls ls': list int) (m: mandate) (g: grant)
+    requires { step_nested waits s out rs ls m = Some (g, ls') }
+    ensures { subset ls ls' /\ mem external_label ls' /\ subset out ls'
+      /\ decision_le (decide_touch next rs ls m).dec (decide_touch next rs ls' m).dec }
+  = assert { ls' = ls ++ Cons external_label out };
+    more_labels_never_loosen_p next rs ls (Cons external_label out) m
 
 
 end

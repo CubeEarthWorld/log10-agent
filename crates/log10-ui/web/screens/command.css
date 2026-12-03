@@ -5,7 +5,7 @@
 .command-heading:empty{display:none}
 .manual-start{position:relative}
 .manual-start>summary{cursor:pointer;list-style:none;min-height:var(--icon-button);min-width:var(--icon-button);display:grid;place-items:center;border-radius:var(--r-pill)}
-.manual-panel{position:absolute;right:0;top:100%;width:240px;z-index:3;padding:var(--s3);background:var(--surface);box-shadow:var(--shadow-modal);border-radius:var(--r-row)}
+.manual-panel{position:absolute;right:0;top:100%;width:240px;z-index:70;padding:var(--s3);background:var(--surface);box-shadow:var(--shadow-modal);border-radius:var(--r-row)}
 /* The graph fills the pane's free height; the page fits it to the view (zoom and pan on top). */
 .graph-stage{position:relative;flex:1 1 auto;min-height:12rem;overflow:hidden}
 .graph-scroll{position:relative;width:100%;height:100%;display:flex;overflow:hidden;overscroll-behavior:contain;overflow-anchor:none}

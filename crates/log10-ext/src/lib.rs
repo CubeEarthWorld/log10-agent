@@ -8,22 +8,30 @@ pub mod files;
 
 #[cfg(feature = "commands")]
 pub mod commands;
-#[cfg(any(feature = "skills", feature = "commands", feature = "mcp"))]
+#[cfg(any(
+    feature = "skills",
+    feature = "commands",
+    feature = "mcp",
+    feature = "instructions"
+))]
 mod declared;
 #[cfg(feature = "front")]
 pub mod front;
 #[cfg(feature = "instructions")]
 pub mod instructions;
+#[cfg(feature = "long-term-memory")]
+pub mod long_term_memory;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 #[cfg(feature = "media")]
 pub mod media;
-#[cfg(feature = "memory")]
-pub mod memory;
 #[cfg(feature = "notify")]
 pub mod notify;
 #[cfg(feature = "skills")]
 pub mod skills;
+/// The declared extensions of installed units and the check of their versions.
+#[cfg(all(feature = "skills", feature = "commands", feature = "mcp"))]
+pub mod units;
 #[cfg(feature = "web")]
 pub mod web;
 

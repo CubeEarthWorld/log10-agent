@@ -6,8 +6,10 @@
 #
 # 1. refuses to run if a frozen file (model definitions + statements) differs from
 #    spec/why3/model/statements.sha256;
-# 2. runs every goal in Docker (`log10-why3`: Why3 1.8, cvc5, z3) with cvc5 first
-#    and z3 for whatever cvc5 leaves open;
+# 2. runs every goal in Docker (`log10-why3`: Why3 1.8, cvc5, z3) with cvc5 first,
+#    z3 for whatever cvc5 leaves open, and then cvc5 with the goal's definitions
+#    unfolded (`inline_goal`), and then cvc5 with four times the time; a file Why3
+#    cannot load stops the run;
 # 3. prints the inventory (proved / unproved per goal) and, with --strict, exits 1
 #    while any goal is unproved.
 set -uo pipefail
@@ -23,7 +25,7 @@ for arg in "$@"; do
   case "$arg" in
     --strict) strict=1 ;;
     --no-hash) check=0 ;;
-    -h | --help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) files+=("$arg") ;;
   esac
 done
@@ -52,10 +54,15 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/why3-prove.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
+# prove_file FILE PROVER TIMEOUT [TRANSFORMATION...]
 prove_file() {
-  MSYS_NO_PATHCONV=1 docker run --rm --ulimit core=0 -v "$mount_src:/work" "$image" \
-    prove -L model -P "$2" -t "${3:-$timeout_s}" -a split_vc "$1" >"$work/out" 2>&1
-  if grep -qiE 'docker: |unable to find image|error response from daemon|cannot connect|This expression has type|unbound (function|type|symbol)' "$work/out"; then
+  local rc=0
+  # SYS_RESOURCE lets the cvc5 wrapper (Dockerfile) stop core dumps that would fill the disk.
+  MSYS_NO_PATHCONV=1 docker run --rm --cap-add SYS_RESOURCE -v "$mount_src:/work" "$image" \
+    prove -L model -P "$2" -t "$3" "${@:4}" -a split_vc "$1" >"$work/out" 2>&1 || rc=$?
+  # Why3 exits 0 when every goal is proved and 2 when some are not. Anything else (a
+  # syntax error, a missing module, Docker itself) leaves no goal list to trust.
+  if ((rc != 0 && rc != 2)); then
     echo "why3-prove: $1 ($2) did not run:" >&2
     grep -vE '^Warning' "$work/out" | head -5 >&2
     return 2
@@ -88,28 +95,24 @@ agg() {
 
 : >"$work/inventory.tsv"
 for f in "${targets[@]}"; do
-  [[ -f $f ]] || { echo "why3-prove: no such file: $f" >&2; continue; }
-  prove_file "$f" cvc5 || exit 1
-  parse >"$work/cvc5.tsv"
-  open=$(awk -F'\t' '$2 != "Valid"' "$work/cvc5.tsv" | wc -l)
-  if ((open > 0)); then
-    prove_file "$f" z3 10 || exit 1
-    parse >"$work/z3.tsv"
-  else
-    : >"$work/z3.tsv"
-  fi
-  agg "$work/cvc5.tsv" >"$work/cvc5a.tsv"
-  agg "$work/z3.tsv" >"$work/z3a.tsv"
-  awk -F'\t' -v file="$f" '
-    FNR == NR { c[$1] = $2; all[$1] = 1; next }
-    { z[$1] = $2; all[$1] = 1 }
-    END {
-      for (g in all) {
-        if (c[g] == "Valid" || z[g] == "Valid") print file "\t" g "\tproved"
-        else print file "\t" g "\t" (c[g] != "" ? c[g] : z[g])
-      }
-    }
-  ' "$work/cvc5a.tsv" "$work/z3a.tsv" | sort -u >>"$work/inventory.tsv"
+  [[ -f $f ]] || { echo "why3-prove: no such file: $f" >&2; exit 1; }
+  # A goal is proved when one attempt proves all of its VCs; otherwise it keeps the
+  # status of the first attempt.
+  : >"$work/best.tsv"
+  # The last one is for a busy or slow machine: some proofs take 30 s or more on their own.
+  for attempt in "cvc5 $timeout_s" "z3 10" "cvc5 $timeout_s -a inline_goal" "cvc5 $((timeout_s * 4))"; do
+    read -ra args <<<"$attempt"
+    prove_file "$f" "${args[@]}" || exit 1
+    parse >"$work/vcs.tsv"
+    agg "$work/vcs.tsv" | cat "$work/best.tsv" - | awk -F'\t' '
+      !($1 in st) || $2 == "Valid" { st[$1] = $2 }
+      END { for (g in st) print g "\t" st[g] }
+    ' >"$work/next.tsv"
+    mv "$work/next.tsv" "$work/best.tsv"
+    awk -F'\t' '$2 != "Valid" { open = 1 } END { exit !open }' "$work/best.tsv" || break
+  done
+  awk -F'\t' -v file="$f" '{ print file "\t" $1 "\t" ($2 == "Valid" ? "proved" : $2) }' \
+    "$work/best.tsv" | sort -u >>"$work/inventory.tsv"
   echo "why3-prove: $f done ($(awk -F'\t' -v f="$f" '$1 == f' "$work/inventory.tsv" | wc -l) goals)"
 done
 

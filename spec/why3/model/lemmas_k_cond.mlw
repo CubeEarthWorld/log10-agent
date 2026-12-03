@@ -1,0 +1,75 @@
+(* Proof scaffolding for cond.mlw: once the decision is Deny, step 6 and `finish` keep it;
+   concrete environments for the witnesses. *)
+
+module LemmasKCond
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use core.Core
+  use cond.Cond
+
+  let rec lemma tight_deny (ts: list rl) : unit
+    variant { ts }
+    ensures { tight_d DenyD ts = DenyD }
+  = match ts with Nil -> () | Cons _ r -> tight_deny r end
+
+  let lemma finish_not_allow (d: decision) (roles: option (list int)) (fl: bool) : unit
+    requires { d <> AllowD }
+    ensures { (finish d roles fl).dec <> AllowD }
+  = match d with
+    | AskD | AskHuman -> (match roles with None -> () | Some Nil -> () | Some _ -> () end)
+    | _ -> ()
+    end
+
+  let lemma finish_deny (roles: option (list int)) (fl: bool) : unit
+    ensures { (finish DenyD roles fl).dec = DenyD }
+  = ()
+
+  let lemma cont_deny (e: env) (roles: option (list int)) : unit
+    ensures { (cont e DenyD roles).dec = DenyD }
+  = tight_deny (tsel e.e_labels (e.e_proj ++ (e.e_votes ++ (e.e_labs ++ e.e_mrules))))
+
+  let lemma unjudged_not_matched (r: rl) : unit
+    requires { unjudged r }
+    ensures { not (matches r) }
+  = ()
+
+  (* witnesses: no rules, base Allow *)
+  function env_allow : env =
+    { e_refused = False; e_floor = False; e_base = Allow; e_ro_change = False;
+      e_rhit = False; e_labels = Nil; e_dev_r = None; e_oper_r = None; e_ans_r = None;
+      e_dev = Nil; e_oper = Nil; e_ans = Nil; e_proj = Nil; e_votes = Nil; e_labs = Nil;
+      e_mrules = Nil }
+
+  let lemma witness_allow (u: unit) : unit
+    ensures { (run True env_allow).dec = AllowD }
+  = ()
+
+  (* a mandate rule that matches the tool and touch with a condition `c0` that cannot be
+     judged *)
+  function rule_unjudged (c0: cond) : rl =
+    { rtm = True; rconds = Cons c0 Nil; rvalue = Allow; rlabels = Nil; rroles = Nil }
+
+  function env_unjudged (c0: cond) : env =
+    { env_allow with e_mrules = Cons (rule_unjudged c0) Nil }
+
+  let lemma witness_unjudged (c0: cond) : unit
+    requires { holds c0 = None }
+    ensures { mem (rule_unjudged c0) (all_sources (env_unjudged c0))
+      /\ unjudged (rule_unjudged c0) /\ (run True (env_unjudged c0)).dec = AskD }
+  = ()
+
+  function env_deny : env = { env_allow with e_base = Deny }
+
+  let lemma witness_early (u: unit) : unit
+    ensures { (run False env_deny).dec = DenyD }
+  = ()
+
+  let lemma witness_matches (u: unit) : unit
+    ensures { matches { rtm = True; rconds = Nil; rvalue = Ask; rlabels = Nil; rroles = Nil } }
+  = ()
+
+end

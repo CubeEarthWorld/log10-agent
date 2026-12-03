@@ -46,7 +46,37 @@ module LemmasBatch
     conflicts (Cons a b) c <-> (conflicts (Cons a Nil) c \/ conflicts b c)
 
   (* unproved scaffolding removed; the obligation is recorded in README.md: plan_go_pairwise *)
-  lemma plan_pairwise: forall cs g. mem g (plan cs) ->
-    pairwise (fun a b -> not (conflicts (Cons a Nil) b)) g
+  let rec lemma pairwise_snoc (p: list touch -> list touch -> bool) (l: list (list touch))
+    (x: list touch)
+    requires { pairwise p l }
+    requires { forall y. mem y l -> p y x = true }
+    ensures { pairwise p (l ++ Cons x Nil) }
+    variant { l }
+  = match l with
+    | Nil -> ()
+    | Cons _ r -> pairwise_snoc p r x
+    end
+
+  (* a call that clashes with no call of the open group extends it (pairwise) *)
+  let rec lemma plan_go_pw (p: list touch -> list touch -> bool) (cur cs: list (list touch))
+    requires { forall a b. p a b = not (conflicts (Cons a Nil) b) }
+    requires { pairwise p cur }
+    ensures { forall g. mem g (plan_go cur cs) -> pairwise p g }
+    variant { cs }
+  = match cs with
+    | Nil -> ()
+    | Cons c rest ->
+      if conflicts cur c then plan_go_pw p (Cons c Nil) rest
+      else begin
+        assert { forall y. mem y cur -> p y c = true };
+        pairwise_snoc p cur c;
+        plan_go_pw p (cur ++ Cons c Nil) rest
+      end
+    end
+
+  let lemma plan_pairwise (cs: list (list touch)) (g: list (list touch))
+    requires { mem g (plan cs) }
+    ensures { pairwise (fun a b -> not (conflicts (Cons a Nil) b)) g }
+  = plan_go_pw (fun a b -> not (conflicts (Cons a Nil) b)) Nil cs
 
 end

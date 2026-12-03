@@ -1,0 +1,123 @@
+(* The tools array and the role data a session fixes at its start (design §3.6; extensions.md
+   §2.3 and P1): crates/log10-host/src/host.rs (`open`, `record`, `refresh`, `set`, `prepare`)
+   and crates/log10-host/src/catalog.rs (`Catalog::new`, `declared`, `loadable`).
+
+   Only the `Admin::Config` entries of a log matter here, and the last one wins
+   (crates/log10-host/src/session.rs:config); the list holds them newest first. A blob is
+   named by its digest (blake3, injective by premise as in chain.mlw), so a digest stands for
+   the bytes of the array or of the role data: equal digests are equal bytes. *)
+
+module Pin
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+
+  (* mirrors crates/log10-proto/src/entry.rs:Admin::Config: `tools` and `role_data` (blob
+     digests); every other field (mode, approver, model, the settings digest, ...) is `c_rest` *)
+  type cfg = { c_tools: option int; c_role: option int; c_rest: int }
+
+  (* the last Config of the log *)
+  function cur (l: list cfg) : option cfg =
+    match l with Nil -> None | Cons c _ -> Some c end
+
+  (* mirrors Host::record: appends the Config when it differs from the last one *)
+  function record (l: list cfg) (c: cfg) : list cfg =
+    if cur l = Some c then l else Cons c l
+
+  (* mirrors Host::open: the array and role data the last Config recorded; else (a new session,
+     or a log from before the fields) the ones built now from today's settings and registry *)
+  function pinned (prev: option cfg) (nt nr: int) : (int, int) =
+    match prev with
+    | Some c -> (match c.c_tools, c.c_role with
+      | Some t, Some r -> (t, r)
+      | _ -> (nt, nr)
+      end)
+    | None -> (nt, nr)
+    end
+
+  (* what can happen to a session's log between and around its turns *)
+  type op =
+    | Open int int int  (* start or resume: the array and role data built now, the other fields *)
+    | Refresh int       (* settings.json re-read (Host::refresh): a new settings digest *)
+    | Set int           (* mode, approver, model, effort, connection (Host::set and the fronts) *)
+
+  (* the Config each op records; `Refresh` and `Set` copy the last one but for `c_rest`, and do
+     nothing without one (`live.config()?`) *)
+  function step (l: list cfg) (o: op) : list cfg =
+    match o with
+    | Open nt nr x ->
+      let (t, r) = pinned (cur l) nt nr in
+      record l { c_tools = Some t; c_role = Some r; c_rest = x }
+    | Refresh x ->
+      (match cur l with None -> l | Some c -> record l { c with c_rest = x } end)
+    | Set x ->
+      (match cur l with None -> l | Some c -> record l { c with c_rest = x } end)
+    end
+
+  function run (l: list cfg) (os: list op) : list cfg =
+    match os with Nil -> l | Cons o r -> run (step l o) r end
+
+  (* the tools array every request of the session sends (Host::request: the last Config's) *)
+  function array (l: list cfg) : option int =
+    match cur l with None -> None | Some c -> c.c_tools end
+
+  (* the role data the session runs with *)
+  function role (l: list cfg) : option int =
+    match cur l with None -> None | Some c -> c.c_role end
+
+  (* ---- the catalog: crates/log10-host/src/catalog.rs ---- *)
+
+  (* mirrors log10_proto::Exposure *)
+  type exposure = Direct | Deferred | Hidden
+
+  function rank (e: exposure) : int =
+    match e with Direct -> 0 | Deferred -> 1 | Hidden -> 2 end
+
+  (* mirrors catalog.rs:effective *)
+  function effective (dev: exposure) (u p: option exposure) : exposure =
+    if dev = Hidden then Hidden
+    else
+      let e = match u with Some x -> x | None -> dev end in
+      match p with Some q -> if rank q > rank e then q else e | None -> e end
+
+  (* a tool as the session recorded it, or as the registry has it now: its name, its definition
+     (description and schema after cleaning), its origin (the extension it came from) and its
+     exposure *)
+  type tool = { t_name: int; t_def: int; t_org: int; t_exp: exposure }
+
+  (* mirrors Catalog::declared: every tool but the hidden ones; a tool hidden by the settings is
+     no longer kept in the array behind the bridge *)
+  function declared (ts: list tool) : list tool =
+    match ts with
+    | Nil -> Nil
+    | Cons t r -> if t.t_exp = Hidden then declared r else Cons t (declared r)
+    end
+
+  (* mirrors Catalog::loadable: what `/use` and the bridge may load *)
+  predicate loadable (ts: list tool) (n: int) =
+    exists t. mem t ts /\ t.t_name = n /\ t.t_exp <> Hidden
+
+  (* mirrors Catalog::new over a recorded array on resume: no exposure rule applies again *)
+  function rebuild (ts: list tool) : list tool =
+    match ts with
+    | Nil -> Nil
+    | Cons t r -> Cons { t with t_exp = effective t.t_exp None None } (rebuild r)
+    end
+
+  function find (n: int) (ts: list tool) : option tool =
+    match ts with
+    | Nil -> None
+    | Cons t r -> if t.t_name = n then Some t else find n r
+    end
+
+  (* mirrors Host::prepare after the catalog resolved `n`: the tool runs only when the registry
+     still has it with the definition and origin the session recorded *)
+  predicate runs (pin now: list tool) (n: int) =
+    match find n pin, find n now with
+    | Some p, Some c -> p.t_def = c.t_def /\ p.t_org = c.t_org
+    | _ -> false
+    end
+
+end

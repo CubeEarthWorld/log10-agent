@@ -495,17 +495,14 @@ impl<S: Store, M: Model> Host<S, M> {
         // model table as for any. Effort and connection are the parent's unless it named others.
         let pc = p.config()?;
         let (tier, named, effort, provider) = spawned_choice(&p, &id);
-        let pick = |r: &RoleName| {
-            let m = self.role_data(r).models;
-            match tier {
-                Tier::Lead => m.lead,
-                Tier::Work => m.work,
-                Tier::Scout => m.scout,
-            }
+        let pick = |m: crate::roles::Tiers| match tier {
+            Tier::Lead => m.lead,
+            Tier::Work => m.work,
+            Tier::Scout => m.scout,
         };
         let model = named
-            .or_else(|| pick(&pc.role))
-            .or_else(|| pick(&role))
+            .or_else(|| pick(p.role.models.clone()))
+            .or_else(|| pick(self.role_data(&role).models))
             .unwrap_or_else(|| pc.model.clone());
         let s = Start {
             role,

@@ -1,5 +1,5 @@
 /* Dialogs */
-.modal-root{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:var(--s4)}
+.modal-root{position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;padding:var(--s4)}
 .modal-root[data-suspended]{visibility:hidden}
 .backdrop{position:absolute;inset:0;width:100%;height:100%;border-radius:0;background:var(--scrim);opacity:1;transition:opacity var(--dur) var(--ease-out)}
 .backdrop:active:not(:disabled){transform:none}
@@ -9,7 +9,7 @@
 .modal[data-kind=session]{width:min(440px,100%)}
 .modal-header{display:flex;align-items:center;padding:var(--s4) var(--s4) var(--s2)}
 .modal-header h2{flex:1;margin:0;font-size:var(--type-16);font-weight:650}
-.modal-body{padding:var(--s2) var(--s4) var(--s4);overflow:auto}
+.modal-body{padding:var(--s2) var(--s4) var(--s4);overflow-x:hidden;overflow-y:auto}
 .modal-footer{display:flex;justify-content:flex-end;gap:var(--s2);margin-top:var(--s4)}
 .lead{margin:var(--s2) 0;color:var(--muted);line-height:1.7}
 .path-row{display:flex;gap:var(--s2);align-items:center;padding:var(--s1);border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface2)}

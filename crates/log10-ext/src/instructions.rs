@@ -9,7 +9,6 @@
 //!
 //! The text is only text: nothing here parses it, so a place's instructions cannot loosen a rule.
 
-use crate::declared::bundles;
 use futures_util::future::LocalBoxFuture;
 use log10_host::tool::{Extension, SessionCx, Tool};
 use log10_proto::Part;
@@ -35,17 +34,30 @@ impl Extension for Instructions {
         Vec::new()
     }
 
+    /// A unit's `AGENTS.md` is that unit's text: it stays while `instructions` is off.
+    fn carries_units(&self) -> bool {
+        true
+    }
+
     fn session_context<'a>(&'a self, cx: &'a SessionCx<'a>) -> LocalBoxFuture<'a, Vec<Part>> {
         Box::pin(async move {
             let mut layers = Vec::new();
-            if let Some(t) = cx.home.read("AGENTS.md") {
+            // The person's and the place's layers are this unit's; the installed units' are theirs.
+            let mine = cx.shown.contains(self.id());
+            if let Some(t) = cx.home.read("AGENTS.md").filter(|_| mine) {
                 layers.push(("home".to_owned(), t));
             }
-            for b in bundles(cx.home) {
-                if let Some(t) = cx.home.read(&format!("{b}/AGENTS.md")) {
-                    let name = b.split_once('/').map_or(b.as_str(), |(_, n)| n);
-                    layers.push((format!("bundle {name}"), t));
+            // The approved units shown in this session; a file changed after approval reads as
+            // missing.
+            for u in log10_host::ext::approved(cx.home) {
+                if cx.shown.contains(&u.id)
+                    && let Some(t) = crate::declared::read(cx.home, &u, "AGENTS.md")
+                {
+                    layers.push((format!("extension {}", u.id), t));
                 }
+            }
+            if !mine {
+                return assemble(layers).map(Part::Text).into_iter().collect();
             }
             if let Some(t) = cx.home.read(&format!("roles/{}/AGENTS.md", cx.role.0)) {
                 layers.push((format!("role {}", cx.role.0), t));
@@ -189,6 +201,10 @@ mod tests {
             workspace: &ws,
             cell,
             home,
+            shown: &["instructions", "ponytail"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         };
         match extension().session_context(&cx).await.as_slice() {
             [Part::Text(t)] => t.clone(),
@@ -197,13 +213,51 @@ mod tests {
         }
     }
 
+    /// `instructions` off takes the person's and the place's layers, not a unit's own text.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_units_agents_md_stays_with_instructions_off() {
+        let home = FakeHome::new(&[("AGENTS.md", "common rule")]).with_unit(
+            "ponytail",
+            &[("AGENTS.md", "bundle rule")],
+            true,
+        );
+        let cell = FakeCell::new("/w", &[("AGENTS.md", "root place")]);
+        let (id, role, ws) = (
+            SessionId("s".into()),
+            RoleName("code".into()),
+            PathBuf::from("/w"),
+        );
+        let shown = ["ponytail".to_owned()].into_iter().collect();
+        let data = RoleData::default();
+        let cx = SessionCx {
+            session: &id,
+            role: &role,
+            data: &data,
+            workspace: &ws,
+            cell: &cell,
+            home: &home,
+            shown: &shown,
+        };
+        let t = match extension().session_context(&cx).await.as_slice() {
+            [Part::Text(t)] => t.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(t.contains("bundle rule"), "{t}");
+        assert!(
+            !t.contains("common rule") && !t.contains("root place"),
+            "{t}"
+        );
+        assert!(extension().carries_units());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn three_layers_come_in_order_and_the_place_is_read_through_the_cell() {
         let home = FakeHome::new(&[
             ("AGENTS.md", "common rule"),
-            ("plugins/ponytail/AGENTS.md", "bundle rule"),
             ("roles/code/AGENTS.md", "code rule"),
-        ]);
+        ])
+        .with_unit("ponytail", &[("AGENTS.md", "bundle rule")], true)
+        .with_unit("pending", &[("AGENTS.md", "unapproved rule")], false);
         let cell = FakeCell::new(
             "/w",
             &[
@@ -215,6 +269,10 @@ mod tests {
         let pos = |s: &str| t.find(s).unwrap_or_else(|| panic!("{s} in {t}"));
         assert!(pos("common rule") < pos("bundle rule"));
         assert!(pos("bundle rule") < pos("code rule"));
+        assert!(
+            !t.contains("unapproved rule"),
+            "an unapproved unit's text never enters"
+        );
         assert!(pos("code rule") < pos("root place") && pos("root place") < pos("sub place"));
         assert_eq!(
             t.matches("</instructions>").count(),

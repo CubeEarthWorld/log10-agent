@@ -6,6 +6,7 @@
 mod app;
 mod client;
 mod editor;
+mod logo;
 mod md;
 mod screen;
 mod term;
@@ -17,6 +18,7 @@ use client::Client;
 use crossterm::event::{Event as Term, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
 use log10_host::Host;
+use log10_host::secrets::Secrets;
 use log10_host::store::{FsStore, Store};
 use log10_host::transport;
 use log10_kernel::seal::Seal;
@@ -76,7 +78,10 @@ async fn connect(
         return Ok((c, name, None, needs_setup));
     }
     let effort = p.effort.clone();
-    let model = Rc::new(p.model()?);
+    let model = Rc::new(crate::connections::LocalChat::new(
+        home,
+        p.model(crate::secrets(home).await)?,
+    ));
     let store = Rc::new(crate::store(home)?);
     let cell = crate::mcp::CellPlatform::resident(
         home,
@@ -253,6 +258,10 @@ async fn session(home: PathBuf, ws: PathBuf, seal: &'static Seal) -> Result<i32,
         model,
         Some(home.clone()),
     );
+    if inline {
+        let (w, _) = crossterm::terminal::size().unwrap_or((80, 24));
+        app.commit.extend(logo::banner(usize::from(w)));
+    }
     app.start();
     if needs_setup {
         app.note("プロバイダが未設定です。/provider で設定してください。");
@@ -479,6 +488,19 @@ async fn effect(
                 }
                 Err(e) => app.say_hint(&format!("エディタ: {e}")),
             }
+        }
+        Effect::SaveKey { names, key } => {
+            let s = log10_secrets::OsSecrets::open("log10");
+            for n in &names {
+                if let Err(e) = s.set(n, &key.0).await {
+                    return app
+                        .say_hint(&format!("API キーを保存できません（{}）: {e}", s.store()));
+                }
+            }
+            app.note(&format!(
+                "API キー（••••••••）を {} に保存しました。",
+                s.store()
+            ));
         }
         Effect::Attach(rel) => {
             let path = ws.join(&rel);

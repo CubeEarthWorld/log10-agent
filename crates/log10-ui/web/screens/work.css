@@ -2,6 +2,6 @@
 .modal[data-kind=palette]{width:min(560px,100%)}
 .palette{display:flex;flex-direction:column;gap:var(--s2)}
 .palette .path-row .search-input{flex:1}
-.palette-list{display:flex;flex-direction:column;max-height:14em;overflow:auto}
+.palette-list{display:flex;flex-direction:column;max-height:14em;overflow-x:hidden;overflow-y:auto}
 .palette-item .cmd{font:var(--type-13) var(--mono);flex:none}
 .palette-item .meta{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

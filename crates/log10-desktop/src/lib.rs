@@ -56,20 +56,6 @@ const READ_ONLY_EXES: &[&str] = &[
     "taskmgr.exe",
 ];
 
-/// OS-wide shortcuts that must never be injected.
-const BLOCKED_KEYS: &[&str] = &[
-    "alt+tab",
-    "alt+f4",
-    "ctrl+alt+del",
-    "ctrl+alt+delete",
-    "ctrl+shift+esc",
-    "win",
-    "meta",
-    "super",
-    "lwin",
-    "rwin",
-];
-
 pub fn is_read_only_app(exe_or_name: &str) -> bool {
     let base = exe_or_name
         .rsplit(['/', '\\'])
@@ -80,15 +66,28 @@ pub fn is_read_only_app(exe_or_name: &str) -> bool {
 }
 
 pub fn is_blocked_key(combo: &str) -> bool {
-    let norm = combo
+    let mut parts: Vec<String> = combo
         .split('+')
-        .map(|p| p.trim().to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join("+");
-    BLOCKED_KEYS.iter().any(|b| *b == norm)
-        || norm.starts_with("win+")
-        || norm.starts_with("meta+")
-        || norm.starts_with("super+")
+        .map(|p| match p.trim().to_ascii_lowercase().as_str() {
+            "control" => "ctrl".to_owned(),
+            "escape" => "esc".to_owned(),
+            "delete" => "del".to_owned(),
+            other => other.to_owned(),
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts
+        .iter()
+        .any(|p| matches!(p.as_str(), "win" | "meta" | "super" | "lwin" | "rwin"))
+    {
+        return true;
+    }
+    parts.sort_unstable();
+    parts.dedup();
+    let has = |k: &str| parts.iter().any(|p| p == k);
+    (has("alt") && (has("tab") || has("f4")))
+        || (has("ctrl") && has("alt") && has("del"))
+        || (has("ctrl") && has("shift") && has("esc"))
 }
 
 pub fn is_control(op: &str) -> bool {
@@ -182,6 +181,16 @@ impl Extension for Desktop {
     fn tools(&self) -> Vec<Rc<dyn Tool>> {
         vec![Rc::clone(&self.tool) as Rc<dyn Tool>]
     }
+
+    fn units(&self) -> Vec<log10_host::ext::Manifest> {
+        vec![manifest()]
+    }
+}
+
+/// The unit's manifest (extensions.md §4.1, §6.5).
+fn manifest() -> log10_host::ext::Manifest {
+    log10_host::ext::Manifest::parse(include_str!("../../../extensions/desktop/extension.toml"))
+        .unwrap_or_else(|_| log10_host::ext::Manifest::builtin(TOOL))
 }
 
 struct DesktopTool {
@@ -266,6 +275,14 @@ mod tests {
     }
 
     #[test]
+    fn the_unit_brings_its_manifest() {
+        let m = manifest();
+        assert_eq!(m.id, TOOL);
+        assert_ne!(m.name, TOOL, "the manifest was read, not the bare id");
+        assert!(m.settings.is_empty());
+    }
+
+    #[test]
     fn browsers_terminals_and_password_managers_are_read_only() {
         for app in ["chrome.exe", "powershell.exe", "1password.exe", "log10.exe"] {
             assert!(is_read_only_app(app));
@@ -278,10 +295,23 @@ mod tests {
 
     #[test]
     fn os_wide_shortcuts_are_blocked() {
-        for k in ["Alt+Tab", "Ctrl+Alt+Del", "Win+R", "Super+L"] {
+        for k in [
+            "Alt+Tab",
+            "Tab+Alt",
+            "Alt+F4",
+            "F4+Alt",
+            "Ctrl+Alt+Del",
+            "Delete+Alt+Control",
+            "Escape+Shift+Control",
+            "Win+R",
+            "Ctrl+Win+R",
+            "Super+L",
+            "lwin",
+            "rwin",
+        ] {
             let err =
                 check_policy(&json!({"do": "key", "app": "notepad.exe", "key": k})).unwrap_err();
-            assert!(err.contains("forbidden"), "{err}");
+            assert!(err.contains("forbidden"), "{k}: {err}");
         }
         assert!(check_policy(&json!({"do": "key", "app": "notepad.exe", "key": "Ctrl+S"})).is_ok());
     }

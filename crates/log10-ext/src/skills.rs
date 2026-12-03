@@ -1,5 +1,5 @@
-//! `skills` (design §3.6): `SKILL.md` files, from `home/skills/<name>/` and from extension
-//! bundles (`home/bundles/<bundle>/skills/<name>/`). `<env>` gets a one-line index within 2 KB;
+//! `skills` (design §3.6): `SKILL.md` files, from `home/skills/<name>/` and from approved
+//! units (`skills/<name>/` in the version, read through its hashes). `<env>` gets a one-line index within 2 KB;
 //! the body enters the context only when the skill is used. There is no tool called `skill`:
 //! each skill is a deferred tool of its own name with no arguments, found by search, loaded by
 //! `/name` in a sentence or by name, and its result is the body. A bare `/name` (with any words
@@ -10,8 +10,9 @@
 //! the body stand in. The tool keeps the whole description (bounded); the index shows its first
 //! line.
 
-use crate::declared::{DESCRIPTION_MAX, bounded, dirs, name_ok, one_line};
+use crate::declared::{DESCRIPTION_MAX, bounded, name_ok, one_line, sources};
 use futures_util::future::LocalBoxFuture;
+use log10_host::ext::{GROUP, Manifest};
 use log10_host::tool::{Cx, Extension, Home, Output, SessionCx, Tool};
 use log10_kernel::grant::Grant;
 use log10_proto::{Callers, Exposure, Json, Part, ToolSpec, Touch};
@@ -27,20 +28,49 @@ struct Skill {
     /// Where the body is, under the home; read again at every use.
     path: String,
     home: Rc<dyn Home>,
+    /// A skill built into log10: its whole file, and no other files.
+    builtin: Option<&'static str>,
+    /// The unit it comes with (`None`: the person's own `skills/`).
+    unit: Option<String>,
+    group: Option<String>,
 }
+
+/// Skills built in, each with its built-in unit, used when the home has none of the same name.
+const BUILTIN: &[(&str, &str)] = &[
+    // extensions.md §6.6
+    ("artifacts", include_str!("../skills/artifact/SKILL.md")),
+];
 
 pub struct Skills {
     list: Vec<Rc<Skill>>,
 }
 
-/// The skills found in `home` now. A file that is not a valid skill is skipped.
+/// The skills found in `home` now, then the built-in ones it does not replace. A file that is
+/// not a valid skill is skipped.
 pub fn extension(home: Rc<dyn Home>) -> Rc<dyn Extension> {
+    found(home, BUILTIN)
+}
+
+/// The skills of the home and of `units` (a registry generation's approved units).
+pub fn of_units(home: Rc<dyn Home>, units: &[log10_host::ext::Approved]) -> Rc<dyn Extension> {
+    found_in(home, units, BUILTIN)
+}
+
+fn found(home: Rc<dyn Home>, builtin: &[(&'static str, &'static str)]) -> Rc<dyn Extension> {
+    let units = log10_host::ext::approved(home.as_ref());
+    found_in(home, &units, builtin)
+}
+
+fn found_in(
+    home: Rc<dyn Home>,
+    units: &[log10_host::ext::Approved],
+    builtin: &[(&'static str, &'static str)],
+) -> Rc<dyn Extension> {
     let mut list: Vec<Rc<Skill>> = Vec::new();
-    let folders = dirs(home.as_ref(), "skills")
-        .into_iter()
-        .map(|(dir, _)| dir);
-    for dir in folders {
-        for entry in home.list(&dir) {
+    let dir = "skills";
+    for src in sources(&home, units) {
+        let home = Rc::clone(&src.home);
+        for entry in home.list(dir) {
             let Some((path, text)) = ["SKILL.md", "Skill.md"].into_iter().find_map(|file| {
                 let path = format!("{dir}/{entry}/{file}");
                 home.read(&path).map(|text| (path, text))
@@ -68,8 +98,38 @@ pub fn extension(home: Rc<dyn Home>) -> Rc<dyn Extension> {
                 },
                 path,
                 home: Rc::clone(&home),
+                builtin: None,
+                unit: src.unit_id().map(str::to_owned),
+                group: src.group(),
             }));
         }
+    }
+    for (unit, text) in builtin {
+        let (head, body) = split(text);
+        let Some(name) = head.name.filter(|n| name_ok(n)) else {
+            continue;
+        };
+        if list.iter().any(|s| s.spec.name == name) {
+            continue;
+        }
+        list.push(Rc::new(Skill {
+            spec: ToolSpec {
+                name,
+                summary: head.description.map_or_else(
+                    || one_line(body, DESCRIPTION),
+                    |d| bounded(&d, DESCRIPTION_MAX),
+                ),
+                schema: Json(r#"{"type":"object","properties":{}}"#.into()),
+                callers: Callers::Both,
+                retryable: true,
+                paths: Vec::new(),
+            },
+            path: String::new(),
+            home: Rc::clone(&home),
+            builtin: Some(text),
+            unit: Some((*unit).to_owned()),
+            group: Some(format!("{GROUP}{unit}")),
+        }));
     }
     Rc::new(Skills { list })
 }
@@ -139,8 +199,24 @@ impl Extension for Skills {
             .collect()
     }
 
-    fn session_context<'a>(&'a self, _: &'a SessionCx<'a>) -> LocalBoxFuture<'a, Vec<Part>> {
-        Box::pin(async move { index(&self.list).map(Part::Text).into_iter().collect() })
+    /// The person's own skills, and the built-in skills' units (the artifact skill's).
+    fn units(&self) -> Vec<Manifest> {
+        let mut v = vec![Manifest::builtin("skills")];
+        for (unit, _) in BUILTIN {
+            v.push(Manifest::builtin(unit));
+        }
+        v
+    }
+
+    /// Only the skills of the units shown in this session (§2.3).
+    fn session_context<'a>(&'a self, cx: &'a SessionCx<'a>) -> LocalBoxFuture<'a, Vec<Part>> {
+        let mine: Vec<Rc<Skill>> = self
+            .list
+            .iter()
+            .filter(|s| cx.shown.contains(s.unit.as_deref().unwrap_or("skills")))
+            .cloned()
+            .collect();
+        Box::pin(async move { index(&mine).map(Part::Text).into_iter().collect() })
     }
 }
 
@@ -188,6 +264,9 @@ impl Skill {
     /// The other files of the skill's folder (its scripts, templates), as `(path under the
     /// folder, text)`; what is not text (`Home::read` gives none) or past the bounds is left out.
     fn files(&self) -> (Vec<(String, String)>, usize) {
+        if self.builtin.is_some() {
+            return (Vec::new(), 0);
+        }
         let dir = self.path.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
         let (mut out, mut left_out, mut bytes) = (Vec::new(), 0, 0);
         let mut todo = vec![(String::new(), 0)];
@@ -273,8 +352,17 @@ impl Tool for Skill {
 
     fn run<'a>(&'a self, _: Value, _: Vec<Grant>, cx: Cx<'a>) -> LocalBoxFuture<'a, Output> {
         Box::pin(async move {
-            let Some(t) = self.home.read(&self.path) else {
-                return Output::error(format!("error: the skill file {} is gone", self.path));
+            let text = match self.builtin {
+                Some(t) => Some(t.to_owned()),
+                None => self.home.read(&self.path),
+            };
+            let Some(t) = text else {
+                return Output::error(match &self.unit {
+                    Some(u) if self.builtin.is_none() => format!(
+                        "error: the extension `{u}` changed after it was approved (or was removed); its skill is not read"
+                    ),
+                    _ => format!("error: the skill file {} is gone", self.path),
+                });
             };
             let body = split(&t).1.to_owned();
             let note = self.ship(&cx).await;
@@ -287,6 +375,10 @@ impl Tool for Skill {
 
     fn exposure(&self) -> Exposure {
         Exposure::Deferred
+    }
+
+    fn group(&self) -> Option<&str> {
+        self.group.as_deref()
     }
 
     fn prompts(&self) -> bool {
@@ -303,10 +395,62 @@ mod tests {
     use std::path::PathBuf;
 
     fn ext(files: &[(&str, &str)]) -> Rc<dyn Extension> {
-        extension(Rc::new(FakeHome::new(files)))
+        found(Rc::new(FakeHome::new(files)), &[])
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_artifact_skill_is_built_in_and_a_home_skill_of_its_name_wins() {
+        let builtin = extension(Rc::new(FakeHome::new(&[])));
+        let t = env(&builtin).await;
+        assert!(t.contains("- artifact: Make a page, chart"), "{t}");
+        let tools = builtin.tools();
+        let (id, cell) = (SessionId("s".into()), FakeCell::default());
+        let (_tx, cancel) = tokio::sync::watch::channel(false);
+        let cx = Cx {
+            session: &id,
+            cell: &cell,
+            cancel,
+            rules: &Default::default(),
+            mandate: &[],
+            labels: log10_proto::Labels::default(),
+            role: "",
+        };
+        let o = tools[0].run(Value::Null, vec![], cx).await;
+        assert!(
+            o.model.starts_with("An artifact is one file"),
+            "{}",
+            o.model
+        );
+        assert!(o.model.contains(".log10/artifacts/") && !o.model.contains("description:"));
+        assert!(
+            cell.written.borrow().is_empty(),
+            "a built-in skill ships no files"
+        );
+        let mine = extension(Rc::new(FakeHome::new(&[(
+            "skills/artifact/SKILL.md",
+            "---\ndescription: mine\n---\nmy body",
+        )])));
+        let tools = mine.tools();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].spec().summary, "mine");
     }
 
     async fn env(e: &Rc<dyn Extension>) -> String {
+        env_with(e, &["skills", "artifacts", "acme"]).await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_unit_not_shown_leaves_no_index_line() {
+        let e = extension(Rc::new(FakeHome::new(&[])));
+        assert!(env_with(&e, &["artifacts"]).await.contains("- artifact:"));
+        assert!(env_with(&e, &["skills"]).await.is_empty());
+        let t = e.tools();
+        assert_eq!(t[0].group(), Some("unit:artifacts"));
+    }
+
+    async fn env_with(e: &Rc<dyn Extension>, shown: &[&str]) -> String {
+        let shown: std::collections::BTreeSet<String> =
+            shown.iter().map(|s| (*s).to_owned()).collect();
         let (id, role, ws) = (
             SessionId("s".into()),
             RoleName("general".into()),
@@ -324,6 +468,7 @@ mod tests {
             workspace: &ws,
             cell: &cell,
             home: &home,
+            shown: &shown,
         };
         match e.session_context(&cx).await.as_slice() {
             [Part::Text(t)] => t.clone(),
@@ -333,18 +478,21 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn the_index_names_skills_and_the_body_waits_until_the_skill_is_used() {
-        let e = ext(&[
+        let home = FakeHome::new(&[
             (
                 "skills/review/SKILL.md",
                 "---\nname: review\ndescription: Review a diff carefully\n---\nSTEP ONE: read it.\nSTEP TWO.",
             ),
             ("skills/plain/SKILL.md", "Plain skill, no header.\nmore"),
-            (
-                "bundles/acme/skills/deploy/SKILL.md",
-                "---\ndescription: Ship it\n---\nBODY deploy",
-            ),
             ("skills/bad name/SKILL.md", "x"),
-        ]);
+        ])
+        .with_unit(
+            "acme",
+            &[("skills/deploy/SKILL.md", "---\ndescription: Ship it\n---\nBODY deploy")],
+            true,
+        )
+        .with_unit("wait", &[("skills/later/SKILL.md", "not approved yet")], false);
+        let e = found(Rc::new(home), &[]);
         let t = env(&e).await;
         assert!(t.contains("- review: Review a diff carefully"), "{t}");
         assert!(t.contains("- plain: Plain skill, no header.") && t.contains("- deploy: Ship it"));
@@ -373,6 +521,10 @@ mod tests {
                     session: &id,
                     cell: &cell,
                     cancel,
+                    rules: &Default::default(),
+                    mandate: &[],
+                    labels: log10_proto::Labels::default(),
+                    role: "",
                 },
             )
             .await;
@@ -381,15 +533,19 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn installed_plugin_skills_are_discovered_without_reading_directories_as_files() {
-        let e = ext(&[
-            (
-                "plugins/ponytail/skills/ponytail-help/SKILL.md",
-                "help body",
-            ),
-            ("plugins/lean-ctx/skills/lean-ctx/Skill.md", "context body"),
-            ("skills/ponytail-help/SKILL.md", "owner takes precedence"),
-        ]);
-        let t = env(&e).await;
+        let home = FakeHome::new(&[("skills/ponytail-help/SKILL.md", "owner takes precedence")])
+            .with_unit(
+                "ponytail",
+                &[("skills/ponytail-help/SKILL.md", "help body")],
+                true,
+            )
+            .with_unit(
+                "lean-ctx",
+                &[("skills/lean-ctx/Skill.md", "context body")],
+                true,
+            );
+        let e = found(Rc::new(home), &[]);
+        let t = env_with(&e, &["skills", "ponytail", "lean-ctx"]).await;
         assert!(t.contains("- ponytail-help: owner takes precedence"), "{t}");
         assert!(t.contains("- lean-ctx: context body"), "{t}");
         assert_eq!(e.tools().len(), 2);
@@ -508,6 +664,10 @@ mod use_tests {
                 session: &id,
                 cell,
                 cancel,
+                rules: &Default::default(),
+                mandate: &[],
+                labels: log10_proto::Labels::default(),
+                role: "",
             },
         )
         .await
@@ -552,13 +712,16 @@ mod use_tests {
     /// A header name no tool can carry falls back to the folder's name instead of vanishing.
     #[tokio::test(flavor = "current_thread")]
     async fn an_invalid_header_name_falls_back_to_the_folder() {
-        let e = extension(Rc::new(FakeHome::new(&[
-            (
-                "skills/review/SKILL.md",
-                "---\nname: コードレビュー\ndescription: 差分を読む\n---\nbody",
-            ),
-            ("skills/レビュー/SKILL.md", "---\ndescription: x\n---\nbody"),
-        ])));
+        let e = found(
+            Rc::new(FakeHome::new(&[
+                (
+                    "skills/review/SKILL.md",
+                    "---\nname: コードレビュー\ndescription: 差分を読む\n---\nbody",
+                ),
+                ("skills/レビュー/SKILL.md", "---\ndescription: x\n---\nbody"),
+            ])),
+            &[],
+        );
         let names: Vec<String> = e.tools().iter().map(|t| t.spec().name.clone()).collect();
         assert_eq!(names, ["review"]);
         assert_eq!(e.tools()[0].spec().summary, "差分を読む");

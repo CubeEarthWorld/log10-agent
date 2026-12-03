@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="log10">
+  <title>log10 - 10</title>
+  <!-- bar = 1, frame = 0; bottom-left = (1, 0), top-right = (10, log10 10); curve is y = log10 x; background is transparent -->
+  <path fill="#FFF" fill-rule="evenodd" d="M184 396V164C184 107.64 189.64 102 246 102H394A14 14 0 0 1 408 116V348C408 404.36 402.36 410 346 410H198A14 14 0 0 1 184 396ZM212 382V164C212 133.09 215.09 130 246 130H380V348C380 378.91 376.91 382 346 382H212Z"/>
+  <g fill="none" stroke="#FFF" stroke-width="28" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M118 116V396"/>
+    <path d="M198 396C200.09 384.33 202.48 372.67 205.26 361C208.05 349.33 211.23 337.67 214.95 326C218.66 314.33 222.91 302.67 227.87 291C232.82 279.33 238.48 267.67 245.09 256C251.7 244.33 259.25 232.67 268.06 221C276.87 209.33 286.94 197.67 298.69 186C310.44 174.33 323.86 162.67 339.53 151C355.2 139.33 373.11 127.67 394 116"/>
+  </g>
+</svg>

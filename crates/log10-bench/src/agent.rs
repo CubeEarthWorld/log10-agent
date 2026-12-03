@@ -69,7 +69,9 @@ fn tools_hash(tools: &[Value]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // The array's JSON text is the same text the wire would carry.
-    serde_json::to_string(tools).unwrap_or_default().hash(&mut h);
+    serde_json::to_string(tools)
+        .unwrap_or_default()
+        .hash(&mut h);
     h.finish()
 }
 
@@ -92,7 +94,9 @@ impl<M: Model> Model for Shared<M> {
         }
         let body = encode(req, settings, &self.provider, resolve);
         self.bytes.set(body.len() as u64);
-        self.sent.borrow_mut().push((body.len(), tools_hash(&req.tools)));
+        self.sent
+            .borrow_mut()
+            .push((body.len(), tools_hash(&req.tools)));
         self.inner.send(req, settings, resolve).await
     }
     fn search_schemas(&self) -> bool {

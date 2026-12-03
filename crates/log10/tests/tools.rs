@@ -93,10 +93,16 @@ fn every_builtin_tool_runs_through_exec() {
         &home.join("skills/demo/SKILL.md"),
         "---\nname: demo\ndescription: A demo skill\n---\nDEMO BODY",
     );
-    put(
-        &home.join("plugins/acme/skills/plug/SKILL.md"),
-        "---\ndescription: A plugin skill\n---\nPLUG BODY",
-    );
+    // An installed, approved unit's skill.
+    let files = std::collections::BTreeMap::from([
+        ("extension.toml".to_owned(), b"id = \"acme\"\n".to_vec()),
+        (
+            "skills/plug/SKILL.md".to_owned(),
+            b"---\ndescription: A plugin skill\n---\nPLUG BODY".to_vec(),
+        ),
+    ]);
+    let (_, hash) = log10_host::ext::install_files(&home, &[], "test", &files, false).unwrap();
+    log10_host::ext::approve(&home, &[], "acme", &hash, &|_| Ok(Default::default())).unwrap();
     put(&ws.join("skilldir/SKILL.md"), "in a folder");
     // The owner lets exec run in full mode (the default cap is normal).
     put(

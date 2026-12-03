@@ -1,0 +1,169 @@
+(* Proof scaffolding for statements_memory.mlw. Not frozen; only adds facts.
+
+   M1's chain: (1) the fresh label is in no rule's labels, so under any labels that hold it
+   no allow rule is hit, and `ls ++ strictest` hits the same rules as `strictest`; (2) a
+   label of `ls` that is restricted is named, so it is in `strictest`; (3) so
+   `decide_loose` is the same under both, and every tightening rule (its labels are named)
+   applies under `strictest`; (4) `ls <= ls ++ strictest <= strictest`. *)
+
+module LemmasMemory
+
+  use int.Int
+  use int.MinMax
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use core.Core
+  use memory.Memory
+  use lemmas_core.LemmasCore
+  use lemmas_mono.LemmasMono
+
+  let rec lemma maxl_ge (l: list int)
+    ensures { forall x. mem x l -> x <= maxl l }
+    variant { l }
+  = match l with Nil -> () | Cons _ t -> maxl_ge t end
+
+  lemma fresh_not_named: forall rs m. not (mem (fresh rs m) (named rs m))
+
+  let rec lemma rule_labels_mem (l: list rule)
+    ensures { forall r. mem r l -> subset r.labels (rule_labels l) }
+    variant { l }
+  = match l with Nil -> () | Cons _ t -> rule_labels_mem t end
+
+  let rec lemma restricted_names_mem (l: list (int, list pattern))
+    ensures { forall d. mem d l -> mem (pair_fst d) (restricted_names l) }
+    variant { l }
+  = match l with Nil -> () | Cons _ t -> restricted_names_mem t end
+
+  let rec lemma filter_ext (p q: 'a -> bool) (l: list 'a)
+    requires { forall x. mem x l -> p x = q x }
+    ensures { filter p l = filter q l }
+    variant { l }
+  = match l with Nil -> () | Cons _ t -> filter_ext p q t end
+
+  lemma named_has_rule_labels: forall rs m r.
+    (mem r rs.developer \/ mem r rs.operator \/ mem r rs.answers \/ mem r rs.project_rules
+     \/ mem r rs.votes \/ mem r rs.label_rules \/ mem r m.rules) ->
+    subset r.labels (named rs m)
+
+  lemma named_has_restricted: forall rs m d.
+    mem d rs.restricted -> mem (pair_fst d) (named rs m)
+
+  (* (1) a rule list whose labels are named hits the same rules *)
+  let lemma hits_strict (rl: list rule) (s: subject) (ls: list int) (rs: rules) (m: mandate)
+    requires { forall r. mem r rl -> subset r.labels (named rs m) }
+    ensures { hits rl s (ls ++ strictest rs m) = hits rl s (strictest rs m) }
+  = let st = strictest rs m in
+    assert { forall r. mem r rl -> not (subset st r.labels) };
+    assert { forall r. mem r rl -> not (subset (ls ++ st) r.labels) };
+    assert { forall r. mem r rl -> hit s (ls ++ st) r = hit s st r };
+    filter_ext (hit s (ls ++ st)) (hit s st) rl
+
+  (* (2) *)
+  lemma restricted_strict: forall rs m ls t.
+    restricted_hit rs (ls ++ strictest rs m) t -> restricted_hit rs (strictest rs m) t
+
+  (* (3) *)
+  let lemma loose_strict (s: subject) (rs: rules) (ls: list int) (m: mandate)
+    ensures { decide_loose s rs (ls ++ strictest rs m) m = decide_loose s rs (strictest rs m) m }
+  = let st = strictest rs m in
+    hits_strict rs.developer s ls rs m;
+    hits_strict rs.operator s ls rs m;
+    hits_strict rs.answers s ls rs m;
+    assert { layer rs.developer s (ls ++ st) = layer rs.developer s st };
+    assert { layer rs.operator s (ls ++ st) = layer rs.operator s st };
+    assert { layer rs.answers s (ls ++ st) = layer rs.answers s st };
+    assert { restricted_hit rs (ls ++ st) s.st_target <-> restricted_hit rs st s.st_target }
+
+
+  (* every tightening rule's labels are named, so it applies under `strictest` *)
+  lemma tight_cand: forall s rs ls m r. mem r (tight s rs ls m) ->
+    (mem r rs.project_rules \/ mem r rs.votes \/ mem r rs.label_rules \/ mem r m.rules)
+    /\ matches r s
+
+  lemma tight_back: forall s rs ls m r.
+    (mem r rs.project_rules \/ mem r rs.votes \/ mem r rs.label_rules \/ mem r m.rules) ->
+    matches r s -> subset r.labels ls -> mem r (tight s rs ls m)
+
+  lemma named_in_strictest: forall rs m. subset (named rs m) (strictest rs m)
+
+  lemma tight_strict: forall s rs ls m r.
+    mem r (tight s rs (ls ++ strictest rs m) m) -> mem r (tight s rs (strictest rs m) m)
+
+  let lemma strictest_is_strictest_p (s: subject) (rs: rules) (ls: list int) (m: mandate)
+    ensures { decision_le (decide_touch s rs ls m).dec (decide_touch s rs (strictest rs m) m).dec }
+  = let st = strictest rs m in
+    more_labels_never_loosen_p s rs ls st m;
+    loose_strict s rs ls m;
+    assert { loose_dec s rs (ls ++ st) m = loose_dec s rs st m };
+    assert { decision_le (loose_dec s rs (ls ++ st) m) (loose_dec s rs st m) };
+    roles_refl (match decide_loose s rs st m with (_, r) -> r end);
+    assert { forall r. mem r (tight s rs (ls ++ st) m) -> mem r (tight s rs st m) };
+    touch_mono_gen s rs rs (ls ++ st) st m;
+    assert { decision_le (decide_touch s rs (ls ++ st) m).dec (decide_touch s rs st m).dec }
+
+  (* ---------- rows ---------- *)
+
+  let rec lemma all_labels_mem (rows: list row)
+    ensures { forall r. mem r rows -> subset r.held (all_labels rows) }
+    variant { rows }
+  = match rows with Nil -> () | Cons _ t -> all_labels_mem t end
+
+  let rec lemma all_labels_least (rows: list row) (u: list int)
+    requires { forall r. mem r rows -> subset r.held u }
+    ensures { subset (all_labels rows) u }
+    variant { rows }
+  = match rows with Nil -> () | Cons _ t -> all_labels_least t u end
+
+  let rec lemma any_strict_mem (rows: list row)
+    ensures { any_strict rows = True <-> exists r. mem r rows /\ r.strict = True }
+    variant { rows }
+  = match rows with Nil -> () | Cons _ t -> any_strict_mem t end
+
+  lemma all_labels_one: forall r. all_labels (Cons r Nil) = r.held ++ Nil
+
+  lemma carried_covers: forall rows top r. mem r rows -> subset r.held (carried rows top)
+
+  lemma carried_top: forall rows top r.
+    mem r rows -> r.strict = True -> subset top (carried rows top)
+
+  let lemma carried_le (rows: list row) (top u: list int)
+    requires { forall r. mem r rows -> subset r.held u }
+    requires { forall r. mem r rows -> r.strict = True -> subset top u }
+    ensures { subset (carried rows top) u }
+  = all_labels_least rows u
+
+  let lemma carried_one (r: row) (rows: list row) (top: list int)
+    requires { mem r rows }
+    ensures { subset (carried (Cons r Nil) top) (carried rows top) }
+  = carried_le (Cons r Nil) top (carried rows top)
+
+  let lemma carried_never_looser_p (s: subject) (rs: rules) (m: mandate) (rows: list row)
+    (r: row)
+    requires { mem r rows }
+    ensures { decision_le (decide_touch s rs (carried (Cons r Nil) (strictest rs m)) m).dec
+        (decide_touch s rs (carried rows (strictest rs m)) m).dec }
+  = carried_one r rows (strictest rs m);
+    decide_touch_labels_mono s rs (carried (Cons r Nil) (strictest rs m))
+      (carried rows (strictest rs m)) m
+
+  let lemma merge_same (rows: list row) (top: list int)
+    ensures { subset (carried (Cons (merge rows) Nil) top) (carried rows top)
+      /\ subset (carried rows top) (carried (Cons (merge rows) Nil) top) }
+  = assert { all_labels (Cons (merge rows) Nil) = all_labels rows ++ Nil };
+    assert { any_strict (Cons (merge rows) Nil) = any_strict rows }
+
+  let lemma save_keeps (r: row) (ctx top: list int)
+    ensures { subset (carried (Cons r Nil) top) (carried (Cons (save_row (Some r) ctx) Nil) top) }
+  = assert { all_labels (Cons (save_row (Some r) ctx) Nil) = (r.held ++ ctx) ++ Nil };
+    assert { any_strict (Cons (save_row (Some r) ctx) Nil) = any_strict (Cons r Nil) }
+
+  let lemma save_ctx (prev: option row) (ctx top: list int)
+    ensures { subset ctx (carried (Cons (save_row prev ctx) Nil) top) }
+  = match prev with
+    | None -> assert { all_labels (Cons (save_row prev ctx) Nil) = ctx ++ Nil }
+    | Some r -> assert { all_labels (Cons (save_row prev ctx) Nil) = (r.held ++ ctx) ++ Nil }
+    end
+
+end

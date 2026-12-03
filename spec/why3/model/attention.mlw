@@ -1,0 +1,355 @@
+(* The attention queue with the verdict join and `withdraw`: crates/log10-kernel/src/attention.rs
+   (Attention::ask, answer, withdraw, scopes, join_with).
+
+   Each mutating method is a function from the queue to (result, queue after): an error
+   returns the queue it was given (the Rust code mutates only after every check).
+   Abstractions: details and `used` are left out; label sets and role sets are canonical
+   (sorted, duplicate-free) lists, equal as lists iff equal as sets; a Grant is identified by
+   its subject (tool, touch, arguments hash), as `Grant::mint` copies exactly those; an
+   instance key is an opaque id (name.mlw proves its preimage injective).
+   `i_hist` is a GHOST field: the verdict of each waiter, in join order. It never
+   influences any result; the statements about "each waiter's own verdict" read it. *)
+
+module Attention
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use verdict.Verdict
+  use seal.Seal
+
+  (* mirrors crates/log10-kernel/src/key.rs:Subject (scope key and instance key) *)
+  type subj = { sj_key: scope_key; sj_ik: int }
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Pending *)
+  type pending = {
+    p_root: int;
+    p_waiter: int;
+    p_subj: subj;
+    p_labels: list int;
+    p_verdict: verdict;
+  }
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Instance *)
+  type instance = {
+    i_subj: subj;
+    i_verdict: verdict;
+    i_waiters: list int;
+    i_hist: list verdict;
+  }
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Card *)
+  type card = {
+    c_req: int;
+    c_root: int;
+    c_scope: scope_key;
+    c_labels: list int;
+    c_insts: list instance;
+  }
+
+  predicate asks (v: verdict) = v.dec = AskD \/ v.dec = AskHuman
+
+  predicate disjoint (a b: list int) = forall x. mem x a -> not (mem x b)
+
+  (* `(Some(a), Some(b)) if a.is_disjoint(b)` *)
+  predicate clash (a b: verdict) =
+    match a.v_roles with
+    | Some x -> (match b.v_roles with Some y -> disjoint x y | None -> false end)
+    | None -> false
+    end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:Verdict::join_with (without `used`) *)
+  function join_verdict (a b: verdict) : verdict =
+    finish (decision_join a.dec b.dec) (meet a.v_roles b.v_roles) (a.flr || b.flr)
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Instance::new *)
+  function new_inst (p: pending) : instance =
+    { i_subj = p.p_subj; i_verdict = p.p_verdict; i_waiters = Cons p.p_waiter Nil;
+      i_hist = Cons p.p_verdict Nil }
+
+  (* the join branch of Attention::ask *)
+  function join_inst (i: instance) (p: pending) : instance =
+    { i_subj = i.i_subj; i_verdict = join_verdict i.i_verdict p.p_verdict;
+      i_waiters = i.i_waiters ++ Cons p.p_waiter Nil;
+      i_hist = i.i_hist ++ Cons p.p_verdict Nil }
+
+  (* `c.root == p.root && c.scope == scope && c.labels == p.labels` *)
+  predicate card_matches (c: card) (p: pending) =
+    c.c_root = p.p_root /\ c.c_scope = p.p_subj.sj_key /\ c.c_labels = p.p_labels
+
+  function new_card (req: int) (p: pending) : card =
+    { c_req = req; c_root = p.p_root; c_scope = p.p_subj.sj_key; c_labels = p.p_labels;
+      c_insts = Cons (new_inst p) Nil }
+
+  (* inside a card: join onto the instance with the same key (None = DisjointRoles), or push
+     a new instance at the end *)
+  function add_inst (is: list instance) (p: pending) : option (list instance) =
+    match is with
+    | Nil -> Some (Cons (new_inst p) Nil)
+    | Cons i r ->
+      if i.i_subj.sj_ik = p.p_subj.sj_ik then
+        (if clash i.i_verdict p.p_verdict then None else Some (Cons (join_inst i p) r))
+      else match add_inst r p with
+        | None -> None
+        | Some r' -> Some (Cons i r')
+        end
+    end
+
+  type found = Found int (list card) | FoundErr | Missing
+
+  (* `self.cards.iter_mut().find(card_matches)` and what is done to that card *)
+  function ask_found (q: list card) (p: pending) : found =
+    match q with
+    | Nil -> Missing
+    | Cons c r ->
+      if card_matches c p then
+        (match add_inst c.c_insts p with
+         | None -> FoundErr
+         | Some is' -> Found c.c_req
+             (Cons { c_req = c.c_req; c_root = c.c_root; c_scope = c.c_scope;
+                     c_labels = c.c_labels; c_insts = is' } r)
+         end)
+      else match ask_found r p with
+        | Found id r' -> Found id (Cons c r')
+        | FoundErr -> FoundErr
+        | Missing -> Missing
+        end
+    end
+
+  (* mirrors crates/log10-kernel/src/attention.rs:AskError; the queue after the call *)
+  type ask_res = AskOk int (list card) | AskDisjoint (list card) | AskDup (list card)
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Attention::ask *)
+  function ask (q: list card) (req: int) (p: pending) : ask_res =
+    match ask_found q p with
+    | Found id q' -> AskOk id q'
+    | FoundErr -> AskDisjoint q
+    | Missing ->
+      if exists c. mem c q /\ c.c_req = req then AskDup q
+      else AskOk req (q ++ Cons (new_card req p) Nil)
+    end
+
+  (* ---- answer ---- *)
+
+  (* mirrors crates/log10-kernel/src/attention.rs:AnswerError *)
+  type anserr = Unknown | NotOffered | NotAllowed
+
+  type scoped = { sc_scope: scp; sc_rule: arule }
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Resolved; `rs_inst` is the answered
+     instance, kept for the statements *)
+  type resolved = {
+    rs_root: int;
+    rs_waiters: list int;
+    rs_grants: list subj;
+    rs_rule: option scoped;
+    rs_record: admin;
+    rs_inst: instance;
+  }
+
+  type ans_res = AnsOk resolved (list card) | AnsErr anserr (list card)
+
+  (* mirrors crates/log10-kernel/src/attention.rs:scopes *)
+  function offered (v: verdict) : list scp =
+    if v.flr || v.v_roles <> None then Cons Once Nil
+    else Cons Once (Cons Session (Cons Run (Cons Always Nil)))
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Attention::answer (`allowed`) *)
+  predicate allowed_by (v: verdict) (b: byk) =
+    match b with
+    | Reviewer -> v.dec = AskD
+    | Operator r -> (match v.v_roles with None -> true | Some rs -> mem r rs end)
+    end
+
+  function find_inst (is: list instance) (ik: int) : option instance =
+    match is with
+    | Nil -> None
+    | Cons i r -> if i.i_subj.sj_ik = ik then Some i else find_inst r ik
+    end
+
+  predicate has_inst (c: card) (ik: int) = find_inst c.c_insts ik <> None
+
+  (* `card.instances.remove(ii)`: the first instance with that key *)
+  function remove_inst (is: list instance) (ik: int) : list instance =
+    match is with
+    | Nil -> Nil
+    | Cons i r -> if i.i_subj.sj_ik = ik then r else Cons i (remove_inst r ik)
+    end
+
+  let rec function repeat_subj (x: subj) (n: int) : list subj variant { n } =
+    if n <= 0 then Nil else Cons x (repeat_subj x (n - 1))
+
+  (* `Grant::mint` once per waiter, on Allow *)
+  function grants_of (i: instance) (c: choice) : list subj =
+    match c with CAllow -> repeat_subj i.i_subj (length i.i_waiters) | CDeny -> Nil end
+
+  (* the Resolved built from an answered instance of card c *)
+  function resolved_of (c: card) (i: instance) (a: answer) : resolved =
+    { rs_root = c.c_root; rs_waiters = i.i_waiters; rs_grants = grants_of i a.a_choice;
+      rs_rule = (match a.a_scope with
+        | Once -> None
+        | sc -> Some { sc_scope = sc; sc_rule = answer_rule c.c_scope c.c_labels a.a_choice }
+        end);
+      rs_record = { ad_req = c.c_req; ad_inst = i.i_subj.sj_ik; ad_key = c.c_scope;
+                    ad_labels = c.c_labels; ad_choice = a.a_choice; ad_scope = a.a_scope;
+                    ad_by = a.a_by };
+      rs_inst = i }
+
+  (* the checks and the removal, on the located card c (followed by r) *)
+  function act (c: card) (r: list card) (a: answer) : ans_res =
+    match find_inst c.c_insts a.a_inst with
+    | None -> AnsErr Unknown (Cons c r)
+    | Some i ->
+      if not (mem a.a_scope (offered i.i_verdict)) then AnsErr NotOffered (Cons c r)
+      else if not (allowed_by i.i_verdict a.a_by) then AnsErr NotAllowed (Cons c r)
+      else
+        let rest = remove_inst c.c_insts a.a_inst in
+        AnsOk (resolved_of c i a)
+          (match rest with
+           | Nil -> r
+           | _ -> Cons { c_req = c.c_req; c_root = c.c_root; c_scope = c.c_scope;
+                         c_labels = c.c_labels; c_insts = rest } r
+           end)
+    end
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Attention::answer: the first card with the
+     request that holds the instance *)
+  function answer_in (q: list card) (a: answer) : ans_res =
+    match q with
+    | Nil -> AnsErr Unknown Nil
+    | Cons c r ->
+      if c.c_req = a.a_req /\ has_inst c a.a_inst then act c r a
+      else match answer_in r a with
+        | AnsOk res r' -> AnsOk res (Cons c r')
+        | AnsErr e r' -> AnsErr e (Cons c r')
+        end
+    end
+
+  (* ---- withdraw ---- *)
+
+  function drop_waiter (w: int) (ws: list int) : list int =
+    match ws with
+    | Nil -> Nil
+    | Cons x r -> if x = w then drop_waiter w r else Cons x (drop_waiter w r)
+    end
+
+  (* `i.waiters.retain(|x| x != w)`, then `instances.retain(|i| !i.waiters.is_empty())` *)
+  function withdraw_insts (w: int) (is: list instance) : list instance =
+    match is with
+    | Nil -> Nil
+    | Cons i r ->
+      let ws = drop_waiter w i.i_waiters in
+      match ws with
+      | Nil -> withdraw_insts w r
+      | _ -> Cons { i_subj = i.i_subj; i_verdict = i.i_verdict; i_waiters = ws;
+                    i_hist = i.i_hist } (withdraw_insts w r)
+      end
+    end
+
+  type wres = { w_q: list card; w_gone: list int }
+
+  (* mirrors crates/log10-kernel/src/attention.rs:Attention::withdraw *)
+  function withdraw (q: list card) (w: int) : wres =
+    match q with
+    | Nil -> { w_q = Nil; w_gone = Nil }
+    | Cons c r ->
+      let is = withdraw_insts w c.c_insts in
+      let rest = withdraw r w in
+      match is with
+      | Nil -> { w_q = rest.w_q; w_gone = Cons c.c_req rest.w_gone }
+      | _ -> { w_q = Cons { c_req = c.c_req; c_root = c.c_root; c_scope = c.c_scope;
+                            c_labels = c.c_labels; c_insts = is } rest.w_q;
+               w_gone = rest.w_gone }
+      end
+    end
+
+  (* ---- specification predicates (used by the statements, not by the model) ---- *)
+
+  (* a verdict as `finish` makes it: no empty role set *)
+  predicate wf_v (v: verdict) = asks v /\ v.v_roles <> Some Nil
+
+  predicate wf_p (p: pending) = wf_v p.p_verdict
+
+  (* A4, instance keys unique within a card *)
+  predicate uniq_ik (is: list instance) =
+    match is with
+    | Nil -> true
+    | Cons i r -> (forall j. mem j r -> i.i_subj.sj_ik <> j.i_subj.sj_ik) /\ uniq_ik r
+    end
+
+  (* A4, request ids unique across cards *)
+  predicate uniq_req (q: list card) =
+    match q with
+    | Nil -> true
+    | Cons c r -> (forall d. mem d r -> c.c_req <> d.c_req) /\ uniq_req r
+    end
+
+  (* A4, (root, scope key, labels) unique across cards *)
+  predicate uniq_key (q: list card) =
+    match q with
+    | Nil -> true
+    | Cons c r ->
+      (forall d. mem d r -> not (c.c_root = d.c_root /\ c.c_scope = d.c_scope
+        /\ c.c_labels = d.c_labels)) /\ uniq_key r
+    end
+
+  (* the ghost relation of A2 and A6: the stored verdict is at least as strict as each
+     waiter's own, its roles are inside each restriction, its floor is their OR *)
+  predicate roles_dom (v h: verdict) =
+    match h.v_roles with
+    | None -> true
+    | Some rh -> (match v.v_roles with Some rv -> subset rv rh | None -> false end)
+    end
+
+  predicate dominates (v h: verdict) =
+    decision_rank h.dec <= decision_rank v.dec /\ roles_dom v h
+    /\ (h.flr = True -> v.flr = True)
+
+  predicate flr_in (hs: list verdict) =
+    match hs with Nil -> false | Cons h r -> h.flr = True \/ flr_in r end
+
+  predicate hist_ok (i: instance) =
+    (forall h. mem h i.i_hist -> dominates i.i_verdict h)
+    /\ (i.i_verdict.flr = True <-> flr_in i.i_hist)
+
+  predicate good_inst (i: instance) = i.i_waiters <> Nil /\ wf_v i.i_verdict /\ hist_ok i
+
+  (* A4: the invariant: the five listed conditions (unique request ids, unique
+     (root, scope, labels), unique instance keys per card, no empty card or instance, every
+     verdict asks), plus what the proofs of A2 and A6 and the induction need:
+     `v_roles <> Some Nil` (what `finish` leaves) and the ghost relation `hist_ok` *)
+  predicate card_ok (c: card) =
+    c.c_insts <> Nil /\ uniq_ik c.c_insts /\ (forall i. mem i c.c_insts -> good_inst i)
+
+  predicate all_ok (q: list card) =
+    match q with Nil -> true | Cons c r -> card_ok c /\ all_ok r end
+
+  predicate inv (q: list card) = uniq_req q /\ uniq_key q /\ all_ok q
+
+
+  (* instances and waiters in a queue *)
+  function n_insts (q: list card) : int =
+    match q with Nil -> 0 | Cons c r -> length c.c_insts + n_insts r end
+
+  function n_waiters_i (is: list instance) : int =
+    match is with Nil -> 0 | Cons i r -> length i.i_waiters + n_waiters_i r end
+
+  function n_waiters (q: list card) : int =
+    match q with Nil -> 0 | Cons c r -> n_waiters_i c.c_insts + n_waiters r end
+
+  function occ_l (w: int) (ws: list int) : int =
+    match ws with Nil -> 0 | Cons x r -> (if x = w then 1 else 0) + occ_l w r end
+
+  function occ_i (w: int) (is: list instance) : int =
+    match is with
+    | Nil -> 0
+    | Cons i r -> occ_l w i.i_waiters + occ_i w r
+    end
+
+  function occ (w: int) (q: list card) : int =
+    match q with Nil -> 0 | Cons c r -> occ_i w c.c_insts + occ w r end
+
+end

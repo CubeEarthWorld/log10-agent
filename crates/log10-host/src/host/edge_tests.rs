@@ -674,18 +674,17 @@ async fn a_stashed_request_equals_a_fresh_projection_and_never_outlives_a_change
     let (h, _r) = open("req-cache", Rc::clone(&model)).await;
     say(&h, "hello").await.unwrap();
     let live = h.get(&sid()).unwrap();
-    let c = live.config().unwrap();
-    let fresh = h.request(&live, &c);
+    let fresh = h.request(&live);
     let len = live.entries.borrow().len();
     // A hit: the same request, taken once.
     *live.request.borrow_mut() = Some((len, fresh.clone()));
-    assert_eq!(h.request(&live, &c), fresh);
+    assert_eq!(h.request(&live), fresh);
     assert!(live.request.borrow().is_none());
     // Mail arrives between `maybe_compact` and the round.
     *live.request.borrow_mut() = Some((len, fresh.clone()));
     h.say_host(&live, "mail").await.unwrap();
     assert!(live.request.borrow().is_none(), "a push drops the stash");
-    let after_mail = h.request(&live, &c);
+    let after_mail = h.request(&live);
     assert_ne!(after_mail, fresh);
     // A Fold.
     *live.request.borrow_mut() = Some((live.entries.borrow().len(), after_mail.clone()));
@@ -697,11 +696,11 @@ async fn a_stashed_request_equals_a_fresh_projection_and_never_outlives_a_change
     )
     .await
     .unwrap();
-    let after_fold = h.request(&live, &c);
+    let after_fold = h.request(&live);
     assert_ne!(after_fold, after_mail);
     // A stash made at another length is refused even if nothing cleared it.
     *live.request.borrow_mut() = Some((0, fresh));
-    let again = h.request(&live, &c);
+    let again = h.request(&live);
     assert_eq!(again, after_fold);
 }
 
@@ -735,7 +734,7 @@ async fn the_round_sends_the_stashed_projection_and_a_refresh_discards_it() {
         .as_ref()
         .map(|(_, r)| r.clone())
         .unwrap();
-    assert_eq!(stashed, h.request(&live, &live.config().unwrap()));
+    assert_eq!(stashed, h.request(&live));
     assert!(live.request.borrow().is_none(), "request() takes it");
     assert!(h.maybe_compact(&live, 0).await.unwrap());
     h.round(&live, false).await.unwrap();

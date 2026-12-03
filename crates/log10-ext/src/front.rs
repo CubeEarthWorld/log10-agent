@@ -58,6 +58,23 @@ impl Extension for Front {
         "front"
     }
 
+    /// Its own unit, and the screen parts (extensions.md §6.7): statistics, changes and the
+    /// file view. They bring nothing to the Host; turned off, the screens hide them.
+    fn units(&self) -> Vec<log10_host::ext::Manifest> {
+        let mut v = vec![log10_host::ext::Manifest::builtin("front")];
+        for (id, name) in [
+            ("stats", "統計"),
+            ("diff", "変更"),
+            ("files-view", "ファイルビュー"),
+        ] {
+            let mut m = log10_host::ext::Manifest::builtin(id);
+            m.name = name.into();
+            m.front = true;
+            v.push(m);
+        }
+        v
+    }
+
     fn tools(&self) -> Vec<Rc<dyn Tool>> {
         vec![
             tool(
@@ -349,6 +366,10 @@ mod tests {
             session: &id,
             cell: &cell,
             cancel,
+            rules: &Default::default(),
+            mandate: &[],
+            labels: log10_proto::Labels::default(),
+            role: "",
         };
         t.run_as_operator(args, vec![], cx, &op, log).await
     }
@@ -407,6 +428,10 @@ mod tests {
                     session: &id,
                     cell: &cell,
                     cancel,
+                    rules: &Default::default(),
+                    mandate: &[],
+                    labels: log10_proto::Labels::default(),
+                    role: "",
                 },
             )
             .await;

@@ -17,7 +17,13 @@ struct Pending {
     scopes: Vec<Scope>,
     /// The card as the person saw it; another content is another question.
     content: String,
+    /// What the instance approves for good (an MCP server's command, `svc:mcp-approve/…`): an
+    /// allow needs the person's yes outside the page too (extensions.md §3.2).
+    approves: Option<String>,
 }
+
+/// Approvals that raise trust for good, by the target their tool declares.
+const TRUST_TARGETS: [&str; 1] = ["svc:mcp-approve/"];
 
 #[derive(Default)]
 pub(crate) struct Gate {
@@ -122,6 +128,12 @@ impl Gate {
                     instance: instance.clone(),
                     scopes,
                     content,
+                    approves: c
+                        .instances
+                        .iter()
+                        .find(|i| i.key == instance)
+                        .map(|i| i.touch.target.0.clone())
+                        .filter(|t| TRUST_TARGETS.iter().any(|p| t.starts_with(p))),
                 },
             );
             self.by_key.insert(key, n.clone());
@@ -137,6 +149,11 @@ impl Gate {
         if let Some(n) = self.by_key.remove(key) {
             self.by_nonce.remove(&n);
         }
+    }
+
+    /// What allowing this nonce's instance approves for good, if anything.
+    pub(crate) fn approves(&self, nonce: &str) -> Option<String> {
+        self.by_nonce.get(nonce).and_then(|p| p.approves.clone())
     }
 
     /// Every nonce still valid, for a page that reloaded.

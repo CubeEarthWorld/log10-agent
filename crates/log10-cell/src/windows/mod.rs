@@ -41,7 +41,10 @@ pub use acl::{
 pub use toolchain::{
     Access, MAX_COPY_BYTES, MAX_COPY_FILES, ToolDir, classify, survey, unavailable_commands,
 };
-pub use trust::{TrustReport, is_trusted, origin, revoke, set_origin, trust, trusted_folders};
+pub use trust::{
+    TrustReport, is_trusted, is_trusted_read, origin, revoke, set_origin, trust, trust_read,
+    trusted_folders,
+};
 
 use acl::wide;
 use std::collections::BTreeMap;
@@ -168,6 +171,9 @@ pub struct CellSpec {
     /// Read-write for the container. Must be trusted, not a link, a drive root or the user
     /// profile.
     pub workspace: PathBuf,
+    /// The workspace is only read (granted by [`trust_read`]): nothing is created in it and the
+    /// cell's TEMP and profile folders stay the AppContainer's own.
+    pub read_only: bool,
     /// The cell's environment as resolved by the host (PATH, LIB, INCLUDE, RUSTUP_HOME…).
     /// Nothing else of the host's environment is passed except `MACHINE_ENV`.
     pub env: Vec<(OsString, OsString)>,
@@ -320,7 +326,11 @@ pub fn enter(spec: &CellSpec) -> io::Result<(Child, CellReport)> {
             "workspace is not a directory (or is a link)",
         ));
     }
-    if !is_trusted(&spec.home, ws)? {
+    let trusted = match spec.read_only {
+        true => is_trusted_read(&spec.home, ws)?,
+        false => is_trusted(&spec.home, ws)?,
+    };
+    if !trusted {
         return Err(io::Error::other(format!(
             "workspace is not trusted: {} (trust it first)",
             ws.display()
@@ -378,12 +388,14 @@ fn cell_env(
     // GetTempPath inside an AppContainer resolves to %LOCALAPPDATA%\Packages\<name>\AC\Temp.
     let ac_temp = local.join("Packages").join(profile).join("AC").join("Temp");
     let roaming = home.join("AppData").join("Roaming");
-    for d in [
+    // A read-only workspace gets nothing created in it, and no in-workspace folders below.
+    let dirs = [
         cell.join("tmp"),
         cell.join("cargo"),
         ac_temp,
         roaming.clone(),
-    ] {
+    ];
+    for d in dirs.iter().filter(|_| !spec.read_only) {
         fs::create_dir_all(d)?;
     }
     let mut env: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
@@ -400,7 +412,7 @@ fn cell_env(
     let ps = sys.join(r"WindowsPowerShell\v1.0");
     let path = std::env::join_paths([sys.clone(), root.clone().into(), ps]).unwrap_or_default();
     put("PATH".as_ref(), path);
-    for (k, v) in [
+    let in_workspace = [
         ("TEMP", cell.join("tmp")),
         ("TMP", cell.join("tmp")),
         ("CARGO_HOME", cell.join("cargo")),
@@ -408,7 +420,28 @@ fn cell_env(
         ("HOME", home),
         ("APPDATA", roaming),
         ("LOCALAPPDATA", local),
-    ] {
+    ];
+    // Read-only: the profile folders are the user's (an AppContainer process is not created
+    // without them; the cell cannot open them), and TEMP is the container's own folder, which
+    // `CreateAppContainerProfile` made and only this container may write.
+    let own = |k: &str| host(k).map(PathBuf::from).unwrap_or_default();
+    let ac = own("LOCALAPPDATA")
+        .join("Packages")
+        .join(profile)
+        .join("AC")
+        .join("Temp");
+    let read_only = [
+        ("TEMP", ac.clone()),
+        ("TMP", ac),
+        ("USERPROFILE", own("USERPROFILE")),
+        ("APPDATA", own("APPDATA")),
+        ("LOCALAPPDATA", own("LOCALAPPDATA")),
+    ];
+    let vars: Vec<(&str, PathBuf)> = match spec.read_only {
+        true => read_only.into(),
+        false => in_workspace.into(),
+    };
+    for (k, v) in vars {
         put(k.as_ref(), v.into());
     }
     for (k, v) in &spec.env {

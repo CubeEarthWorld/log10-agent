@@ -133,9 +133,49 @@ impl FakeHome {
     }
 }
 
+impl FakeHome {
+    /// Adds an installed unit `id` holding `files`, approved (`approve`) or only installed.
+    pub fn with_unit(mut self, id: &str, files: &[(&str, &str)], approve: bool) -> Self {
+        let table: std::collections::BTreeMap<String, String> = files
+            .iter()
+            .map(|(p, t)| ((*p).to_owned(), log10_host::ext::file_hash(t.as_bytes())))
+            .collect();
+        let hash = log10_host::ext::unit_hash(&table);
+        let dir = log10_host::ext::version_dir(id, &hash);
+        for (p, t) in files {
+            self.0.insert(format!("{dir}/{p}"), (*t).to_owned());
+        }
+        let mut st: log10_host::ext::State = self
+            .0
+            .get(log10_host::ext::STATE_FILE)
+            .and_then(|t| serde_json::from_str(t).ok())
+            .unwrap_or_default();
+        st.insert(
+            id.to_owned(),
+            log10_host::ext::Row {
+                model: true,
+                install: Some("i".into()),
+                hash: Some(hash.clone()),
+                approved: approve.then_some(hash),
+                files: if approve { table } else { Default::default() },
+                ..Default::default()
+            },
+        );
+        self.0.insert(
+            log10_host::ext::STATE_FILE.into(),
+            serde_json::to_string(&st).unwrap_or_default(),
+        );
+        self
+    }
+}
+
 impl Home for FakeHome {
     fn read(&self, rel: &str) -> Option<String> {
         self.0.get(rel).cloned()
+    }
+
+    fn read_bytes(&self, rel: &str) -> Option<Vec<u8>> {
+        self.0.get(rel).map(|t| t.as_bytes().to_vec())
     }
 
     fn list(&self, rel: &str) -> Vec<String> {
@@ -148,24 +188,5 @@ impl Home for FakeHome {
             .map(str::to_owned)
             .collect();
         names.into_iter().collect()
-    }
-}
-
-/// A home that keeps what is written to it.
-#[derive(Default)]
-pub struct MemHome(pub RefCell<HashMap<String, String>>);
-
-impl Home for MemHome {
-    fn read(&self, rel: &str) -> Option<String> {
-        self.0.borrow().get(rel).cloned()
-    }
-
-    fn list(&self, _: &str) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn write(&self, rel: &str, text: &str) -> Result<(), String> {
-        self.0.borrow_mut().insert(rel.to_owned(), text.to_owned());
-        Ok(())
     }
 }

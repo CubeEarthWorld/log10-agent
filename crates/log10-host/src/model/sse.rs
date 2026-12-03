@@ -32,7 +32,7 @@ fn retry(m: impl Into<String>) -> ModelError {
 
 /// A provider error object (`type`/`code` + `message` + optional OpenRouter `metadata.raw`)
 /// classified like an HTTP status.
-fn api_error(e: &Value) -> ModelError {
+pub fn api_error(e: &Value) -> ModelError {
     let code = format!("{}{}", str_of(e, "type"), str_of(e, "code"));
     let mut msg = str_of(e, "message").chars().take(200).collect::<String>();
     if let Some(raw) = e.pointer("/metadata/raw").and_then(Value::as_str)
@@ -64,7 +64,7 @@ fn arguments(raw: &str) -> Result<Value, ModelError> {
 /// the model so instead of asking again for the same cut answer. `bad` marks such a call.
 fn args_of(raw: &str, cut: bool, bad: &mut bool) -> Result<Json, ModelError> {
     match arguments(raw) {
-        Ok(v) => Ok(Json(v.to_string())),
+        Ok(v) => Ok(Json(super::encode::sorted_string(&v))),
         Err(_) if cut => {
             *bad = true;
             Ok(Json(raw.to_owned()))
@@ -293,7 +293,7 @@ impl Chat {
             match f.get("arguments") {
                 Some(Value::String(a)) => e.2.push_str(a),
                 // A server that sends the arguments as an object sends them whole.
-                Some(a @ Value::Object(_)) => e.2 = a.to_string(),
+                Some(a @ Value::Object(_)) => e.2 = super::encode::sorted_string(a),
                 _ => {}
             }
             if let Some(ec) = tc.get("extra_content")

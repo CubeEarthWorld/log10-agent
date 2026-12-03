@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="log10">
+  <title>log10 - levels</title>
+  <rect width="512" height="512" rx="112" fill="#000"/>
+  <!-- frame (1, 0)-(10, 1); curve y = log10 x; level lines y = 1/5 .. 4/5 run from the curve (x = 10^y) to the right edge -->
+  <g fill="none" stroke="#FFF" stroke-width="20" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="96" y="96" width="320" height="320"/>
+    <path d="M116.8 352H416M149.76 288H416M201.99 224H416M284.78 160H416"/>
+    <path d="M96 416C99.41 402.67 103.31 389.33 107.86 376C112.41 362.67 117.61 349.33 123.67 336C129.74 322.67 136.67 309.33 144.76 296C152.85 282.67 162.09 269.33 172.88 256C183.67 242.67 196 229.33 210.38 216C224.77 202.67 241.21 189.33 260.39 176C279.57 162.67 301.49 149.33 327.07 136C352.65 122.67 381.89 109.33 416 96"/>
+  </g>
+</svg>

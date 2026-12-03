@@ -111,7 +111,7 @@ fn ext_lists_the_builtin_extension() {
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(
         String::from_utf8(o.stdout).unwrap().lines().next(),
-        Some("files")
+        Some("files (built in): on")
     );
 }
 

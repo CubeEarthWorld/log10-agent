@@ -174,7 +174,7 @@ impl<S: Store, M: Model> Host<S, M> {
         let Ok(c) = root.config() else {
             return (String::new(), Review::Deny("no config".into()));
         };
-        let model_id = self.role_data(&c.role).models.reviewer.unwrap_or(c.model);
+        let model_id = root.role.models.reviewer.clone().unwrap_or(c.model);
         if self.check_model_labels(&root, &model_id).is_err() {
             return (String::new(), Review::Escalate);
         }

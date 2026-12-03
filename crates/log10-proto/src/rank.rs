@@ -222,6 +222,172 @@ pub fn rank(docs: &[Doc<'_>], query: &str, limit: usize) -> Ranked {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Postings {
+    name: Vec<(usize, usize)>,
+    desc: Vec<(usize, usize)>,
+}
+
+/// Pre-tokenized inverted BM25 index over a fixed set of [`Doc`]s; matches [`rank`] identically
+/// without re-tokenizing the corpus on every search.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Index {
+    names: Vec<String>,
+    names_lower: Vec<String>,
+    shorts_lower: Vec<String>,
+    name_lens: Vec<usize>,
+    desc_lens: Vec<usize>,
+    avg_name: f64,
+    avg_desc: f64,
+    postings: std::collections::BTreeMap<String, Postings>,
+}
+
+impl Index {
+    pub fn new(docs: &[Doc<'_>]) -> Self {
+        use std::collections::BTreeMap;
+        let m = docs.len();
+        let mut names = Vec::with_capacity(m);
+        let mut names_lower = Vec::with_capacity(m);
+        let mut shorts_lower = Vec::with_capacity(m);
+        let mut name_lens = Vec::with_capacity(m);
+        let mut desc_lens = Vec::with_capacity(m);
+        let mut postings: BTreeMap<String, Postings> = BTreeMap::new();
+        let mut total_name = 0usize;
+        let mut total_desc = 0usize;
+        let mut buf = String::new();
+        for (i, d) in docs.iter().enumerate() {
+            names.push(d.name.to_owned());
+            names_lower.push(d.name.to_lowercase());
+            shorts_lower.push(d.short.to_lowercase());
+            let mut nl = 0usize;
+            for_each_token(d.name, &mut buf, |w| {
+                nl += 1;
+                let entry = if let Some(p) = postings.get_mut(w) {
+                    p
+                } else {
+                    postings.entry(w.to_owned()).or_default()
+                };
+                if let Some(last) = entry.name.last_mut()
+                    && last.0 == i
+                {
+                    last.1 += 1;
+                } else {
+                    entry.name.push((i, 1));
+                }
+            });
+            name_lens.push(nl);
+            total_name += nl;
+            let mut dl = 0usize;
+            for_each_token(d.description, &mut buf, |w| {
+                dl += 1;
+                let entry = if let Some(p) = postings.get_mut(w) {
+                    p
+                } else {
+                    postings.entry(w.to_owned()).or_default()
+                };
+                if let Some(last) = entry.desc.last_mut()
+                    && last.0 == i
+                {
+                    last.1 += 1;
+                } else {
+                    entry.desc.push((i, 1));
+                }
+            });
+            desc_lens.push(dl);
+            total_desc += dl;
+        }
+        let n = m as f64;
+        let avg = |total: usize| (total as f64 / n.max(1.0)).max(1.0);
+        Self {
+            names,
+            names_lower,
+            shorts_lower,
+            name_lens,
+            desc_lens,
+            avg_name: avg(total_name),
+            avg_desc: avg(total_desc),
+            postings,
+        }
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> Ranked {
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+        const NAME_W: f64 = 3.0;
+        let q = query.trim();
+        let n = self.names.len() as f64;
+        let mut qt = tokens(q);
+        qt.sort();
+        qt.dedup();
+        let mut scores: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+        for (i, (nl, sl)) in self.names_lower.iter().zip(&self.shorts_lower).enumerate() {
+            if nl.eq_ignore_ascii_case(q) || sl.eq_ignore_ascii_case(q) {
+                scores.insert(i, f64::INFINITY);
+            }
+        }
+        let bm25 = |tf: usize, field_len: usize, avg_len: f64, df: usize| {
+            let tf = tf as f64;
+            let idf = (1.0 + (n - df as f64 + 0.5) / (df as f64 + 0.5)).ln();
+            idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * field_len as f64 / avg_len))
+        };
+        for tok in &qt {
+            let Some(p) = self.postings.get(tok.as_str()) else {
+                continue;
+            };
+            let dn = p.name.len();
+            for &(i, tf) in &p.name {
+                let nl = self.name_lens.get(i).copied().unwrap_or(0);
+                let s = NAME_W * bm25(tf, nl, self.avg_name, dn);
+                *scores.entry(i).or_insert(0.0) += s;
+            }
+            let dd = p.desc.len();
+            for &(i, tf) in &p.desc {
+                let dl = self.desc_lens.get(i).copied().unwrap_or(0);
+                let s = bm25(tf, dl, self.avg_desc, dd);
+                *scores.entry(i).or_insert(0.0) += s;
+            }
+        }
+        let mut scored: Vec<(f64, usize)> = scores
+            .into_iter()
+            .filter(|(_, s)| *s > 0.0)
+            .map(|(i, s)| (s, i))
+            .collect();
+        let name = |i: usize| self.names.get(i).map_or("", String::as_str);
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| name(a.1).cmp(name(b.1))));
+        if !scored.is_empty() {
+            return Ranked {
+                hits: scored.into_iter().take(limit).map(|(_, i)| i).collect(),
+                suggested: false,
+                corrected: false,
+            };
+        }
+        let ql: String = q.to_lowercase().chars().take(64).collect();
+        let max = (ql.chars().count() / 3).max(2);
+        let mut near: Vec<(usize, usize)> = self
+            .names_lower
+            .iter()
+            .zip(&self.shorts_lower)
+            .enumerate()
+            .map(|(i, (nl, sl))| (distance(&ql, sl).min(distance(&ql, nl)), i))
+            .filter(|(d, _)| *d <= max)
+            .collect();
+        near.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| name(a.1).cmp(name(b.1))));
+        let clear = near.len() == 1 || near.first().is_some_and(|(x, _)| *x <= 1);
+        match near.first() {
+            Some((_, i)) if clear && limit > 0 => Ranked {
+                hits: vec![*i],
+                suggested: false,
+                corrected: true,
+            },
+            _ => Ranked {
+                hits: near.into_iter().take(limit).map(|(_, i)| i).collect(),
+                suggested: true,
+                corrected: false,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, reason = "tests")]
 mod tests {
@@ -248,5 +414,43 @@ mod tests {
         assert!(r.corrected || r.suggested);
         assert!(r.hits.contains(&2));
         assert!(rank(&[], "x", 5).hits.is_empty());
+    }
+
+    #[test]
+    fn prebuilt_index_matches_rank_identically() {
+        let corpus: Vec<(String, String)> = (0..60)
+            .map(|i| {
+                (
+                    format!("mcp__srv{}__tool_action_{}", i % 7, i),
+                    format!("performs operation {} on resource {}", i % 11, i % 5),
+                )
+            })
+            .collect();
+        let docs: Vec<Doc<'_>> = corpus
+            .iter()
+            .map(|(n, d)| Doc {
+                name: n.as_str(),
+                short: n.rsplit("__").next().unwrap_or(n.as_str()),
+                description: d.as_str(),
+            })
+            .collect();
+        let idx = Index::new(&docs);
+        for q in [
+            "tool_action_12",
+            "mcp__srv3__tool_action_10",
+            "operation 4 resource 2",
+            "srv5 action",
+            "tool_actoin_12",
+            "zzzz_no_match_at_all",
+            "",
+        ] {
+            for limit in [0, 1, 5, 20] {
+                assert_eq!(
+                    idx.search(q, limit),
+                    rank(&docs, q, limit),
+                    "q={q} limit={limit}"
+                );
+            }
+        }
     }
 }

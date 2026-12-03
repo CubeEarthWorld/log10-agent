@@ -1,0 +1,165 @@
+(* Facts about gc and the lookups of each result function (proved lemmas; used by every preservation goal). *)
+
+module ExtFactsA
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use map.Map
+  use ext_model.ExtModel
+  use ext_inv.ExtInv
+
+  (* ---- facts about gc, proved once, then used by the preservation goals ---- *)
+  lemma gc_units: forall s. (gc s).units = s.units
+  lemma gc_sess: forall s. (gc s).sess = s.sess
+  lemma gc_vdecl: forall s u h. ((gc s).fl[u][h]).vdecl = (s.fl[u][h]).vdecl
+  lemma gc_vdisk: forall s u h. ((gc s).fl[u][h]).vdisk = (s.fl[u][h]).vdisk
+  lemma gc_vtbl: forall s u h. ((gc s).fl[u][h]).vtbl = (s.fl[u][h]).vtbl
+  lemma gc_voff: forall s u h. ((gc s).fl[u][h]).voff = (s.fl[u][h]).voff
+  lemma gc_vin: forall s u h. ((gc s).fl[u][h]).vin -> (s.fl[u][h]).vin
+  lemma gc_keeps_approved: forall s u h. (s.fl[u][h]).vin -> (s.units[u]).approved = Some h -> ((gc s).fl[u][h]).vin
+  lemma gc_keeps_used: forall s u h i. (s.fl[u][h]).vin -> (s.sess[i]).live -> (s.sess[i]).sapr[u] = Some h -> ((gc s).fl[u][h]).vin
+  lemma gc_rest: forall s. (gc s).idx = s.idx /\ (gc s).bases = s.bases /\ (gc s).clock = s.clock
+                           /\ (gc s).over = s.over /\ (gc s).cell_wr = s.cell_wr
+
+  (* ---- lookup facts for each result function (so that the provers need not unfold map updates) ---- *)
+  lemma ri_units: forall s id d h u. (res_install s id d h).units[u] =
+    (if u = id then { present = true; builtin = false; vote = false; enabled = false; mflag = true;
+                      epoch = s.clock; newest = h; approved = None; bdecl = no_decl } else s.units[u])
+  lemma ri_fl: forall s id d h u g. (res_install s id d h).fl[u][g] =
+    (if u = id then (if g = h then { vin = true; vdecl = d; vdisk = h; vtbl = None; voff = s.idx[h] } else no_ver)
+     else s.fl[u][g])
+  lemma ri_rest: forall s id d h. (res_install s id d h).sess = s.sess /\ (res_install s id d h).idx = s.idx /\
+    (res_install s id d h).bases = s.bases /\ (res_install s id d h).mcp_live = s.mcp_live /\ (res_install s id d h).over = s.over
+
+  lemma ra_units: forall s id h u. (res_approve s id h).units[u] =
+    (if u = id then { (s.units[id]) with approved = Some h; enabled = true } else s.units[u])
+  lemma ra_vtbl: forall s id h u g. ((res_approve s id h).fl[u][g]).vtbl =
+    (if u = id /\ g = h then Some ((s.fl[id][h]).vdisk) else (s.fl[u][g]).vtbl)
+  lemma ra_vdecl: forall s id h u g. ((res_approve s id h).fl[u][g]).vdecl = (s.fl[u][g]).vdecl
+  lemma ra_vdisk: forall s id h u g. ((res_approve s id h).fl[u][g]).vdisk = (s.fl[u][g]).vdisk
+  lemma ra_voff: forall s id h u g. ((res_approve s id h).fl[u][g]).voff = (s.fl[u][g]).voff
+  lemma ra_vin: forall s id h u g. ((res_approve s id h).fl[u][g]).vin -> (s.fl[u][g]).vin
+  lemma ra_keeps_new: forall s id h. (s.fl[id][h]).vin -> ((res_approve s id h).fl[id][h]).vin
+  lemma ra_keeps_used: forall s id h u g i. (s.fl[u][g]).vin -> (s.sess[i]).live -> (s.sess[i]).sapr[u] = Some g ->
+    ((res_approve s id h).fl[u][g]).vin
+  lemma ra_rest: forall s id h. (res_approve s id h).sess = s.sess /\ (res_approve s id h).idx = s.idx /\
+    (res_approve s id h).bases = s.bases /\ (res_approve s id h).over = s.over
+
+  lemma ru_units: forall s id d h u. (res_update s id d h).units[u] =
+    (if u = id then { (s.units[id]) with newest = h } else s.units[u])
+  lemma ru_vtbl: forall s id d h u g. ((res_update s id d h).fl[u][g]).vtbl =
+    (if u = id /\ g = h /\ not (s.fl[id][h]).vin then None else (s.fl[u][g]).vtbl)
+  lemma ru_vdecl: forall s id d h u g. ((res_update s id d h).fl[u][g]).vdecl =
+    (if u = id /\ g = h /\ not (s.fl[id][h]).vin then d else (s.fl[u][g]).vdecl)
+  lemma ru_vdisk: forall s id d h u g. ((res_update s id d h).fl[u][g]).vdisk =
+    (if u = id /\ g = h then h else (s.fl[u][g]).vdisk)
+  lemma ru_voff: forall s id d h u g. ((res_update s id d h).fl[u][g]).voff =
+    (if u = id /\ g = h /\ not (s.fl[id][h]).vin then s.idx[h] else (s.fl[u][g]).voff)
+  lemma ru_vin: forall s id d h u g. ((res_update s id d h).fl[u][g]).vin -> (s.fl[u][g]).vin \/ (u = id /\ g = h)
+  lemma ru_keeps_new: forall s id d h. ((res_update s id d h).fl[id][h]).vin
+  lemma ru_keeps_approved: forall s id d h g. (s.fl[id][g]).vin -> (s.units[id]).approved = Some g -> ((res_update s id d h).fl[id][g]).vin
+  lemma ru_keeps_used: forall s id d h u g i. (s.fl[u][g]).vin -> (s.sess[i]).live -> (s.sess[i]).sapr[u] = Some g ->
+    ((res_update s id d h).fl[u][g]).vin
+  lemma ru_rest: forall s id d h. (res_update s id d h).sess = s.sess /\ (res_update s id d h).idx = s.idx /\
+    (res_update s id d h).bases = s.bases /\ (res_update s id d h).over = s.over
+
+  lemma rr_units: forall s id u. (res_remove s id).units[u] =
+    (if u = id then { no_unit with epoch = (s.units[id]).epoch } else s.units[u])
+  lemma rr_fl: forall s id u g. (res_remove s id).fl[u][g] = (if u = id then no_ver else s.fl[u][g])
+  lemma rr_rest: forall s id. (res_remove s id).sess = s.sess /\ (res_remove s id).idx = s.idx
+
+  lemma rs_keeps: forall s i rl p. (res_start s i rl p).units = s.units /\ (res_start s i rl p).fl = s.fl /\ (res_start s i rl p).idx = s.idx
+  lemma rs_sess: forall s i rl p j. (res_start s i rl p).sess[j] = (if j = i then mk_sess s rl p else s.sess[j])
+  lemma ms_role: forall s rl p. (mk_sess s rl p).srole = rl
+  lemma ms_arr: forall s rl p u n. (mk_sess s rl p).sarr[u][n] = arr_at s rl u n
+  lemma ms_apr: forall s rl p u. (mk_sess s rl p).sapr[u] = (s.units[u]).approved
+  lemma ms_live: forall s rl p. (mk_sess s rl p).live
+  lemma arr_at_props: forall s rl u n t. arr_at s rl u n = Some t ->
+    (mem u rl.rexts \/ rl.rstar) /\ (t.texpo = Direct -> mem u rl.rexts)
+
+  lemma re_units: forall s i. (res_end s i).units = s.units /\ (res_end s i).idx = s.idx
+  lemma re_fl: forall s i u g. ((res_end s i).fl[u][g]).vin -> (s.fl[u][g]).vin
+  lemma re_sess: forall s i j. (res_end s i).sess[j] = (if j = i then { (s.sess[i]) with live = false } else s.sess[j])
+  lemma rm_live: forall s i j. ((res_resume s i).sess[j]).live = (if j = i then true else (s.sess[j]).live)
+  lemma rm_other: forall s i j. j <> i -> (res_resume s i).sess[j] = s.sess[j]
+  lemma rm_frozen: forall s i. ((res_resume s i).sess[i]).sarr = (s.sess[i]).sarr /\ ((res_resume s i).sess[i]).srole = (s.sess[i]).srole /\
+    ((res_resume s i).sess[i]).sbridge = (s.sess[i]).sbridge /\ ((res_resume s i).sess[i]).sprov = (s.sess[i]).sprov /\
+    ((res_resume s i).sess[i]).sprov_ep = (s.sess[i]).sprov_ep /\ ((res_resume s i).sess[i]).sact = (s.sess[i]).sact
+  lemma rm_gen: forall s i u. ((res_resume s i).sess[i]).sapr[u] = (s.units[u]).approved /\ ((res_resume s i).sess[i]).sep[u] = (s.units[u]).epoch /\
+    (((res_resume s i).sess[i]).sfz[u] <-> active s u) /\ (((res_resume s i).sess[i]).smf[u] = (s.units[u]).mflag)
+  lemma ms_smf: forall s rl p u. ((mk_sess s rl p).smf[u]) = (s.units[u]).mflag
+  lemma mcp_keeps: forall s u h ts. (res_mcp s u h ts).sess = s.sess /\ (res_mcp s u h ts).units = s.units /\ (res_mcp s u h ts).fl = s.fl
+  lemma rm_keeps: forall s i. (res_resume s i).units = s.units /\ (res_resume s i).fl = s.fl
+  lemma rd_fl: forall s u h c v g. ((res_disk_edit s u h c).fl[v][g]) =
+    (if v = u /\ g = h then { (s.fl[u][h]) with vdisk = c } else s.fl[v][g])
+  lemma rd_keeps: forall s u h c. (res_disk_edit s u h c).units = s.units /\ (res_disk_edit s u h c).sess = s.sess
+
+  lemma wb_units: forall s u d v w. (with_builtin s u d v).units[w] =
+    (if w = u then { present = true; builtin = true; vote = v; enabled = true; mflag = true;
+                     epoch = -2; newest = -1; approved = None; bdecl = d } else s.units[w])
+  lemma wb_rest: forall s u d v. (with_builtin s u d v).fl = s.fl /\ (with_builtin s u d v).sess = s.sess /\
+    (with_builtin s u d v).idx = s.idx /\ (with_builtin s u d v).bases = s.bases
+
+
+  (* ---- MCP names: what an announce stores ---- *)
+  let rec lemma to_mcp_names (sv: int) (l: list tool) : unit
+    ensures { forall t. mem t (to_mcp sv l) -> exists t0. mem t0 l /\ t.tname = 1000000 * (sv + 1) + t0.tname }
+    variant { l }
+  = match l with Nil -> () | Cons _ r -> to_mcp_names sv r end
+  lemma to_mcp_in_namespace: forall sv l t. sv >= 0 -> loc_ok l -> mem t (to_mcp sv l) ->
+    1000000 * (sv + 1) <= t.tname < 1000000 * (sv + 2)
+
+  (* ---- operations that do not change what the uniqueness invariants look at ---- *)
+  predicate view_eq (s s': st) =
+    (forall u. other_r s u -> adecl s' u = adecl s u) /\ (forall u. other_t s' u <-> other_t s u) /\ (forall u. other_r s' u <-> other_r s u)
+  lemma view_uniq: forall s s'. view_eq s s' -> (inv_uniq_t s <-> inv_uniq_t s') /\ (inv_uniq_r s <-> inv_uniq_r s') /\ (inv_uniq_srv s <-> inv_uniq_srv s')
+  lemma view_start: forall s i rl p. view_eq s (res_start s i rl p)
+  lemma view_resume: forall s i. view_eq s (res_resume s i)
+  lemma view_end: forall s i. view_eq s (res_end s i)
+  lemma view_mcp: forall s u h ts. view_eq s (res_mcp s u h ts)
+  lemma view_set_model: forall s id b. view_eq s (res_set_model s id b)
+  lemma view_disk_edit: forall s u h c. view_eq s (res_disk_edit s u h c)
+  lemma view_add_base: forall s n r. view_eq s (res_add_base s n r)
+  lemma update_flags: forall s id d h u. ((res_update s id d h).units[u]).present = (s.units[u]).present /\
+    ((res_update s id d h).units[u]).builtin = (s.units[u]).builtin /\ ((res_update s id d h).units[u]).enabled = (s.units[u]).enabled /\
+    ((res_update s id d h).units[u]).approved = (s.units[u]).approved /\ ((res_update s id d h).units[u]).bdecl = (s.units[u]).bdecl
+  lemma update_other: forall s id d h u. (other_t (res_update s id d h) u <-> other_t s u) /\ (other_r (res_update s id d h) u <-> other_r s u)
+  lemma update_decl: forall s id d h u. inv_apr s -> other_r s u -> adecl (res_update s id d h) u = adecl s u
+  lemma view_update: forall s id d h. inv_apr s -> view_eq s (res_update s id d h)
+
+  (* ---- running servers: what gc, install, remove and an announce do to the lists and to inv_fresh ---- *)
+  lemma gc_vin_iff: forall s u h. ((gc s).fl[u][h]).vin <-> kept s u h
+  lemma gc_mcp: forall s u h. (gc s).mcp_live[u][h] = (if kept s u h \/ (s.units[u]).builtin then s.mcp_live[u][h] else Nil)
+  lemma gc_dropped: forall s u h. not (s.units[u]).builtin -> not ((gc s).fl[u][h]).vin -> (gc s).mcp_live[u][h] = Nil
+  lemma gc_decl_v: forall s u h. decl_v (gc s) u h = decl_v s u h
+  lemma gc_fresh: forall s. inv_fresh s -> inv_fresh (gc s)
+  lemma upd_pre_fresh: forall s id d h. inv_fresh s -> inv_dropped s -> inv_fresh (upd_pre s id d h)
+  lemma apr_pre_fresh: forall s id h. inv_fresh s -> inv_fresh (apr_pre s id h)
+  lemma pre_units: forall s id d h. (upd_pre s id d h).mcp_live = s.mcp_live /\ (apr_pre s id h).mcp_live = s.mcp_live /\
+    (upd_pre s id d h).sess = s.sess /\ (apr_pre s id h).sess = s.sess
+  lemma remove_fresh: forall s id. inv_fresh s -> inv_fresh (res_remove s id)
+  lemma remove_dropped: forall s id. inv_dropped s -> inv_dropped (res_remove s id)
+  lemma install_fresh: forall s id d h. inv_fresh s -> inv_dropped s -> inv_gone s -> inv_absent s -> not (s.units[id]).present ->
+    inv_fresh (res_install s id d h)
+  lemma install_dropped: forall s id d h. inv_dropped s -> inv_gone s -> inv_absent s -> not (s.units[id]).present ->
+    inv_dropped (res_install s id d h)
+  lemma srv_nonneg: forall s u h. inv_decl s -> ((s.units[u]).builtin \/ (s.fl[u][h]).vin) -> (decl_v s u h).d_mcp -> (decl_v s u h).d_srv >= 0
+  lemma mcp_lookup: forall s u h ts v g. (res_mcp s u h ts).mcp_live[v][g] =
+    (if v = u /\ g = h then to_mcp (decl_v s u h).d_srv ts else s.mcp_live[v][g])
+  lemma mcp_decl_v: forall s u h ts v g. decl_v (res_mcp s u h ts) v g = decl_v s v g
+  lemma mcp_fresh: forall s u h ts. inv_fresh s -> inv_decl s -> ((s.units[u]).builtin \/ (s.fl[u][h]).vin) -> (decl_v s u h).d_mcp -> loc_ok ts ->
+    inv_fresh (res_mcp s u h ts)
+  lemma mcp_dropped: forall s u h ts. inv_dropped s -> ((s.units[u]).builtin \/ (s.fl[u][h]).vin) -> inv_dropped (res_mcp s u h ts)
+
+  (* ---- running sessions keep a folder for the version they read ---- *)
+  lemma sess_resume_gen: forall s i u h. inv_apr s -> inv_bnone s -> ((res_resume s i).sess[i]).sapr[u] = Some h -> (s.units[u]).present -> (s.fl[u][h]).vin
+  lemma sess_start_gen: forall s rl p u h. inv_apr s -> inv_bnone s -> (mk_sess s rl p).sapr[u] = Some h -> (s.units[u]).present -> (s.fl[u][h]).vin
+
+  lemma adecl_mcp: forall s u h ts v. adecl (res_mcp s u h ts) v = adecl s v
+  lemma adecl_end: forall s i u. adecl (res_end s i) u = adecl s u
+  lemma adecl_resume: forall s i u. adecl (res_resume s i) u = adecl s u
+  lemma ver_ok_mcp: forall s u h ts v g. ver_ok (res_mcp s u h ts) v g <-> ver_ok s v g
+end

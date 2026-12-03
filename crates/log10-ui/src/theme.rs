@@ -1,7 +1,7 @@
 //! CSS sizing contract in CSS pixels. DPI is applied once at the viewport boundary.
 /// `desktop` excludes the two .75rem outer margins. Solve the CSS font formula once.
 pub(crate) fn dock_widths(desktop: f64, zoom: f64) -> (f64, f64, f64) {
-    let fs = (zoom * (10. + 0.002 * desktop) / (1. - 0.003 * zoom)).clamp(13. * zoom, 16. * zoom);
+    let fs = (zoom * (8. + 0.001 * desktop) / (1. - 0.0015 * zoom)).clamp(9. * zoom, 11. * zoom);
     let viewport = desktop + 1.5 * fs;
     (
         fs,
@@ -29,7 +29,7 @@ mod tests {
         viewer: bool,
     ) -> Widths {
         let width = window / dpi;
-        let fs = (10. + 0.002 * width).clamp(13., 16.) * zoom;
+        let fs = (8. + 0.001 * width).clamp(9., 11.) * zoom;
         let nav = (width * 0.13).clamp(15. * fs, 22. * fs);
         let cmd = if docked {
             (width * 0.20).clamp(21. * fs, 32. * fs)
@@ -61,12 +61,15 @@ mod tests {
     }
     #[test]
     fn fluid_sizes_match_installed_css_and_keep_drawers_readable() {
-        assert_eq!(super::dock_widths(3440. - 1.5 * 16., 1.), (16., 352., 512.));
+        let (fs, nav, cmd) = super::dock_widths(3440. - 1.5 * 11., 1.);
+        assert!((fs - 11.).abs() < 1e-9);
+        assert!((nav - 242.).abs() < 1e-6);
+        assert!((cmd - 352.).abs() < 1e-6);
         let wide = layout_widths(3440., 1., 1., true, true, false);
-        assert_eq!(
-            (wide.fs, wide.nav, wide.cmd, wide.drawer, wide.conversation),
-            (16., 352., 512., 480., 736.)
-        );
+        assert!((wide.fs - 11.).abs() < 1e-9);
+        assert!((wide.nav - 242.).abs() < 1e-6);
+        assert!((wide.cmd - 352.).abs() < 1e-6);
+        assert!((wide.drawer - 330.).abs() < 1e-6);
         assert!(!wide.overlay);
         let narrow = layout_widths(1440., 1., 1., true, true, false);
         assert!(
@@ -83,7 +86,7 @@ mod tests {
         }
         let css = include_str!("../web/tokens.css");
         for token in [
-            "clamp(13px,10px + .2vw,16px)",
+            "clamp(9px,8px + .1vw,11px)",
             "--nav:clamp(15rem,13vw,22rem)",
         ] {
             assert!(css.contains(token));

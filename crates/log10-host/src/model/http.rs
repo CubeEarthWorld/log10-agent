@@ -157,7 +157,7 @@ fn on(host: &str, domain: &str) -> bool {
 /// the replica holding the conversation's prompt cache. OpenCode Go refuses a request without
 /// it; the others document it as optional (docs read 2026-11-18, not every one tried live).
 /// Providers that take the id in the request body are `session_key`.
-fn session_header(host: &str) -> Option<&'static str> {
+pub fn session_header(host: &str) -> Option<&'static str> {
     [
         ("opencode.ai", "x-opencode-session"),
         ("openrouter.ai", "x-session-id"),
@@ -292,7 +292,7 @@ async fn finish(
 
 /// `body` as text with every run that holds 8 or more consecutive bytes of `key` (all of a
 /// shorter key) replaced by `[redacted]`: a provider may echo the key, or part of it, back.
-pub(super) fn redact(body: &[u8], key: &[u8]) -> String {
+pub fn redact(body: &[u8], key: &[u8]) -> String {
     let n = key.len().min(8);
     if n == 0 {
         return String::from_utf8_lossy(body).into_owned();

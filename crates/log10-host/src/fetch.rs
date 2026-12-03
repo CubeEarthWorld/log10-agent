@@ -104,7 +104,11 @@ impl HttpFetch {
             ));
         }
         let port = u.port_or_known_default().ok_or_else(|| refuse("no port"))?;
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        let lookup_name = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((lookup_name, port))
             .await
             .map_err(|e| format!("dns: {e}"))?
             .collect();
@@ -130,13 +134,29 @@ impl HttpFetch {
         body: Vec<u8>,
         max: usize,
     ) -> Result<Fetched, String> {
+        self.once_within(t, headers, body, max, TOTAL).await
+    }
+
+    async fn once_within(
+        &self,
+        t: &Target,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max: usize,
+        limit: Duration,
+    ) -> Result<Fetched, String> {
         let work = async {
             let tcp = TcpStream::connect(t.addrs.as_slice())
                 .await
                 .map_err(|e| format!("connect: {e}"))?;
             if t.tls {
                 let tls = Arc::clone(self.tls_config()?);
-                let name = rustls::pki_types::ServerName::try_from(t.host.clone())
+                let sni = t
+                    .host
+                    .strip_prefix('[')
+                    .and_then(|h| h.strip_suffix(']'))
+                    .unwrap_or(&t.host);
+                let name = rustls::pki_types::ServerName::try_from(sni.to_owned())
                     .map_err(|_| refuse("invalid host name"))?;
                 let s = TlsConnector::from(tls)
                     .connect(name, tcp)
@@ -147,9 +167,66 @@ impl HttpFetch {
                 exchange(tcp, &t.host, &t.path, headers, body, max).await
             }
         };
-        timeout(TOTAL, work)
+        timeout(limit, work)
             .await
             .map_err(|_| "timed out".to_owned())?
+    }
+
+    /// GETs `url` for the Host itself, with no grant: only to `hosts`, a list fixed in code (an
+    /// extension's archive, a pinned library), never a host a model or a page named. Each hop is
+    /// resolved once and refused at an internal address; a redirect is followed (at most 5) only
+    /// to another host of the list. A body over `max` bytes, or another status than 200, fails.
+    pub async fn get_pinned(
+        &self,
+        url: &str,
+        hosts: &[&str],
+        max: usize,
+    ) -> Result<Vec<u8>, String> {
+        let mut u = url::Url::parse(url).map_err(|e| refuse(format!("bad url: {e}")))?;
+        for _ in 0..=5 {
+            let tls = match u.scheme() {
+                "https" => true,
+                "http" if self.lax => false,
+                s => return Err(refuse(format!("only https is fetched, not {s}"))),
+            };
+            let host = u.host_str().ok_or_else(|| refuse("the url has no host"))?;
+            if !hosts.contains(&host) {
+                return Err(refuse(format!("{host} is not a host log10 downloads from")));
+            }
+            let port = u.port_or_known_default().ok_or_else(|| refuse("no port"))?;
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|e| format!("dns: {e}"))?
+                .collect();
+            if addrs.is_empty() || (!self.lax && addrs.iter().any(|a| internal(a.ip()))) {
+                return Err(refuse("the host resolves to an internal address"));
+            }
+            let path = match u.query() {
+                Some(q) => format!("{}?{q}", u.path()),
+                None => u.path().to_owned(),
+            };
+            let t = Target {
+                tls,
+                host: host.to_owned(),
+                path,
+                addrs,
+            };
+            // A whole archive may take longer than one page.
+            let f = self
+                .once_within(&t, &[], Vec::new(), max, Duration::from_secs(300))
+                .await?;
+            match (f.status, f.location) {
+                (200, _) if f.truncated => return Err(format!("more than {max} bytes")),
+                (200, _) => return Ok(f.body),
+                (301 | 302 | 303 | 307 | 308, Some(to)) => {
+                    u = u
+                        .join(&to)
+                        .map_err(|e| refuse(format!("bad redirect: {e}")))?;
+                }
+                (s, _) => return Err(format!("HTTP {s}")),
+            }
+        }
+        Err(refuse("too many redirects"))
     }
 
     /// GET `url` for the call `subject` names, whose grant is `grant`. `headers` are added as
@@ -190,6 +267,132 @@ impl HttpFetch {
         }
         Ok(done)
     }
+
+    /// POSTs once to `url` under the one grant; a rate limit (429, 503, 529) is sent again to the
+    /// same pinned host after the model wires' backoff, at most 3 sends in all. Other answers,
+    /// errors included, are returned as they are: a billed call is not repeated on a guess.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the grant, its call and the request"
+    )]
+    pub async fn post_retry(
+        &self,
+        grant: Grant,
+        subject: &Subject,
+        url: &str,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max: usize,
+        sleep: &crate::model::Sleep,
+    ) -> Result<Fetched, String> {
+        let t = self.target(grant, subject, url).await?;
+        let (mut attempt, mut waited) = (0u32, Duration::ZERO);
+        loop {
+            let r = self.once(&t, headers, body.clone(), max).await?;
+            let after = r
+                .headers
+                .iter()
+                .find(|(k, _)| k == "retry-after")
+                .map(|(_, v)| v.as_str());
+            let e = crate::model::classify(r.status, after, std::time::SystemTime::now(), "");
+            let wait = match e {
+                crate::error::ModelError::RateLimited { .. } if attempt + 1 < 3 => {
+                    crate::model::backoff(attempt, u64::from(std::process::id()), &e, waited)
+                }
+                _ => None,
+            };
+            let Some(d) = wait else { return Ok(r) };
+            sleep(d).await;
+            waited += d;
+            attempt += 1;
+        }
+    }
+}
+
+/// Where artifact libraries come from (owner's decision, 2026-12-02).
+pub const CDN_HOST: &str = "cdn.jsdelivr.net";
+/// The largest library file (Mermaid is about 5.8 MB).
+pub const LIB_LIMIT: usize = 8 * 1024 * 1024;
+
+/// SHA-256 of `bytes` in lower-case hex, from the TLS provider already built in.
+pub fn sha256(bytes: &[u8]) -> Option<String> {
+    use rustls::crypto::hash::HashAlgorithm;
+    let provider = rustls_rustcrypto::provider();
+    let hash = provider
+        .cipher_suites
+        .iter()
+        .filter_map(|s| s.tls13())
+        .map(|s| s.common.hash_provider)
+        .find(|h| h.algorithm() == HashAlgorithm::SHA256)?;
+    Some(
+        hash.hash(bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// `Command::Library` (extensions.md §6.6): the jsDelivr npm file `npm` placed in
+/// `home/cache/artifact-runtime/<sha256>`, downloaded through [`HttpFetch::get_pinned`] (that one
+/// host) unless the cache holds it already, and kept only when its SHA-256 is `sha256`.
+pub async fn place_library(home: &std::path::Path, npm: &str, sha256: &str) -> Result<(), String> {
+    let f = HttpFetch::new().map_err(|e| e.to_string())?;
+    place_library_from(
+        home,
+        npm,
+        sha256,
+        &f,
+        &format!("https://{CDN_HOST}"),
+        CDN_HOST,
+    )
+    .await
+}
+
+async fn place_library_from(
+    home: &std::path::Path,
+    npm: &str,
+    want: &str,
+    f: &HttpFetch,
+    base: &str,
+    host: &str,
+) -> Result<(), String> {
+    let path_ok = (1..=200).contains(&npm.len())
+        && !npm
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+        && npm
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"@._/-".contains(&b));
+    let hash_ok = want.len() == 64
+        && want
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !path_ok || !hash_ok {
+        return Err(refuse("not a pinned library (npm path and SHA-256)"));
+    }
+    let file = home.join("cache/artifact-runtime").join(want);
+    if std::fs::read(&file)
+        .ok()
+        .and_then(|b| sha256(&b))
+        .as_deref()
+        == Some(want)
+    {
+        return Ok(());
+    }
+    let body = f
+        .get_pinned(&format!("{base}/npm/{npm}"), &[host], LIB_LIMIT)
+        .await?;
+    if sha256(&body).as_deref() != Some(want) {
+        return Err(format!("{npm} is not the pinned file"));
+    }
+    let fail = |e: std::io::Error| format!("{}: {}", file.display(), e.kind());
+    if let Some(d) = file.parent() {
+        std::fs::create_dir_all(d).map_err(fail)?;
+    }
+    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, &body).map_err(fail)?;
+    std::fs::rename(&tmp, &file).map_err(fail)
 }
 
 async fn exchange<I>(
@@ -329,6 +532,74 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_pinned_get_follows_redirects_only_inside_its_hosts() {
+        let f = HttpFetch::lax().unwrap();
+        let hosts = ["127.0.0.1"];
+        let port =
+            server("HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\nzip").await;
+        let ok = f
+            .get_pinned(&format!("http://127.0.0.1:{port}/a.zip"), &hosts, 10)
+            .await
+            .unwrap();
+        assert_eq!(ok, b"zip");
+        let port = server("HTTP/1.1 302 Found\r\nlocation: http://evil.test/x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+        let e = f
+            .get_pinned(&format!("http://127.0.0.1:{port}/a.zip"), &hosts, 10)
+            .await
+            .unwrap_err();
+        assert!(e.contains("evil.test is not a host"), "{e}");
+        let e = f
+            .get_pinned("http://localhost/x", &hosts, 10)
+            .await
+            .unwrap_err();
+        assert!(e.contains("not a host"), "{e}");
+        let port = server("HTTP/1.1 200 OK\r\ncontent-length: 20\r\nconnection: close\r\n\r\n01234567890123456789").await;
+        let e = f
+            .get_pinned(&format!("http://127.0.0.1:{port}/a.zip"), &hosts, 10)
+            .await
+            .unwrap_err();
+        assert!(e.contains("more than 10"), "{e}");
+    }
+
+    /// Only a file whose SHA-256 is the pinned one is placed; a name the cache could be steered
+    /// with is refused before any request.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_library_is_kept_only_with_its_pinned_hash() {
+        let home = crate::testutil::tmp("library");
+        let f = HttpFetch::lax().unwrap();
+        let good = sha256(b"abc").unwrap();
+        let at = |port: u16| format!("http://127.0.0.1:{port}");
+        for (npm, h) in [
+            ("../x", good.as_str()),
+            ("a/b", "ABC"),
+            ("A/b", good.as_str()),
+        ] {
+            let e = place_library_from(&home, npm, h, &f, &at(1), "127.0.0.1")
+                .await
+                .unwrap_err();
+            assert!(e.contains("not a pinned library"), "{e}");
+        }
+        let port =
+            server("HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabd").await;
+        let e = place_library_from(&home, "x@1/x.js", &good, &f, &at(port), "127.0.0.1")
+            .await
+            .unwrap_err();
+        assert!(e.contains("not the pinned file"), "{e}");
+        assert!(!home.join("cache/artifact-runtime").join(&good).exists());
+        let port =
+            server("HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc").await;
+        place_library_from(&home, "x@1/x.js", &good, &f, &at(port), "127.0.0.1")
+            .await
+            .unwrap();
+        let kept = std::fs::read(home.join("cache/artifact-runtime").join(&good)).unwrap();
+        assert_eq!(kept, b"abc");
+        // Cached: no request now (nothing listens on port 1).
+        place_library_from(&home, "x@1/x.js", &good, &f, &at(1), "127.0.0.1")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_redirect_is_reported_not_followed() {
         let port = server("HTTP/1.1 302 Found\r\nlocation: https://other.example/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
         let f = HttpFetch::lax().unwrap();
@@ -405,6 +676,41 @@ connection: close
             (r[0].body.as_slice(), r[1].body.as_slice()),
             (&b"answer0"[..], &b"answer1"[..])
         );
+    }
+
+    /// A rate limit is sent again under the one grant; any other answer is returned as it is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_rate_limited_post_is_sent_again_and_an_error_is_not() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for status in ["429 Too Many Requests", "529 Overloaded", "500 Oops"] {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                drop(s.read(&mut buf).await);
+                let r = format!(
+                    "HTTP/1.1 {status}\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                s.write_all(r.as_bytes()).await.unwrap();
+                s.shutdown().await.ok();
+            }
+        });
+        let f = HttpFetch::lax().unwrap();
+        let s = subject("127.0.0.1", "{}");
+        let sleep = crate::model::tokio_sleep();
+        let r = f
+            .post_retry(
+                grant_for(&s),
+                &s,
+                &format!("http://127.0.0.1:{port}/v1"),
+                &[],
+                b"{}".to_vec(),
+                100,
+                &sleep,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status, 500);
     }
 
     #[tokio::test(flavor = "current_thread")]

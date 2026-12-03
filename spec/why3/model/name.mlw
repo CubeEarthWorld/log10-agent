@@ -1,0 +1,257 @@
+(* Names at byte level: crates/log10-kernel/src/key.rs (under, covers, host_forms) and the
+   instance-key preimage of Subject::new. A string is a `list int` of byte values (UTF-8 bytes:
+   every delimiter the code looks for is ASCII, so splitting bytes equals splitting chars).
+   Written for the kernel-coverage statements in statements_kernel.mlw. *)
+
+module Name
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+
+  constant slash : int = 47
+  constant colon : int = 58
+  constant dot : int = 46
+  constant star : int = 42
+
+  (* mirrors str::strip_prefix *)
+  function strip_prefix (p s: list int) : option (list int) =
+    match p with
+    | Nil -> Some s
+    | Cons x q -> match s with
+      | Nil -> None
+      | Cons y r -> if x = y then strip_prefix q r else None
+      end
+    end
+
+  (* mirrors str::strip_suffix: the part before the suffix *)
+  function strip_suffix (suf s: list int) : option (list int) =
+    match s with
+    | Nil -> match suf with Nil -> Some Nil | _ -> None end
+    | Cons x r -> if s = suf then Some Nil
+      else match strip_suffix suf r with
+        | None -> None
+        | Some l -> Some (Cons x l)
+        end
+    end
+
+  predicate starts_with (c: int) (r: list int) =
+    match r with Nil -> false | Cons x _ -> x = c end
+
+  (* `p.ends_with(['/', ':'])` *)
+  predicate ends_sep (p: list int) =
+    match p with
+    | Nil -> false
+    | Cons x Nil -> x = slash \/ x = colon
+    | Cons _ r -> ends_sep r
+    end
+
+  (* mirrors crates/log10-kernel/src/key.rs:under *)
+  predicate under (p s: list int) =
+    match strip_prefix p s with
+    | None -> false
+    | Some r -> r = Nil \/ starts_with slash r \/ ends_sep p
+    end
+
+  (* `s.split_once('/')` as `unwrap_or((s, ""))`: the part before the first '/' *)
+  function before_slash (s: list int) : list int =
+    match s with
+    | Nil -> Nil
+    | Cons x r -> if x = slash then Nil else Cons x (before_slash r)
+    end
+
+  (* ... and the part after it ("" when there is none) *)
+  function after_slash (s: list int) : list int =
+    match s with
+    | Nil -> Nil
+    | Cons x r -> if x = slash then r else after_slash r
+    end
+
+  predicate has_slash (s: list int) = mem slash s
+
+  (* `p.split_once("*.")`: is there one, and the two halves of the first occurrence *)
+  predicate star_at (p: list int) =
+    match p with Cons a (Cons b _) -> a = star /\ b = dot | _ -> false end
+
+  predicate has_star (p: list int) =
+    match p with Nil -> false | Cons _ r -> star_at p \/ has_star r end
+
+  function star_head (p: list int) : list int =
+    match p with
+    | Nil -> Nil
+    | Cons a r -> if star_at p then Nil else Cons a (star_head r)
+    end
+
+  function star_dom (p: list int) : list int =
+    match p with
+    | Nil -> Nil
+    | Cons _ r -> if star_at p then (match r with Cons _ d -> d | Nil -> Nil end)
+      else star_dom r
+    end
+
+  (* a byte of a host label: `[a-z0-9-]` *)
+  predicate is_lc (c: int) = (97 <= c /\ c <= 122) \/ (48 <= c /\ c <= 57) \/ c = 45
+
+  (* `l.split('.').all(|x| !x.is_empty() && x.bytes().all(is_lc))`; `ne`: the current label
+     already has a byte *)
+  predicate labels_go (l: list int) (ne: bool) =
+    match l with
+    | Nil -> ne = True
+    | Cons c r -> if c = dot then ne = True /\ labels_go r False
+      else is_lc c /\ labels_go r True
+    end
+
+  predicate labels_ok (l: list int) = labels_go l False
+
+  (* `host.strip_suffix(dhost).and_then(|l| l.strip_suffix('.')).is_some_and(labels_ok)` *)
+  predicate label_part (host dhost: list int) =
+    match strip_suffix dhost host with
+    | None -> false
+    | Some x -> match strip_suffix (Cons dot Nil) x with
+      | None -> false
+      | Some l -> labels_ok l
+      end
+    end
+
+  (* `dpath.is_none_or(|d| d.is_empty() || under(d, path))` *)
+  predicate dpath_ok (dom path: list int) =
+    not (has_slash dom) \/ after_slash dom = Nil \/ under (after_slash dom) path
+
+  predicate covers_star (p s: list int) =
+    match strip_prefix (star_head p) s with
+    | None -> false
+    | Some rest ->
+      label_part (before_slash rest) (before_slash (star_dom p))
+      /\ dpath_ok (star_dom p) (after_slash rest)
+    end
+
+  (* mirrors crates/log10-kernel/src/key.rs:covers *)
+  predicate covers (p s: list int) =
+    if has_star p then covers_star p s else under p s
+
+  (* ---- host forms (key.rs:host_forms) ---- *)
+
+  predicate all_digits (l: list int) =
+    match l with Nil -> true | Cons c r -> 48 <= c /\ c <= 57 /\ all_digits r end
+
+  (* `rsplit_once(':')`: the part after the last ':' ... *)
+  function after_last_colon (s: list int) : list int =
+    match s with
+    | Nil -> Nil
+    | Cons x r -> if mem colon r then after_last_colon r
+      else if x = colon then r else Nil
+    end
+
+  (* ... and the part before it *)
+  function before_last_colon (s: list int) : list int =
+    match s with
+    | Nil -> Nil
+    | Cons x r -> if mem colon r then Cons x (before_last_colon r) else Nil
+    end
+
+  (* `Some((h, p)) if !p.is_empty() && p.bytes().all(is_ascii_digit)` *)
+  predicate port_suffix (hp: list int) =
+    mem colon hp /\ after_last_colon hp <> Nil /\ all_digits (after_last_colon hp)
+
+  (* mirrors key.rs:host_forms::strip_port *)
+  function strip_port (hp: list int) : list int =
+    if port_suffix hp then before_last_colon hp else hp
+
+  constant net_pre : list int = Cons 110 (Cons 101 (Cons 116 (Cons 58 Nil)))
+  constant web_pre : list int = Cons 119 (Cons 101 (Cons 98 (Cons 58 Nil)))
+  constant sep3 : list int = Cons 58 (Cons 47 (Cons 47 Nil))
+
+  (* `r.split_once("://")` *)
+  predicate sep3_at (l: list int) =
+    match l with Cons a (Cons b (Cons c _)) -> a = 58 /\ b = 47 /\ c = 47 | _ -> false end
+
+  predicate has_sep3 (l: list int) =
+    match l with Nil -> false | Cons _ r -> sep3_at l \/ has_sep3 r end
+
+  function before_sep3 (l: list int) : list int =
+    match l with
+    | Nil -> Nil
+    | Cons a r -> if sep3_at l then Nil else Cons a (before_sep3 r)
+    end
+
+  function after_sep3 (l: list int) : list int =
+    match l with
+    | Nil -> Nil
+    | Cons _ r -> if sep3_at l then (match r with Cons _ (Cons _ d) -> d | _ -> Nil end)
+      else after_sep3 r
+    end
+
+  (* mirrors crates/log10-kernel/src/key.rs:host_forms *)
+  function host_forms (s: list int) : list (list int) =
+    match strip_prefix net_pre s with
+    | Some rest ->
+      let h = strip_port rest in
+      if length h = length rest then Nil else Cons (net_pre ++ h) Nil
+    | None -> match strip_prefix web_pre s with
+      | None -> Nil
+      | Some r -> if not (has_sep3 r) then Nil
+        else
+          let scheme = before_sep3 r in
+          let rest = after_sep3 r in
+          let h = strip_port (before_slash rest) in
+          Cons (web_pre ++ scheme ++ sep3 ++ h ++ Cons slash (after_slash rest))
+            (Cons (net_pre ++ h) Nil)
+      end
+    end
+
+  (* ---- which rules a name reaches (decide.rs:name_matches, covers_touch) ---- *)
+
+  (* mirrors crates/log10-proto/src/lib.rs:Pattern *)
+  type pat = PAny | PPre (list int) | PExact (list int)
+
+  (* `canonical_pattern`, left abstract here: nothing is assumed about it (see canon.mlw) *)
+  function cp (x: list int) : list int
+
+  (* mirrors crates/log10-kernel/src/decide.rs:name_matches *)
+  predicate name_matches (p: pat) (t: list int) =
+    match p with
+    | PAny -> true
+    | PPre x -> covers (cp x) t
+    | PExact x -> cp x = t
+    end
+
+  (* mirrors crates/log10-kernel/src/decide.rs:covers_touch; `cok`: the class test (an allow's
+     class is a ceiling, a deny's or ask's a lower bound), taken as an outcome *)
+  predicate covers_touch (allow: bool) (p: pat) (cok: bool) (t: list int)
+    (forms: list (list int)) =
+    if allow then name_matches p t /\ cok = True
+    else
+      (match p with
+       | PAny -> true
+       | PPre x -> covers (cp x) t \/ (exists h. mem h forms /\ covers (cp x) h)
+       | PExact x -> cp x = t \/ mem (cp x) forms
+       end) /\ cok = True
+
+end
+
+(* The preimage of the instance key (Subject::new): 8-byte length and bytes of the tool, the
+   same for the target, the class byte, the 32-byte argument hash. *)
+module KeyPre
+
+  use int.Int
+  use int.EuclideanDivision
+  use list.List
+  use list.Length
+  use list.Append
+
+  let rec function p256 (k: int) : int variant { k } =
+    if k <= 0 then 1 else 256 * p256 (k - 1)
+
+  (* `(n as u64).to_le_bytes()` as k bytes, least significant first *)
+  let rec function le_bytes (k n: int) : list int variant { k } =
+    if k <= 0 then Nil else Cons (mod n 256) (le_bytes (k - 1) (div n 256))
+
+  (* mirrors crates/log10-kernel/src/key.rs:Subject::new (the bytes fed to the key hasher) *)
+  function pre (tool target: list int) (cls: int) (h: list int) : list int =
+    le_bytes 8 (length tool) ++ (tool ++ (le_bytes 8 (length target)
+      ++ (target ++ (Cons cls Nil ++ h))))
+
+end

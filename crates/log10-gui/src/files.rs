@@ -4,7 +4,6 @@
 //! the viewer, list the stored sessions and open http(s) links.
 use crate::state::write_atomic;
 use log10_ui::msg::{FILE_LIMIT, FileRef, SessionMeta};
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 /// The screen's own data file: theme, keys, language, named layouts.
 pub(crate) const GUI_FILE: &str = "gui.json";
@@ -24,7 +23,7 @@ fn plain(p: &str) -> Option<Vec<&str>> {
 }
 
 /// Home files the screen may read (and, through a confirmation, write).
-fn home_file(p: &str, write: bool) -> bool {
+fn home_file(p: &str) -> bool {
     match plain(p).as_deref() {
         Some(
             [
@@ -36,8 +35,7 @@ fn home_file(p: &str, write: bool) -> bool {
         Some(["roles", f]) => f.ends_with(".toml"),
         Some(["roles", _, "AGENTS.md" | "SYSTEM.md"]) => true,
         Some(["lang", f]) => f.ends_with(".json"),
-        // A key is written once and never read back.
-        Some(["keys", _]) => write,
+        // Keys are never files: `keys/<id>` goes to the secret store (shell.rs).
         _ => false,
     }
 }
@@ -46,7 +44,7 @@ fn home_file(p: &str, write: bool) -> bool {
 pub(crate) fn resolve(file: &FileRef, home: &Path, write: bool) -> Result<PathBuf, String> {
     let refused = || "このファイルは扱えません".to_owned();
     match file {
-        FileRef::Home(p) if home_file(p, write) => Ok(home.join(p)),
+        FileRef::Home(p) if home_file(p) => Ok(home.join(p)),
         FileRef::Home(_) => Err(refused()),
         FileRef::Place { workspace, path } => {
             let root = Path::new(workspace);
@@ -90,6 +88,44 @@ pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+/// The media type of a picture or a sound the viewer shows (extensions.md §6.7).
+fn media(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        _ => return None,
+    })
+}
+
+/// A workspace file for the viewer: a picture or a sound as a `data:` URL, else its text.
+pub(crate) fn read_view(path: &Path) -> Result<Option<String>, String> {
+    use base64::Engine;
+    let Some(kind) = media(path) else {
+        return read(path);
+    };
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(m) if m.len() > 4 * FILE_LIMIT as u64 => return Err("ファイルが大きすぎます".into()),
+        Ok(_) => {}
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(Some(format!(
+        "data:{kind};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )))
+}
+
 /// Writes whole text; an empty non-JSON file removes the override so the built-in default takes effect.
 pub(crate) fn write(path: &Path, text: &str) -> Result<(), String> {
     if text.len() > FILE_LIMIT {
@@ -112,43 +148,37 @@ pub(crate) fn write(path: &Path, text: &str) -> Result<(), String> {
     write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
-struct Pending {
-    file: FileRef,
-    path: PathBuf,
-    text: String,
-}
-/// Proposed settings writes waiting for their confirmation.
+/// How writes that raise trust are confirmed (extensions.md §3.2): an OS dialog the page cannot
+/// answer. The browser-served shell has none and refuses them.
 #[derive(Default)]
 pub(crate) struct Writes {
-    pending: HashMap<String, Pending>,
-    n: u64,
+    pub(crate) confirm: Option<crate::ext::Confirm>,
 }
 
 impl Writes {
-    pub(crate) fn propose(&mut self, file: FileRef, path: PathBuf, text: String) -> String {
-        // One pending write per file: a newer proposal replaces the older one.
-        self.pending.retain(|_, p| p.file != file);
-        self.n += 1;
-        let nonce = format!("w{}", self.n);
-        self.pending.insert(
-            nonce.clone(),
-            Pending {
-                file,
-                path,
-                text,
-            },
-        );
-        nonce
+    /// The desktop window's: the OS dialog.
+    #[cfg_attr(
+        not(any(windows, target_os = "linux")),
+        allow(dead_code, reason = "used by window")
+    )]
+    pub(crate) fn desktop() -> Self {
+        Self {
+            confirm: crate::ext::dialog(),
+        }
     }
+}
 
-    /// Writes a confirmed proposal (once per nonce).
-    pub(crate) fn commit(&mut self, nonce: &str) -> Result<FileRef, String> {
-        let p = self
-            .pending
-            .remove(nonce)
-            .ok_or("この変更は、もう確定できません")?;
-        write(&p.path, &p.text)?;
-        Ok(p.file)
+/// A file whose change can raise trust (rules, connections and their addresses, keys, roles,
+/// the model table): written only after the person's yes outside the page. Instruction texts,
+/// the theme and translations are the person's words to the model and screen, written directly.
+pub(crate) fn trusted(file: &FileRef) -> bool {
+    match file {
+        FileRef::Home(p) => !matches!(
+            plain(p).as_deref(),
+            Some(["AGENTS.md" | "SYSTEM.md" | "theme.css"] | ["lang", _])
+                | Some(["roles", _, "AGENTS.md" | "SYSTEM.md"])
+        ),
+        FileRef::Place { path, .. } => path != "AGENTS.md",
     }
 }
 
@@ -280,25 +310,27 @@ fn clean_dir_path(p: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
 }
 
-/// Lists non-hidden child directories of `path` (or `fallback` / user home when empty).
-pub(crate) fn list_dirs(path: &str, fallback: &str) -> (String, Option<String>, Vec<String>) {
-    let home = || {
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
+/// `path`, canonical, if it is an existing folder inside one of `roots` (the folders the page may
+/// see: the workspaces and what the person picked in the OS dialog, extensions.md §6.7).
+pub(crate) fn within(path: &str, roots: &[String]) -> Option<String> {
+    let p = Path::new(path);
+    if path.is_empty() || !p.is_absolute() {
+        return None;
+    }
+    let real = clean_dir_path(&std::fs::canonicalize(p).ok()?);
+    (Path::new(&real).is_dir() && roots.iter().any(|r| Path::new(&real).starts_with(r)))
+        .then_some(real)
+}
+
+/// Lists non-hidden child directories of `path`, inside the roots (the first root otherwise).
+pub(crate) fn list_dirs(path: &str, roots: &[String]) -> (String, Option<String>, Vec<String>) {
+    let Some(clean) = within(path, roots).or_else(|| roots.first().cloned()) else {
+        return (String::new(), None, Vec::new());
     };
-    let target = [path, fallback]
-        .into_iter()
-        .find(|p| !p.trim().is_empty() && Path::new(p).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(home);
-    let real = std::fs::canonicalize(&target).unwrap_or(target);
-    let clean = clean_dir_path(&real);
     let p = Path::new(&clean);
     let parent = p
         .parent()
-        .filter(|par| !par.as_os_str().is_empty() && *par != p)
+        .filter(|par| roots.iter().any(|r| par.starts_with(r)))
         .map(clean_dir_path);
     let mut dirs: Vec<String> = std::fs::read_dir(p)
         .into_iter()
@@ -311,60 +343,6 @@ pub(crate) fn list_dirs(path: &str, fallback: &str) -> (String, Option<String>, 
     dirs.sort_by_key(|a| a.to_lowercase());
     dirs.truncate(200);
     (clean, parent, dirs)
-}
-
-/// Opens the OS native folder selection dialog and blocks until dismissed.
-#[cfg_attr(
-    not(any(windows, target_os = "linux")),
-    allow(dead_code, reason = "used by desktop window")
-)]
-pub(crate) fn pick_folder_blocking(initial: Option<&str>) -> Option<String> {
-    let init = initial.filter(|p| !p.is_empty() && Path::new(p).is_dir());
-    #[cfg(windows)]
-    let out = {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-            Add-Type -AssemblyName System.Windows.Forms; \
-            $f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; \
-            $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-            $d.Description = 'プロジェクトフォルダを選択'; \
-            $d.ShowNewFolderButton = $true; \
-            if ($env:LOG10_INITIAL_DIR -and (Test-Path -LiteralPath $env:LOG10_INITIAL_DIR)) { $d.SelectedPath = $env:LOG10_INITIAL_DIR }; \
-            if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Write($d.SelectedPath) }; \
-            $f.Dispose()";
-        let mut c = std::process::Command::new("powershell.exe");
-        c.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script]);
-        c.creation_flags(CREATE_NO_WINDOW);
-        if let Some(dir) = init {
-            c.env("LOG10_INITIAL_DIR", dir);
-        }
-        c.output().ok()?
-    };
-    #[cfg(not(windows))]
-    let out = {
-        let mut z = std::process::Command::new("zenity");
-        z.args(["--file-selection", "--directory"]);
-        if let Some(dir) = init {
-            z.arg(format!("--filename={dir}/"));
-        }
-        match z.output() {
-            Ok(o) => o,
-            Err(_) => {
-                let mut k = std::process::Command::new("kdialog");
-                k.arg("--getexistingdirectory");
-                if let Some(dir) = init {
-                    k.arg(dir);
-                }
-                k.output().ok()?
-            }
-        }
-    };
-    if !out.status.success() {
-        return None;
-    }
-    let picked = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (!picked.is_empty() && Path::new(&picked).is_dir()).then_some(picked)
 }
 
 #[cfg(test)]
@@ -383,8 +361,8 @@ mod tests {
                 && ok("roles/lead/SYSTEM.md", true)
         );
         assert!(
-            ok("keys/main", true) && !ok("keys/main", false),
-            "keys are write-only"
+            !ok("keys/main", true) && !ok("keys/main", false),
+            "keys are never home files"
         );
         for bad in [
             "../x",
@@ -420,26 +398,44 @@ mod tests {
     }
 
     #[test]
-    fn a_write_waits_for_its_confirmation_once() {
+    fn writes_check_json_and_only_instruction_texts_skip_the_confirmation() {
         let dir = std::env::temp_dir().join(format!("log10-writes-{}", std::process::id()));
         let path = dir.join("settings.json");
-        let mut w = Writes::default();
-        let f = FileRef::Home("settings.json".into());
-        let n = w.propose(f.clone(), path.clone(), "{\"rules\":[]}".into());
-        assert_eq!(w.commit(&n), Ok(f.clone()));
-        assert!(w.commit(&n).is_err(), "once");
+        write(&path, "{\"rules\":[]}").unwrap();
         assert_eq!(read(&path).unwrap().as_deref(), Some("{\"rules\":[]}"));
-        let bad = w.propose(f, path.clone(), "{not json".into());
-        assert!(w.commit(&bad).is_err());
+        assert!(write(&path, "{not json").is_err());
         // Restoring a non-JSON file to default (empty text) removes the override file.
         let sys_path = dir.join("SYSTEM.md");
-        let sys_ref = FileRef::Home("SYSTEM.md".into());
-        let n_sys = w.propose(sys_ref.clone(), sys_path.clone(), "custom".into());
-        assert_eq!(w.commit(&n_sys), Ok(sys_ref.clone()));
+        write(&sys_path, "custom").unwrap();
         assert_eq!(read(&sys_path).unwrap().as_deref(), Some("custom"));
-        let n_clear = w.propose(sys_ref.clone(), sys_path.clone(), "   \n".into());
-        assert_eq!(w.commit(&n_clear), Ok(sys_ref));
+        write(&sys_path, "   \n").unwrap();
         assert_eq!(read(&sys_path).unwrap(), None);
+        let h = |p: &str| trusted(&FileRef::Home(p.into()));
+        for t in [
+            "settings.json",
+            "providers.toml",
+            "config.json",
+            "models.toml",
+            "roles/code.toml",
+            "keys/openai",
+        ] {
+            assert!(h(t), "{t}");
+        }
+        for t in [
+            "AGENTS.md",
+            "SYSTEM.md",
+            "roles/lead/SYSTEM.md",
+            "lang/fr.json",
+        ] {
+            assert!(!h(t), "{t}");
+        }
+        let place = |p: &str| {
+            trusted(&FileRef::Place {
+                workspace: "/w".into(),
+                path: p.into(),
+            })
+        };
+        assert!(place(".log10/settings.json") && !place("AGENTS.md"));
         std::fs::remove_dir_all(&dir).ok();
         assert!(open_url("javascript:alert(1)").is_err());
         assert!(open_url("https://a b").is_err());
@@ -488,16 +484,24 @@ mod tests {
     }
 
     #[test]
-    fn list_dirs_returns_sorted_non_hidden_subdirs_and_parent() {
+    fn list_dirs_stays_inside_the_roots() {
         let dir = std::env::temp_dir().join(format!("log10-dirs-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(dir.join("beta")).unwrap();
         std::fs::create_dir_all(dir.join("alpha")).unwrap();
         std::fs::create_dir_all(dir.join(".hidden")).unwrap();
         std::fs::write(dir.join("file.txt"), "x").unwrap();
-        let (path, parent, dirs) = list_dirs(&dir.to_string_lossy(), "");
+        let root = clean_dir_path(&std::fs::canonicalize(&dir).unwrap());
+        let roots = [root.clone()];
+        let (path, parent, dirs) = list_dirs(&dir.to_string_lossy(), &roots);
+        // A folder outside the roots shows the first root instead; the root has no parent here.
+        let outside = list_dirs(&std::env::temp_dir().to_string_lossy(), &roots);
+        let (inner, inner_parent, _) = list_dirs(&dir.join("alpha").to_string_lossy(), &roots);
+        assert!(within(&std::env::temp_dir().to_string_lossy(), &roots).is_none());
         std::fs::remove_dir_all(&dir).ok();
-        assert!(parent.is_some());
+        assert_eq!(outside.0, root);
+        assert!(parent.is_none());
+        assert!(inner.ends_with("alpha") && inner_parent == Some(root));
         assert!(path.ends_with(&format!("log10-dirs-{}", std::process::id())));
         let names: Vec<_> = dirs
             .iter()
@@ -543,6 +547,10 @@ mod tests {
         let sessions_us = t0.elapsed().as_micros();
         std::fs::remove_dir_all(&dir).ok();
         let mut out = std::io::stdout().lock();
-        writeln!(out, "gui_sessions_600_files (3x)        {sessions_us:>8} us").ok();
+        writeln!(
+            out,
+            "gui_sessions_600_files (3x)        {sessions_us:>8} us"
+        )
+        .ok();
     }
 }

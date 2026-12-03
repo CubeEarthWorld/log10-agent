@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo.svg">
+    <img src="assets/logo-black.svg" alt="log10" width="160">
+  </picture>
+</p>
+
 # log10
 
 An agent harness in Rust: a pure kernel decides what a model may do, a host runs the model and the tools, and OS cells confine the tools. The log is append-only and hash-chained; permissions are single-use grants, and the safety invariants are modelled in Why3 (`spec/why3/model`).

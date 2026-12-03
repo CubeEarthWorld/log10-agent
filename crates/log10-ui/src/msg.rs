@@ -34,6 +34,18 @@ pub struct SessionMeta {
     pub title: String,
 }
 
+/// A built-in connection (log10-genai's list), for the settings page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinProvider {
+    pub name: String,
+    pub label: String,
+    /// genai's adapter: `openai`, `openai_resp` or `anthropic`.
+    pub adapter: String,
+    pub base_url: String,
+    /// The variable its key is read from when none is stored; empty: it takes none.
+    pub env: String,
+}
+
 /// One model discovered automatically from a provider's API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredModel {
@@ -48,6 +60,126 @@ pub struct DiscoveredModel {
     pub vision: bool,
     #[serde(default)]
     pub reasoning: bool,
+}
+
+/// One extension unit as every screen shows it (extensions.md §3.2): `log10 ext list --json`,
+/// the TUI's `/ext` and the GUI's page have these columns.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExtRow {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    /// Built in (only turned off) or installed (removable).
+    pub builtin: bool,
+    /// Where an installed unit came from (`dir:…`, `github:…`, `zip:…`).
+    #[serde(default)]
+    pub source: String,
+    pub enabled: bool,
+    /// The model is shown what it brings.
+    pub model: bool,
+    /// It works now: enabled, approved, unchanged, and every `needs` working.
+    pub active: bool,
+    /// The hash of a version waiting for a person's approval.
+    #[serde(default)]
+    pub pending: Option<String>,
+    #[serde(default)]
+    pub approved: Option<String>,
+    /// The approved version's files changed on disk: it is not read.
+    #[serde(default)]
+    pub tampered: bool,
+    /// A removal could not delete a secret yet: off, and tried again at the next start.
+    #[serde(default)]
+    pub removing: bool,
+    /// The version in use (else the one waiting) is the one the build's index names.
+    #[serde(default)]
+    pub official: bool,
+    /// Not installed: an entry of the official index (`log10 ext add official:<id>`).
+    #[serde(default)]
+    pub available: bool,
+    /// What it brings: tools, skills, roles, mcp, bin, instructions.
+    #[serde(default)]
+    pub brings: Vec<String>,
+    #[serde(default)]
+    pub needs: Vec<String>,
+    /// Turning it on needs a person (it brings code); turning it off too (it votes).
+    #[serde(default)]
+    pub code: bool,
+    #[serde(default)]
+    pub votes: bool,
+    /// A part of the screens only (statistics, changes, files).
+    #[serde(default)]
+    pub front: bool,
+    #[serde(default)]
+    pub settings: Vec<ExtSetting>,
+}
+
+/// One item of a unit's settings page. A `secret` never carries its value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExtSetting {
+    pub key: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub value: Option<serde_json::Value>,
+}
+
+/// One MCP server of the home's `mcp.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRow {
+    pub name: String,
+    /// `stdio` or `https`.
+    pub kind: String,
+    /// `None`: it cannot be checked here.
+    pub approved: Option<bool>,
+}
+
+/// What `log10 ext list --json` prints.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExtList {
+    pub units: Vec<ExtRow>,
+    pub mcp: Vec<McpRow>,
+}
+
+/// An extension operation the page asks of the shell (extensions.md §3.2). The shell asks the
+/// person through an OS dialog for what raises trust (§2.4), never the page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ExtOp {
+    List,
+    Enable {
+        id: String,
+        on: bool,
+    },
+    Model {
+        id: String,
+        on: bool,
+    },
+    Set {
+        id: String,
+        key: String,
+        value: serde_json::Value,
+    },
+    Approve {
+        id: String,
+        hash: String,
+    },
+    Remove {
+        id: String,
+    },
+    /// Installs a folder, or a zip, the person picks in an OS dialog.
+    AddFolder,
+    AddZip,
+    /// Installs `github:OWNER/NAME[@REF]` or `official:ID`, after the person's yes.
+    Add {
+        source: String,
+    },
+    /// Gets an installed unit again from its source (a version waiting for approval).
+    Update {
+        id: String,
+    },
 }
 
 /// Shell → page.
@@ -84,11 +216,6 @@ pub enum ToPage {
         text: Option<String>,
         error: Option<String>,
     },
-    /// A proposed write waits for its confirmation (`Commit` with this nonce).
-    Proposed {
-        file: FileRef,
-        nonce: String,
-    },
     Written {
         file: FileRef,
     },
@@ -99,6 +226,10 @@ pub enum ToPage {
     /// The folder new sessions start in when the page names none.
     Workspace {
         path: String,
+    },
+    /// The built-in connections.
+    Builtins {
+        list: Vec<BuiltinProvider>,
     },
     /// Models discovered for one provider (cached or live from its endpoint).
     ProviderModels {
@@ -117,6 +248,25 @@ pub enum ToPage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<String>,
         dirs: Vec<String>,
+    },
+    /// An artifact to show: its text, and the frame `url` where this shell may run it (`None`:
+    /// show the source; `note` says why). `kind` is html, jsx, svg, mermaid, tex, markdown, text
+    /// or code.
+    Artifact {
+        workspace: String,
+        path: String,
+        kind: String,
+        text: Option<String>,
+        url: Option<String>,
+        note: Option<String>,
+        error: Option<String>,
+    },
+    /// The extension units and MCP servers, after a list or an operation (`error`: why the
+    /// operation was refused or not done).
+    Ext {
+        list: ExtList,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 
@@ -156,13 +306,12 @@ pub enum FromPage {
     Read {
         file: FileRef,
     },
-    /// A settings file's new text; the shell answers `Proposed` and writes it on `Commit`.
+    /// A settings file's new text. The shell writes it, after the person's yes in an OS dialog
+    /// when it can raise trust (rules, connections, keys, roles), and answers `Written` or
+    /// `Refused`.
     Propose {
         file: FileRef,
         text: String,
-    },
-    Commit {
-        nonce: String,
     },
     /// The screen's own data file (`gui.json`: theme, keys, language, layouts) needs no gate.
     WriteGui {
@@ -186,6 +335,14 @@ pub enum FromPage {
     /// List child directories of `path` (or the default workspace/home when empty).
     ListDirs {
         path: String,
+    },
+    /// Show an artifact (extensions.md §6.6): a file under `<workspace>/.log10/artifacts/`.
+    OpenArtifact {
+        workspace: String,
+        path: String,
+    },
+    Ext {
+        op: ExtOp,
     },
 }
 
@@ -213,6 +370,15 @@ mod tests {
                 nonce: "n".into(),
             },
             ToPage::Resync,
+            ToPage::Builtins {
+                list: vec![BuiltinProvider {
+                    name: "openrouter".into(),
+                    label: "OpenRouter".into(),
+                    adapter: "openai".into(),
+                    base_url: "https://openrouter.ai/api/v1".into(),
+                    env: "OPENROUTER_API_KEY".into(),
+                }],
+            },
             ToPage::State { state: None },
             ToPage::File {
                 file: FileRef::Place {

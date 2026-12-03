@@ -1,0 +1,658 @@
+(* Statements about the kernel parts the frozen model does not cover: key.rs (names, wildcard
+   canonicalisation), decide.rs (argument conditions), attention.rs, seal.rs, log.rs,
+   recover.rs, and the session's fixed tools array and role data (pin.mlw: the
+   `Admin::Config` fields, host.rs, catalog.rs), and the connection commands (wire.mlw). Frozen (statements.sha256). One module per area, so a lemma module only enters
+   the goals that need it. Every premise of a conditional goal is a hypothesis of that goal;
+   there is no axiom, assume or admit. Witnesses (non-vacuity) are in witnesses_kernel.mlw. *)
+
+(* ---- NAME: key.rs ---- *)
+module StatementsKName
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use name.Name
+  use lemmas_k_name.LemmasKName
+  use lemmas_k_name.LemmasKHost
+
+  (* N1: `under p s` iff s = p ++ r, and r is empty, starts with '/', or p ends with '/' or
+     ':' *)
+  goal n1_under_spec:
+    forall p s. under p s <->
+      exists r. s = p ++ r /\ (r = Nil \/ starts_with slash r
+        \/ (exists q c. p = q ++ Cons c Nil /\ (c = slash \/ c = colon)))
+
+  (* N4: a wildcard cover is: the head of the pattern, one or more whole labels l of [a-z0-9-]
+     (no port, userinfo or wildcard byte), a '.', the pattern's host, and then the end or a
+     '/' with the path. `wild_with p s l tl` is that decomposition (lemmas_k_name.mlw):
+       s = star_head p ++ l ++ "." ++ before_slash (star_dom p) ++ tl
+       /\ labels_ok l /\ (tl = "" \/ tl starts with '/') /\ dpath_ok (star_dom p) (path of tl) *)
+  goal n4_wild_only_whole_labels:
+    forall p s. has_star p -> covers p s ->
+      exists l tl. wild_with p s l tl /\ l <> Nil /\ not (mem colon l) /\ not (mem 64 l)
+        /\ not (mem star l) /\ not (mem slash l)
+
+  (* N4: and every such name is covered *)
+  goal n4_wild_complete:
+    forall p s l tl. has_star p -> wild_with p s l tl -> covers p s
+
+  (* N4: no zero labels: the bare domain is not covered (`net:*.pypi.org` vs `net:pypi.org`) *)
+  goal n4_zero_labels:
+    forall p tl. has_star p -> (tl = Nil \/ starts_with slash tl) ->
+      not (covers p (star_head p ++ (before_slash (star_dom p) ++ tl)))
+
+  (* N4: a pattern whose domain ends in '/' (empty dpath) covers the whole origin *)
+  goal n4_empty_dpath_covers_origin:
+    forall p l tl. has_star p -> has_slash (star_dom p) -> after_slash (star_dom p) = Nil ->
+      labels_ok l -> (tl = Nil \/ starts_with slash tl) ->
+      covers p (star_head p ++ (l ++ Cons dot (before_slash (star_dom p) ++ tl)))
+
+  (* N5: an allow never looks at host_forms ... *)
+  goal n5_allow_ignores_forms:
+    forall p cok t f1 f2. covers_touch True p cok t f1 <-> covers_touch True p cok t f2
+
+  (* ... and matches only the target itself *)
+  goal n5_allow_is_the_target_itself:
+    forall p cok t forms. covers_touch True p cok t forms -> name_matches p t /\ cok = True
+
+  (* N5: a deny or ask that names a host (`net:h`) also matches that host on any port: *)
+  goal n5_deny_net_any_port:
+    forall x h ds. all_digits ds -> ds <> Nil -> cp x = net_pre ++ h ->
+      covers_touch False (PExact x) True (net_pre ++ (h ++ Cons colon ds))
+        (host_forms (net_pre ++ (h ++ Cons colon ds)))
+
+  (* ... and any web origin on that host, with a port ... *)
+  goal n5_deny_web_any_port:
+    forall x scheme h ds path. all_digits ds -> ds <> Nil -> not (mem colon scheme) ->
+      not (mem slash scheme) -> not (mem slash h) -> cp x = net_pre ++ h ->
+      covers_touch False (PExact x) True
+        (web_pre ++ (scheme ++ (sep3 ++ ((h ++ Cons colon ds) ++ Cons slash path))))
+        (host_forms (web_pre ++ (scheme ++ (sep3 ++ ((h ++ Cons colon ds) ++ Cons slash path)))))
+
+  (* ... and without one (the host has no port suffix) *)
+  goal n5_deny_web_no_port:
+    forall x scheme h path. not (port_suffix h) -> not (mem colon scheme) ->
+      not (mem slash scheme) -> not (mem slash h) -> cp x = net_pre ++ h ->
+      covers_touch False (PExact x) True
+        (web_pre ++ (scheme ++ (sep3 ++ (h ++ Cons slash path))))
+        (host_forms (web_pre ++ (scheme ++ (sep3 ++ (h ++ Cons slash path)))))
+
+  (* N5: an IPv6 literal `[inner]` is no port suffix, so `net:[inner]:80` and
+     `web:s://[inner]:80/x` keep the whole literal as their host *)
+  goal n5_ipv6_keeps_literal:
+    forall inner. strip_port (Cons 91 (inner ++ Cons 93 Nil)) = Cons 91 (inner ++ Cons 93 Nil)
+      /\ (forall ds. all_digits ds -> ds <> Nil ->
+        strip_port (Cons 91 (inner ++ Cons 93 Nil) ++ Cons colon ds)
+          = Cons 91 (inner ++ Cons 93 Nil))
+
+end
+
+(* ---- NAME: the instance key preimage ---- *)
+module StatementsKPre
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Append
+  use name.KeyPre
+  use lemmas_k_name.LemmasKPre
+
+  (* N6: (len tool, tool, len target, target, class byte, 32-byte hash) determines its parts;
+     lengths below 2^64 as `usize as u64` *)
+  goal n6_preimage_injective:
+    forall t1 t2 h t1' t2' h' c c'. length h = 32 -> length h' = 32 ->
+      length t1 < p256 8 -> length t2 < p256 8 -> length t1' < p256 8 -> length t2' < p256 8 ->
+      pre t1 t2 c h = pre t1' t2' c' h' -> t1 = t1' /\ t2 = t2' /\ c = c' /\ h = h'
+
+end
+
+(* ---- COND: decide.rs ---- *)
+module StatementsKCond
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use list.Append
+  use option.Option
+  use core.Core
+  use cond.Cond
+  use lemmas_k_cond.LemmasKCond
+
+  (* C1: a rule in any of the seven sources that matches the tool and touch but has a
+     condition that cannot be judged: the final decision is never Allow *)
+  goal c1_unjudged_never_allows:
+    forall digests e r. mem r (all_sources e) -> unjudged r ->
+      (run digests e).dec <> AllowD
+
+  (* C2: a rule matches only if every condition is Some true *)
+  goal c2_matches_needs_all_true:
+    forall r. matches r -> forall c. mem c r.rconds -> holds c = Some True
+
+  (* C2: an unjudged rule never matches *)
+  goal c2_unjudged_does_not_match: forall r. unjudged r -> not (matches r)
+
+  (* C3: dropping the digests changes no decision, early returns included *)
+  goal c3_decision_ignores_digests: forall e. (run False e).dec = (run True e).dec
+
+end
+
+(* ---- SEAL: seal.rs ---- *)
+module StatementsKSeal
+
+  use int.Int
+  use list.List
+  use option.Option
+  use seal.Seal
+  use lemmas_k_seal.LemmasKSeal
+
+  (* S1: over any sequence of `take` calls, at most one returns Some, and it is the first
+     call of the process *)
+  goal s1_at_most_one_take: forall n. takes False n <= 1
+
+  goal s1_later_calls_get_none: forall n. takes True n = 0
+
+  (* S3: a reviewer cannot make an answer with a scope other than Once *)
+  goal s3_reviewer_answer_is_once:
+    forall req inst c. (reviewer_answer req inst c).a_scope = Once
+
+  (* S3: ... and no answer the module builds (the two constructors) is a reviewer's with
+     another scope *)
+  goal s3_sealed_reviewer_answers_are_once:
+    forall a. sealed_answer a -> a.a_by = Reviewer -> a.a_scope = Once
+
+  (* S2: `restore` gives nothing for a reviewer's or a Once answer ... *)
+  goal s2_restore_none_for_reviewer_or_once:
+    forall a. (a.ad_by = Reviewer \/ a.ad_scope = Once) -> restore a = None
+
+  (* ... and the rule `AnswerRule::new` builds for a scoped Operator answer *)
+  goal s2_restore_scoped_operator:
+    forall a role. a.ad_by = Operator role -> a.ad_scope <> Once ->
+      restore a = Some (answer_rule a.ad_key a.ad_labels a.ad_choice)
+
+end
+
+(* ---- CHAIN: log.rs ---- *)
+module StatementsKChain
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Append
+  use option.Option
+  use chain.Chain
+  use lemmas_k_chain.LemmasKChain
+
+  (* L1: appending to a log that verifies leaves a log that verifies *)
+  goal l1_append_preserves_verify:
+    forall es ls e. verify es ls = VOk ->
+      verify (append_entries es e) (append_links ls e) = VOk
+
+  (* L2: when it verifies, the lengths are equal and every link is the hash of the link
+     before it and its entry *)
+  goal l2_verified_means_chained:
+    forall es ls. verify es ls = VOk ->
+      length es = length ls
+      /\ (forall k. 0 <= k < length es ->
+            link_at ls k = hash (prev_at ls k) (entry_at es k))
+
+  (* L3: with `hash` injective in both arguments, two logs that verify against the same links
+     have the same canonical entries ... *)
+  goal l3_same_links_same_entries:
+    hash_injective -> forall es1 es2 ls. verify es1 ls = VOk -> verify es2 ls = VOk ->
+      es1 = es2
+
+  (* ... and changing the entry at position n while the links stay gives Corrupt(n) *)
+  goal l3_change_is_found_at_first_position:
+    hash_injective -> forall pre e e' rest rest' ls.
+      verify (pre ++ Cons e rest) ls = VOk -> e <> e' ->
+      verify (pre ++ Cons e' rest') ls = VCorrupt (length pre)
+
+  (* L4: truncating entries and links alike still verifies (documented limit of the chain) *)
+  goal l4_truncation_goes_unnoticed:
+    forall es n. verify (take_l n es) (take_l n (chain_of zero_link es)) = VOk
+
+end
+
+(* ---- CHAIN: canonical JSON ---- *)
+module StatementsKCanon
+
+  use int.Int
+  use list.List
+  use list.Append
+  use chain.Canonical
+  use lemmas_k_chain.LemmasKCanon
+
+  (* L5: `canonical` is injective on JSON values. Premises: the scalar/key encoding never
+     starts with a bracket and is self-delimiting before `,` `]` `}` `:` (serde_json's
+     string and number writers). Objects are the sorted lists of their pairs, so a map with
+     unique keys is one list; nesting, separators and empty containers are all inside the
+     proof. *)
+  goal l5_canonical_injective:
+    enc_first_ok -> enc_self_delimiting -> forall j j'. wf j -> wf j' ->
+      canon j = canon j' -> j = j'
+
+end
+
+(* `wf_p p`: the pending request asks (Pending::new refuses anything else) and its verdict
+   comes out of `finish`. `inv q`: attention.mlw, A4. *)
+module StatementsKAtt
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use verdict.Verdict
+  use seal.Seal
+  use attention.Attention
+  use lemmas_k_att.LemmasKAttV
+  use lemmas_k_att.LemmasKAttI
+  use lemmas_k_att.LemmasKAttQ
+  use lemmas_k_att.LemmasKAttQ2
+  use lemmas_k_att.LemmasKAttS
+
+  (* A1: a waiter is added to an existing instance (no instance appears) only for a card
+     with the same root, scope key and labels, and an instance with the same instance key *)
+  goal a1_join_only_when_all_four_equal:
+    forall q req p id q'. inv q -> wf_p p -> ask q req p = AskOk id q' ->
+      n_insts q' = n_insts q ->
+      exists c i. mem c q /\ mem i c.c_insts /\ c.c_root = p.p_root
+        /\ c.c_scope = p.p_subj.sj_key /\ c.c_labels = p.p_labels
+        /\ i.i_subj.sj_ik = p.p_subj.sj_ik /\ c.c_req = id
+
+  (* A1: and when all four are equal, the waiter joins (no new card, no new instance) *)
+  goal a1_join_when_all_four_equal:
+    forall q req p id q' c i. inv q -> wf_p p -> ask q req p = AskOk id q' ->
+      mem c q -> mem i c.c_insts -> c.c_root = p.p_root -> c.c_scope = p.p_subj.sj_key ->
+      c.c_labels = p.p_labels -> i.i_subj.sj_ik = p.p_subj.sj_ik ->
+      n_insts q' = n_insts q /\ length q' = length q /\ n_waiters q' = n_waiters q + 1
+
+  (* A2, on the verdict: the join of two asking verdicts with intersecting roles is at least
+     as strict as each, its roles are a subset of every restriction, its floor is the OR *)
+  goal a2_join_verdict:
+    forall a b. wf_v a -> wf_v b -> not (clash a b) ->
+      let v = join_verdict a b in
+      decision_rank a.dec <= decision_rank v.dec /\ decision_rank b.dec <= decision_rank v.dec
+      /\ (forall ra. a.v_roles = Some ra -> exists rv. v.v_roles = Some rv /\ subset rv ra)
+      /\ (forall rb. b.v_roles = Some rb -> exists rv. v.v_roles = Some rv /\ subset rv rb)
+      /\ v.flr = (a.flr || b.flr)
+
+  (* A2, in the queue: after an ask, the instance of the new waiter holds its verdict and is at
+     least as strict as every waiter's own, with roles inside each restriction; its floor is
+     the OR of theirs *)
+  goal a2_instance_after_ask:
+    forall q req p id q'. inv q -> wf_p p -> ask q req p = AskOk id q' ->
+      match find_card q' id with
+      | Some c' -> (match find_inst c'.c_insts p.p_subj.sj_ik with
+          | Some j -> mem p.p_waiter j.i_waiters /\ mem p.p_verdict j.i_hist
+              /\ (forall h. mem h j.i_hist ->
+                    decision_rank h.dec <= decision_rank j.i_verdict.dec
+                    /\ (forall rh. h.v_roles = Some rh ->
+                          exists rv. j.i_verdict.v_roles = Some rv /\ subset rv rh)
+                    /\ (h.flr = True -> j.i_verdict.flr = True))
+              /\ (j.i_verdict.flr = True <-> exists h. mem h j.i_hist /\ h.flr = True)
+          | None -> false
+          end)
+      | None -> false
+      end
+
+  (* A3: the join of two asking verdicts, once the disjoint-roles check passed, still asks *)
+  goal a3_join_never_denies:
+    forall a b. wf_v a -> wf_v b -> not (clash a b) ->
+      (join_verdict a b).dec <> DenyD /\ asks (join_verdict a b)
+
+  (* ... and every verdict `finish` builds that asks is of the shape the model assumes *)
+  goal a3_finish_verdicts_are_wf:
+    forall d roles fl. asks (finish d roles fl) -> wf_v (finish d roles fl)
+
+  (* A4: the invariant holds initially, and is kept by ask, answer and withdraw *)
+  goal a4_initially: inv Nil
+
+  goal a4_gives_the_listed_conditions:
+    forall q. inv q -> uniq_req q /\ uniq_key q
+      /\ (forall c. mem c q -> c.c_insts <> Nil /\ uniq_ik c.c_insts
+          /\ (forall i. mem i c.c_insts -> i.i_waiters <> Nil /\ asks i.i_verdict))
+
+  goal a4_ask_keeps_it:
+    forall q req p. inv q -> wf_p p ->
+      match ask q req p with
+      | AskOk _ q' -> inv q'
+      | AskDisjoint q' -> inv q'
+      | AskDup q' -> inv q'
+      end
+
+  goal a4_answer_keeps_it:
+    forall q a. inv q ->
+      match answer_in q a with
+      | AnsOk _ q' -> inv q'
+      | AnsErr _ q' -> inv q'
+      end
+
+  goal a4_withdraw_keeps_it: forall q w. inv q -> inv (withdraw q w).w_q
+
+  (* A5: an answer on Allow gives one grant per waiter, for the answered instance only, and
+     none on Deny *)
+  goal a5_grants:
+    forall q a res q'. inv q -> answer_in q a = AnsOk res q' ->
+      exists c. mem c q /\ c.c_req = a.a_req /\ mem res.rs_inst c.c_insts
+        /\ res.rs_inst.i_subj.sj_ik = a.a_inst /\ res.rs_waiters = res.rs_inst.i_waiters
+        /\ (a.a_choice = CAllow -> length res.rs_grants = length res.rs_waiters
+            /\ (forall g. mem g res.rs_grants -> g = res.rs_inst.i_subj
+                 /\ g.sj_ik = a.a_inst))
+        /\ (a.a_choice = CDeny -> res.rs_grants = Nil)
+
+  (* A5: a scoped answer adds the rule for the card's scope key under the card's labels *)
+  goal a5_rule:
+    forall q a res q'. inv q -> answer_in q a = AnsOk res q' ->
+      exists c. mem c q /\ c.c_req = a.a_req
+        /\ (match a.a_scope with
+            | Once -> res.rs_rule = None
+            | sc -> res.rs_rule = Some { sc_scope = sc;
+                      sc_rule = answer_rule c.c_scope c.c_labels a.a_choice }
+            end)
+
+  (* A5: exactly one instance leaves; every other instance is still there, and nothing is
+     new *)
+  goal a5_others_unchanged:
+    forall q a res q'. inv q -> answer_in q a = AnsOk res q' ->
+      n_insts q' + 1 = n_insts q
+      /\ (forall c i. mem c q -> mem i c.c_insts ->
+            not (c.c_req = a.a_req /\ i.i_subj.sj_ik = a.a_inst) ->
+            exists c'. mem c' q' /\ c'.c_req = c.c_req /\ mem i c'.c_insts)
+      /\ (forall c' i'. mem c' q' -> mem i' c'.c_insts ->
+            exists c. mem c q /\ c.c_req = c'.c_req /\ mem i' c.c_insts
+              /\ not (c.c_req = a.a_req /\ i'.i_subj.sj_ik = a.a_inst))
+
+  (* A5: on error the queue is the one given *)
+  goal a5_error_leaves_queue:
+    forall q a e q'. answer_in q a = AnsErr e q' -> q' = q
+
+  (* A6: a reviewer's answer succeeds only on a request whose decision is exactly Ask *)
+  goal a6_reviewer_needs_ask:
+    forall q a res q'. inv q -> answer_in q a = AnsOk res q' -> a.a_by = Reviewer ->
+      res.rs_inst.i_verdict.dec = AskD
+
+  (* A6: an operator's answer succeeds only if its role is in every waiter's restriction *)
+  goal a6_operator_role_in_every_restriction:
+    forall q a res q' r. inv q -> answer_in q a = AnsOk res q' -> a.a_by = Operator r ->
+      forall h. mem h res.rs_inst.i_hist -> (match h.v_roles with
+        | Some rh -> mem r rh
+        | None -> true
+        end)
+
+  (* A6: with a floor or a role restriction among the waiters, only scope Once succeeds *)
+  goal a6_floor_or_roles_only_once:
+    forall q a res q'. inv q -> answer_in q a = AnsOk res q' ->
+      (exists h. mem h res.rs_inst.i_hist /\ (h.flr = True \/ h.v_roles <> None)) ->
+      a.a_scope = Once
+
+  (* S2: the record of a successful answer restores to the rule the answer returned, and to
+     nothing for a Once answer; a reviewer's answer is Once by construction *)
+  goal s2_restore_gives_the_answered_rule:
+    forall q a res q'. inv q -> answer_in q a = AnsOk res q' ->
+      (a.a_by = Reviewer -> a.a_scope = Once) ->
+      restore res.rs_record = (match res.rs_rule with
+        | Some sr -> Some sr.sc_rule
+        | None -> None
+        end)
+
+  (* A7: withdraw removes every occurrence of that waiter and no other, and leaves no empty
+     instance or card *)
+  goal a7_removes_exactly_that_waiter:
+    forall q w. inv q ->
+      (forall x. x <> w -> occ x (withdraw q w).w_q = occ x q)
+      /\ occ w (withdraw q w).w_q = 0
+      /\ (forall c. mem c (withdraw q w).w_q -> c.c_insts <> Nil
+            /\ (forall i. mem i c.c_insts -> i.i_waiters <> Nil))
+
+  (* A7: what stays is what was there: same key, verdict and history, the waiters minus w *)
+  goal a7_survivors_are_old_instances:
+    forall q w. inv q ->
+      forall c' i'. mem c' (withdraw q w).w_q -> mem i' c'.c_insts ->
+        exists c i. mem c q /\ c.c_req = c'.c_req /\ mem i c.c_insts
+          /\ i'.i_subj = i.i_subj /\ i'.i_verdict = i.i_verdict /\ i'.i_hist = i.i_hist
+          /\ i'.i_waiters = drop_waiter w i.i_waiters
+
+  (* A7: it returns exactly the ids of the cards left without waiters; those cards are gone.
+     (The result carries no grant list: nothing is granted.) *)
+  goal a7_returns_the_removed_cards:
+    forall q w. inv q ->
+      forall id. mem id (withdraw q w).w_gone <->
+        (exists c. mem c q /\ c.c_req = id
+          /\ (forall i. mem i c.c_insts -> forall x. mem x i.i_waiters -> x = w))
+
+  goal a7_removed_cards_leave_the_queue:
+    forall q w. inv q ->
+      forall c. mem c q -> (forall i. mem i c.c_insts -> forall x. mem x i.i_waiters -> x = w) ->
+        forall c'. mem c' (withdraw q w).w_q -> c'.c_req <> c.c_req
+
+  (* A8: a failed ask leaves the queue as it was; it fails only for the reasons named *)
+  goal a8_failed_ask_changes_nothing:
+    forall q req p q'. (ask q req p = AskDisjoint q' \/ ask q req p = AskDup q') -> q' = q
+
+  goal a8_disjoint_only_with_clash:
+    forall q req p q'. ask q req p = AskDisjoint q' ->
+      exists c i. mem c q /\ card_matches c p /\ mem i c.c_insts
+        /\ i.i_subj.sj_ik = p.p_subj.sj_ik /\ clash i.i_verdict p.p_verdict
+
+  goal a8_duplicate_only_for_a_new_card:
+    forall q req p q'. ask q req p = AskDup q' ->
+      (forall c. mem c q -> not (card_matches c p)) /\ (exists c. mem c q /\ c.c_req = req)
+
+end
+
+(* The premises below are predicates in lemmas_k_canon.mlw (module LemmasKNorm2); each is a
+   property of an external parser or of std, never an axiom:
+     host_idem  host(h) = Some x  ->  host(x) = Some x                       (url::Host::parse)
+     ip_plain   an IP the parser returns prints with no / @ ? # and no ":digits" suffix
+     u16_ok     u16::to_string is digits and parse::<u16> reads it back; parse yields a u16
+     url_idem   re-parsing what `web` builds gives the same scheme, port, path and host
+     lw_ok      (Windows `cell` only) to_lowercase is idempotent, acts per segment, and keeps
+                separators, emptiness and the "." segment *)
+module StatementsKNorm
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use name.Name
+  use canon.Canon
+  use lemmas_k_name.LemmasKName
+  use lemmas_k_canon.LemmasKNorm1
+  use lemmas_k_canon.LemmasKNorm2
+  use lemmas_k_canon.LemmasKNorm3
+
+  (* N2: `canonical_target` is idempotent, given the five properties above. `host_idem` was
+     false until `host` stripped one dot only (`0x7f.1..` gave `0x7f.1`, then `127.0.0.1`);
+     Rust tests check it on samples (`canonical_names_stay_canonical`), no proof does. *)
+  goal n2_canonical_target_idempotent:
+    forall win t c. (win = True -> lw_ok) -> host_idem -> ip_plain -> u16_ok -> url_idem ->
+      canonical_target win t = Some c -> canonical_target win c = Some c
+
+  (* N3 (repaired: non-empty domain, the written label carried). A wildcard pattern reaches the
+     form a target has. For `net:*.` (empty domain) the folding drops the '.' the mark was
+     written with and the pattern never matched; it is left out (reported). Premises, for the
+     mark of size n that `canonical_wildcard` settled on:
+       - the folding keeps the mark followed by '.' (`a ++ mark ++ "." ++ cd`),
+       - `a`, the folded head, holds no `*.` (so `covers` splits where the star is),
+       - label transparency: a valid label put in the mark's place is carried over unchanged. *)
+  goal n3_wildcard_reaches_canonical_form:
+    forall win p l c t a cd n. has_star p -> star_dom p <> Nil -> labels_ok l ->
+      canonical_wildcard win p = Some c -> starred win p n = Some c ->
+      canonical_target win (star_head p ++ (mark_k n ++ Cons dot (star_dom p)))
+        = Some (a ++ (mark_k n ++ Cons dot cd)) ->
+      not (has_star a) ->
+      (forall l' t'. labels_ok l' ->
+        canonical_target win (star_head p ++ (l' ++ Cons dot (star_dom p))) = Some t' ->
+        t' = a ++ (l' ++ Cons dot cd)) ->
+      canonical_target win (star_head p ++ (l ++ Cons dot (star_dom p))) = Some t ->
+      covers c t
+
+  (* N7 (star soundness): the search stops on a size n with starred(n) = starred(n + 1) = c.
+     With the shape premise (the foldings with the marks of size n and n + 1 are the same text,
+     or carry the mark at one position independent of its size), the star of c stands exactly
+     where the mark stood, and the mark is not dropped: c = a ++ "*" ++ b with the foldings
+     a ++ mark_n ++ b and a ++ mark_(n+1) ++ b. *)
+  goal n7_star_soundness:
+    forall win p c x x' n. n >= 0 -> canonical_wildcard win p = Some c ->
+      starred win p n = Some c -> starred win p (n + 1) = Some c ->
+      canonical_target win (star_head p ++ (mark_k n ++ Cons dot (star_dom p))) = Some x ->
+      canonical_target win (star_head p ++ (mark_k (n + 1) ++ Cons dot (star_dom p))) = Some x' ->
+      shape_ok n x x' -> star_at_mark n c x x'
+
+  (* shape_ok n x x' : x = x' \/ (exists a b. x = a ++ mark_n ++ b /\ x' = a ++ mark_(n+1) ++ b)
+     star_at_mark n c x x' : exists a b. x = a ++ mark_n ++ b /\ x' = a ++ mark_(n+1) ++ b
+                                         /\ c = a ++ "*" ++ b                       *)
+
+  (* N7: the search ends on some size whenever it succeeds (that size is a witness) *)
+  goal n7_a_successful_search_has_a_size:
+    forall win p c. canonical_wildcard win p = Some c ->
+      exists n. starred win p n = Some c /\ starred win p (n + 1) = Some c
+
+  (* N3, the fallback: a pattern with no canonical form is folded as an `open_prefix`: the
+     lowercased text, or `net:<canonical host>:` (any port) *)
+  goal n3_fallback_is_open_prefix:
+    forall win p. has_star p -> canonical_wildcard win p = None ->
+      canonical_pattern win p = open_prefix p
+
+end
+
+(* ---- RECOVER: recover.rs ---- *)
+module StatementsKRec
+
+  use int.Int
+  use list.List
+  use list.Length
+  use list.Mem
+  use list.Append
+  use option.Option
+  use project.Project
+  use recover.Recover
+  use recover_bridge.RecoverBridge
+  use lemmas_k_rec.LemmasKRecS
+  use lemmas_k_rec.LemmasKRecB
+  use lemmas_k_rec.LemmasKRecC
+  use lemmas_k_rec.LemmasKRecD
+  use lemmas_k_rec.LemmasKRecW
+
+  (* R1: the output is a subsequence of the calls of the log (in log order, each call once),
+     and the calls that are not in it each claimed a distinct Result:
+     |open| + |claimed Results| = |calls|, no Result claimed twice *)
+  goal r1_open_calls_are_those_without_a_result:
+    forall es. let s = spec_go (ix (to_pent es) 0) es 0 Nil in
+      nodup s.sp_used
+      /\ length (recover es) + length s.sp_used = length (all_calls es)
+      /\ subseq (out_calls (recover es)) (all_calls es)
+
+  (* R2: the cursor pairing of recover.rs is project.mlw's `find_result` pairing over
+     project.mlw's `indexed` of the same log, repeated and empty ids included (ids are
+     arbitrary ints) *)
+  goal r2_recover_pairs_as_project:
+    forall es. recover es
+      = (spec_go_p (indexed (entries_of (to_pent es)) 0) es 0 Nil).sp_out
+
+  (* R2: and a Turn is complete for project.mlw's `match_calls` exactly when recover reports
+     none of its calls, with the same used positions afterwards *)
+  goal r2_agrees_with_match_calls:
+    forall tail i used cs.
+      match match_calls tail i used (call_ids cs) with
+      | Some (_, used') ->
+        (spec_calls_p tail i cs used).sp_out = Nil
+        /\ (spec_calls_p tail i cs used).sp_used = used'
+      | None -> (spec_calls_p tail i cs used).sp_out <> Nil
+      end
+
+  (* R3: after one Result for each open call, in the returned order, at the end of the log,
+     nothing is open *)
+  goal r3_closing_every_open_call_leaves_none:
+    forall es. recover (es ++ results_for (recover es)) = Nil
+
+  (* R4: Retry only for a call whose tool is retryable (and Unknown only for one that is
+     not) *)
+  goal r4_retry_only_if_retryable:
+    forall es o. mem o (recover es) ->
+      (o.o_rec = RcRetry <-> retryable o.o_call = True)
+
+end
+
+
+(* ---- PIN: the tools array and role data fixed per session (host.rs, catalog.rs; the
+   `Admin::Config` fields of entry.rs) ---- *)
+module StatementsKPin
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use pin.Pin
+  use lemmas_k_pin.LemmasKPin
+
+  (* P1: once a Config records an array and role data, no later op changes them: settings.json
+     written between two turns (Refresh), a new mode or model (Set), and a resume with a
+     registry whose tools changed, an MCP server's list included (Open with another array) *)
+  goal p1_recorded_array_is_kept:
+    forall l os t r. array l = Some t -> role l = Some r ->
+      array (run l os) = Some t /\ role (run l os) = Some r
+
+  (* P1: a new session records the array and role data built at its start, and keeps them *)
+  goal p1_start_records_and_keeps:
+    forall nt nr x os. let l = step Nil (Open nt nr x) in
+      array (run l os) = Some nt /\ role (run l os) = Some nr
+
+  (* P2: a tool hidden by the developer or the settings is not in the array *)
+  goal p2_hidden_not_declared:
+    forall ts t. mem t (declared ts) -> t.t_exp <> Hidden
+
+  (* P2: whatever a session may load (`/use`, the bridge) is already in the array, so loading
+     never changes it *)
+  goal p2_loadable_is_declared:
+    forall ts n. loadable ts n -> exists t. mem t (declared ts) /\ t.t_name = n
+
+  (* P3: the array rebuilt from the recorded tools on resume is the recorded array *)
+  goal p3_rebuild_same_array:
+    forall ts. declared (rebuild ts) = declared ts
+
+  (* P4: a call runs only a tool the registry still has with the recorded definition and
+     origin; a changed or vanished tool is refused *)
+  goal p4_runs_only_recorded:
+    forall pin now n. runs pin now n ->
+      exists p c. find n pin = Some p /\ find n now = Some c /\ p.t_name = n /\ c.t_name = n
+        /\ p.t_def = c.t_def /\ p.t_org = c.t_org
+
+  goal p4_changed_is_refused:
+    forall pin now n p c. find n pin = Some p -> find n now = Some c ->
+      (p.t_def <> c.t_def \/ p.t_org <> c.t_org) -> not (runs pin now n)
+
+end
+
+(* ---- WIRE: the connection commands (wire.rs, transport.rs) ---- *)
+module StatementsKWire
+
+  use int.Int
+  use list.List
+  use list.Mem
+  use option.Option
+  use wire.Wire
+
+  (* W1: a key handed to the Host is never logged ... *)
+  goal w1_set_secret_not_logged: forall p v. logged (SetSecret p v) = Nil
+
+  (* W1: ... and, given the port's contract that its error never holds the key, the one event
+     sent back for it (the reply) does not show the key *)
+  goal w1_set_secret_never_sent_back:
+    forall p v ms err. port_err p v <> Some v ->
+      events (SetSecret p v) ms err = Cons (Reply (port_err p v)) Nil
+      /\ not (shows v (Reply (port_err p v)))
+
+  (* W2: asking for a model list logs nothing; the answer names the provider it was asked for *)
+  goal w2_models_answer_names_the_provider:
+    forall p ms err. logged (Models p) = Nil
+      /\ events (Models p) ms err = Cons (Reply None) (Cons (ModelsEv p ms err) Nil)
+
+end

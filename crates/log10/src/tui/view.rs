@@ -289,10 +289,12 @@ fn status(app: &App, now: Instant) -> Line {
     if let Some(p) = app.context_pct() {
         right.push(format!("文脈 {p}%"));
     }
-    right.push(match &app.stats {
-        Some(s) => super::app::money(s.total.cost_micros),
-        None => format!("${:.2}", app.cost_micros as f64 / 1e6),
-    });
+    if app.part_on("stats") {
+        right.push(match &app.stats {
+            Some(s) => super::app::money(s.total.cost_micros),
+            None => format!("${:.2}", app.cost_micros as f64 / 1e6),
+        });
+    }
     if let Some(s) = app.turn_started {
         let secs = now.saturating_duration_since(s).as_secs();
         let word = if app.cancelling {
@@ -363,6 +365,8 @@ pub fn live(app: &App, w: usize, h: usize, now: Instant) -> Live {
             "全権に入る？（聞かずに書き込み・実行する） Enter で確定 · ほかのキーで戻る",
             ink(Ink::Red),
         ));
+    } else if let Some((q, _)) = &app.ext_ask {
+        lines.push(text_line(&format!("{q} · ほかのキーで戻る"), ink(Ink::Red)));
     } else if let Some(hn) = &app.hint {
         lines.push(text_line(hn, ink(Ink::Dim)));
     }
@@ -372,6 +376,15 @@ pub fn live(app: &App, w: usize, h: usize, now: Instant) -> Live {
     let mut bottom: Vec<Vec<Cell>> = Vec::new();
     if let Some(c) = children(app) {
         bottom.extend(layout(&c, w));
+    }
+    // The `stats` unit (extensions.md §6.7): with children, the session, each child and the
+    // total; alone, the cost on the status line says it.
+    if app.part_on("stats")
+        && let Some(s) = app.stats.as_ref().filter(|s| !s.children.is_empty())
+    {
+        for l in super::app::stats_lines(s) {
+            bottom.extend(layout(&cut(text_line(&l, ink(Ink::Dim)), ""), w));
+        }
     }
     if app.queued_count() > 0 {
         bottom.extend(layout(

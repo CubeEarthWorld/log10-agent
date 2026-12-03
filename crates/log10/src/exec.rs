@@ -51,7 +51,10 @@ pub fn run(o: &Exec, seal: &'static Seal, out: &mut impl Write) -> Result<i32, S
         };
         let name = p.cfg.model.clone();
         let effort = o.effort.clone().or_else(|| p.effort.clone());
-        let model = Rc::new(p.model()?);
+        let model = Rc::new(crate::connections::LocalChat::new(
+            &home,
+            p.model(crate::secrets(&home).await)?,
+        ));
         run_inner(&o, seal, &home, name, effort, model, &ws, launch, tty, out).await
     });
     // The cell (and its job) is gone with the runtime; its container profile goes too.
@@ -184,6 +187,8 @@ pub(crate) async fn run_inner<M: Model + 'static>(
         .map_err(|e| e.to_string())?
         .with_role_data(roles.data)
         .with_effort(effort);
+    // The approved units' skills and tools, before the session takes its generation.
+    host.set_declared(wiring.declare());
     let op = seal.operator(OperatorId("owner".into()), RoleName("owner".into()));
     // Subscribe before anything is logged, so no change is missed.
     let mut rx = host.subscribe();
@@ -583,6 +588,8 @@ async fn dump(
     .map_err(|e| e.to_string())?
     .with_role_data(roles.data)
     .with_effort(effort);
+    // The approved units' skills and tools, before the session takes its generation.
+    host.set_declared(wiring.declare());
     let op = seal.operator(OperatorId("owner".into()), RoleName("owner".into()));
     host.start(
         &op,

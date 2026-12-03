@@ -1,0 +1,39 @@
+[package]
+name = "log10-genai"
+version = "0.1.0"
+description = "log10 on genai: embeddings and the chat Model port. Builds without log10-host (feature `host`)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["host"]
+# The `Embed` and `Model` implementations; without it, only the host-free conversions.
+host = ["dep:log10-host", "dep:log10-cell", "dep:serde", "dep:toml", "dep:sha2", "dep:reqwest", "dep:futures-util", "dep:tokio"]
+
+[dependencies]
+log10-proto = { path = "../log10-proto" }
+log10-kernel = { path = "../log10-kernel" }
+# Pinned: 0.7 broke its API within weeks; moving it means running the §6.1 gates again.
+genai = { version = "=0.7.6", default-features = false }
+serde_json = { workspace = true }
+blake3 = { workspace = true }
+url = { workspace = true }
+log10-host = { path = "../log10-host", optional = true }
+# Our own client: rustls with the Host's RustCrypto provider and webpki roots (no ring/aws-lc).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"], optional = true }
+futures-util = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde"], optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "net", "io-util", "macros", "time"], optional = true }
+# The local engine's cell (extensions §6.4).
+log10-cell = { path = "../log10-cell", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time"] }
+
+[lints]
+workspace = true

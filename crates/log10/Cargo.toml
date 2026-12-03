@@ -15,11 +15,16 @@ path = "src/main.rs"
 [dependencies]
 log10-proto = { path = "../log10-proto" }
 log10-host = { path = "../log10-host" }
+log10-secrets = { path = "../log10-secrets" }
 log10-kernel = { path = "../log10-kernel" }
 log10-cell = { path = "../log10-cell" }
 log10-ext = { path = "../log10-ext" }
-log10-browser = { path = "../log10-browser" }
+log10-genai = { path = "../log10-genai" }
+log10-systemone = { path = "../log10-systemone" }
+log10-browser = { path = "../log10-browser", default-features = false }
 log10-desktop = { path = "../log10-desktop" }
+# Only the rows the screens share (`ExtRow`), not the screen.
+log10-ui = { path = "../log10-ui", default-features = false }
 crossterm = { version = "0.28", features = ["event-stream"] }
 futures-util = { workspace = true }
 blake3 = { workspace = true }

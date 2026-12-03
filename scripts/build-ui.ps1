@@ -38,6 +38,25 @@ try {
     # Keep only what the page loads: index.html, boot.js, the wasm and the stylesheets.
     Get-ChildItem $dist | Where-Object { $_.Name -notin @('boot.js', 'log10-ui_bg.wasm') } | Remove-Item -Recurse -Force
     Copy-Item (Join-Path $ui 'static\index.html') $dist
-    Copy-Item (Join-Path $ui 'web\*') $dist -Recurse
+    Copy-Item (Join-Path $ui 'web\logo.svg') $dist
+    Copy-Item (Join-Path $ui 'web\user.css') $dist
+    Copy-Item (Join-Path $ui 'web\data') (Join-Path $dist 'data') -Recurse
+    # Bundle and minify all 10 static stylesheets into one `app.css` (11 HTTP requests -> 2).
+    $cssOrder = @(
+        'tokens.css', 'components.css',
+        'screens\shell.css', 'screens\project.css', 'screens\session.css',
+        'screens\command.css', 'screens\dialogs.css', 'screens\settings.css',
+        'screens\work.css', 'app.css'
+    )
+    $cssRaw = Join-Path $dist '_bundle.css'
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($rel in $cssOrder) {
+        [void]$sb.AppendLine([System.IO.File]::ReadAllText((Join-Path (Join-Path $ui 'web') $rel), $utf8NoBom))
+    }
+    [System.IO.File]::WriteAllText($cssRaw, $sb.ToString(), $utf8NoBom)
+    & $esbuild $cssRaw --minify ('--outfile=' + (Join-Path $dist 'app.css'))
+    if ($LASTEXITCODE) { throw 'esbuild css failed' }
+    Remove-Item -Force $cssRaw
     Get-ChildItem $dist -Recurse -File | ForEach-Object { '{0,9}  {1}' -f $_.Length, $_.FullName.Substring($dist.Length + 1) }
 } finally { Pop-Location }

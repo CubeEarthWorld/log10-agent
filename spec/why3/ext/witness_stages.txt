@@ -1,0 +1,65 @@
+@@ W_w_s2b_resume_silent_change | "  lemma qe0:"
+  lemma qe00: (a_4.fl[1][11]).vin = false
+  lemma qe01: (upd_pre a_4 1 (dcl (Cons (tl 5 2 Direct) Nil) false false Nil Nil) 11).fl[1][11] = { vin = true; vdecl = dcl (Cons (tl 5 2 Direct) Nil) false false Nil Nil; vdisk = 11; vtbl = None; voff = a_4.idx[11] }
+  lemma qe02: (a_5.units[1]).newest = 11 /\ (a_5.fl[1][11]).vdecl = dcl (Cons (tl 5 2 Direct) Nil) false false Nil Nil /\ (a_5.fl[1][11]).vin
+  lemma qe03: (a_6.units[1]).approved = Some 11 /\ (a_6.units[1]).builtin = false /\ (a_6.fl[1][11]).vdecl = dcl (Cons (tl 5 2 Direct) Nil) false false Nil Nil
+@@ S_w_s12_needs_a_2 | "  lemma pre3_2 :"
+  lemma reach_nil : forall s f t. not (reach s f Nil t)
+  lemma pre3_2a : (adecl a_1 1).d_needs = Nil
+@@ S_w_s12_needs_c_2 | "  lemma pre3_2 :"
+  lemma reach_nil : forall s f t. not (reach s f Nil t)
+  lemma pre3_2a : (adecl c_1 2).d_needs = Nil
+@@ W_w_s12_needs | "  lemma r1:"
+  lemma r0: (b_3.units[1]).approved = Some 10 /\ not (b_3.units[1]).builtin /\ (b_3.fl[1][10]).vdecl = dcl Nil false false (Cons 2 Nil) Nil
+@@ W_w_s12_needs | "  lemma s0:"
+  lemma s00: (c_2.units[1]).approved = Some 10 /\ not (c_2.units[1]).builtin /\ (c_2.fl[1][10]).vdecl = dcl Nil false false (Cons 2 Nil) Nil
+  lemma s01: (c_3.units[1]).approved = Some 10 /\ not (c_3.units[1]).builtin /\ (c_3.fl[1][10]).vdecl = dcl Nil false false (Cons 2 Nil) Nil
+  lemma s02: (c_4.units[1]).approved = Some 10 /\ not (c_4.units[1]).builtin /\ (c_4.fl[1][10]).vdecl = dcl Nil false false (Cons 2 Nil) Nil
+@@ W_w_h10_update_and_approve_keep_the_source | "  lemma u1:"
+  lemma u10: (a_5.fl[1][11]).vin = false
+  lemma u11: (a_6.fl[1][11]).vin /\ (a_6.fl[1][11]).vdecl = dcl (Cons (tl 5 1 Direct) Nil) false false Nil Nil /\ (a_6.fl[1][11]).vdisk = 11 /\ (a_6.units[1]).newest = 11 /\ not (a_6.units[1]).builtin
+  lemma u12: (a_7.fl[1][11]).vin /\ (a_7.fl[1][11]).vdecl = dcl (Cons (tl 5 1 Direct) Nil) false false Nil Nil /\ (a_7.fl[1][11]).vdisk = 11 /\ (a_7.fl[1][11]).vtbl = Some 11 /\ (a_7.units[1]).approved = Some 11 /\ not (a_7.units[1]).builtin
+  lemma u13: (a_8.fl[1][11]).vin /\ (a_8.fl[1][11]).vdecl = dcl (Cons (tl 5 1 Direct) Nil) false false Nil Nil /\ (a_8.fl[1][11]).vdisk = 11 /\ (a_8.fl[1][11]).vtbl = Some 11
+@@ W_w_h9_servers_belong_to_generations | "  lemma k3b:"
+  lemma k20a: (a_3.units[2]).approved = Some 20 /\ (a_3.units[2]).newest = 20 /\ not (a_3.units[2]).builtin
+  lemma k20b: (a_3.fl[2][21]).vin = false
+  lemma k20c: a_4.units = a_3.units /\ a_4.fl = a_3.fl /\ a_5.units = a_4.units /\ a_5.fl = a_4.fl
+  lemma k20: (a_5.units[2]).approved = Some 20 /\ (a_5.units[2]).newest = 20 /\ (a_5.fl[2][21]).vin = false /\ not (a_5.units[2]).builtin
+  lemma k21: (upd_pre a_5 2 (dcm Nil 4 Nil) 21).fl[2][21] = { vin = true; vdecl = dcm Nil 4 Nil; vdisk = 21; vtbl = None; voff = a_5.idx[21] }
+  lemma k22: (a_6.units[2]).newest = 21 /\ (a_6.units[2]).approved = Some 20 /\ not (a_6.units[2]).builtin /\ (a_6.fl[2][21]).vin /\ (a_6.fl[2][21]).vdecl = dcm Nil 4 Nil /\ (a_6.fl[2][21]).vdisk = 21 /\ (a_6.fl[2][21]).vtbl = None
+  lemma k23: (a_7.units[2]).approved = Some 21 /\ not (a_7.units[2]).builtin /\ (a_7.fl[2][21]).vin /\ (a_7.fl[2][21]).vdecl = dcm Nil 4 Nil /\ (a_7.fl[2][21]).vdisk = 21 /\ (a_7.fl[2][21]).vtbl = Some 21
+  lemma k24: (a_8.units[2]).approved = Some 21 /\ not (a_8.units[2]).builtin /\ (a_8.fl[2][21]).vin /\ (a_8.fl[2][21]).vdecl = dcm Nil 4 Nil /\ (a_8.fl[2][21]).vdisk = 21 /\ (a_8.fl[2][21]).vtbl = Some 21
+  lemma k2a: (a_7.units[2]).approved = Some 21 /\ not (a_7.units[2]).builtin /\ (a_7.fl[2][21]).vin /\ (a_7.fl[2][21]).vdecl = dcm Nil 4 Nil /\ (a_7.fl[2][21]).vdisk = 21 /\ (a_7.fl[2][21]).vtbl = Some 21
+  lemma k2b0: a_8.units[2] = a_7.units[2] /\ a_8.fl[2] = a_7.fl[2]
+  lemma k2b1: (apr_pre a_8 3 30).units[2] = a_8.units[2] /\ (apr_pre a_8 3 30).fl[2] = a_8.fl[2]
+  lemma k2b2: a_9.units[2] = a_8.units[2] /\ a_9.fl[2][21] = a_8.fl[2][21]
+  lemma k2b: (a_9.units[2]).approved = Some 21 /\ not (a_9.units[2]).builtin /\ (a_9.fl[2][21]).vin /\ (a_9.fl[2][21]).vdecl = dcm Nil 4 Nil /\ (a_9.fl[2][21]).vdisk = 21 /\ (a_9.fl[2][21]).vtbl = Some 21
+@@ W_w_h9_servers_belong_to_generations | "  lemma k6:"
+  lemma k6a00: a_0.mcp_live[2][21] = Nil
+  lemma k6a01: a_1.mcp_live = a_0.mcp_live /\ a_2.mcp_live = a_1.mcp_live
+  lemma k6a02: a_3.mcp_live[2][21] = a_2.mcp_live[2][21]
+  lemma k6a0: a_3.mcp_live[2][21] = Nil /\ a_4.mcp_live[2][21] = Nil /\ a_5.mcp_live[2][21] = Nil
+  lemma k6a1a: a_6.mcp_live[2][21] = Nil
+  lemma k6a1b: a_7.mcp_live[2][21] = Nil
+  lemma k6a1c: a_8.mcp_live[2][21] = Nil
+  lemma k6a1: a_6.mcp_live[2][21] = Nil /\ a_7.mcp_live[2][21] = Nil /\ a_8.mcp_live[2][21] = Nil
+  lemma k6a2: a_9.mcp_live[2][21] = Nil
+  lemma k6a: a_9.mcp_live[2][21] = Nil /\ a_10.mcp_live[2][21] = Nil
+  lemma k6b0: (decl_v a_9 3 30).d_srv = 3
+  lemma k6b1: a_10.mcp_live[3][30] = to_mcp 3 (Cons (tl 5 1 Direct) Nil)
+  lemma k6b: a_10.mcp_live[3][30] = Cons (mt 3 5 1 Direct) Nil
+@@ W_w_h9_servers_belong_to_generations | "  lemma k7:"
+  lemma k7a: utools a_10 2 = Nil /\ utools a_10 3 = Cons (mt 3 5 1 Direct) Nil
+  lemma k7b: find (utools a_10 2) 4000005 = None /\ find (utools a_10 3) 4000005 = Some (mt 3 5 1 Direct)
+@@ W_w_h9_servers_belong_to_generations | "  goal w1_1:"
+  lemma w0a: (a_11.sess[8]).sarr = (a_5.sess[8]).sarr
+  lemma w0b00: not (a_0.units[3]).present
+  lemma w0b01: a_1.units = a_0.units /\ a_2.units[3] = a_1.units[3]
+  lemma w0b02: a_3.units[3] = a_2.units[3]
+  lemma w0b0: not (a_0.units[3]).present /\ not (a_3.units[3]).present
+  lemma w0b: not (a_4.units[3]).present /\ arr_at a_4 (rolex 0 Nil true) 3 4000005 = None
+@@ S_w_h9_servers_belong_to_generations_a_9 | "  lemma pre2_9 :"
+  lemma p0_9 : ((a_8.fl[3])[30]).vdecl = dcm Nil 3 Nil
+  lemma p1_9 : forall v. v <> 3 -> not (other_t a_8 v /\ (adecl a_8 v).d_srv = 3)
+  lemma p2_9 : not (tclash a_8 3 ((a_8.fl[3])[30]).vdecl) /\ not (rclash_u a_8 3 ((a_8.fl[3])[30]).vdecl) /\ not (rclash_b a_8 ((a_8.fl[3])[30]).vdecl)
+  lemma p3_9 : not (sclash a_8 3 ((a_8.fl[3])[30]).vdecl)

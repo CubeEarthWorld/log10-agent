@@ -1,5 +1,5 @@
 //! The screen's own settings, as data (ui.md §5 "外観と操作", "カスタマイズ"): `home/gui.json`
-//! holds the theme, text size, language, motion, key overrides, named layouts and recent fields.
+//! holds the theme, text size, language, key overrides, named layouts and recent fields.
 //! Default keys and the translations are data files too (`web/data`), not tables in the code.
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -27,8 +27,6 @@ pub(crate) struct Prefs {
     pub text_size: String,
     /// `ja` (the source language), `en`, or a code with a `home/lang/<code>.json`.
     pub lang: String,
-    /// `system` or `reduce`.
-    pub motion: String,
     /// Action → key overrides of `web/data/keys.json`.
     pub keys: BTreeMap<String, String>,
     /// Named layouts (the layout engine's JSON).
@@ -49,7 +47,6 @@ impl Default for Prefs {
             theme: "system".into(),
             text_size: "1000".into(),
             lang: "ja".into(),
-            motion: "system".into(),
             keys: BTreeMap::new(),
             layouts: BTreeMap::new(),
             workspaces: Vec::new(),

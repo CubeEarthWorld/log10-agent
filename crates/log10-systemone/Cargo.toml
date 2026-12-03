@@ -1,0 +1,25 @@
+[package]
+name = "log10-systemone"
+version = "0.1.0"
+description = "log10 system-one: typed judgments with probabilities from System One (typesafe.ai)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+log10-proto = { path = "../log10-proto" }
+log10-kernel = { path = "../log10-kernel" }
+log10-host = { path = "../log10-host" }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync"] }
+log10-cell = { path = "../log10-cell" }
+log10-kernel = { path = "../log10-kernel", features = ["test-seal"] }
+
+[lints]
+workspace = true

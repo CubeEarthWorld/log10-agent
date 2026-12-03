@@ -120,6 +120,10 @@ async fn run(b: &Browser, args: Value, grants: Vec<Grant>) -> Output {
                 session: &id,
                 cell: &NoCell,
                 cancel,
+                rules: &Default::default(),
+                mandate: &[],
+                labels: log10_proto::Labels::default(),
+                role: "",
             },
         )
         .await
@@ -239,6 +243,71 @@ async fn the_pages_own_navigation_and_input_go_through_the_gate() {
         ["Read web:https://b.example", "Read web:https://a.example"]
     );
     assert_eq!(launch.starts.get(), 1);
+}
+
+/// A launch that only reports which browsers are installed.
+struct Installed(Vec<String>);
+
+impl Launch for Installed {
+    fn start(&self, _: &SessionId) -> std::io::Result<Pipes> {
+        Err(std::io::Error::other("not started in this test"))
+    }
+    fn browsers(&self) -> Vec<String> {
+        self.0.clone()
+    }
+}
+
+#[test]
+fn the_browser_setting_offers_only_installed_browsers() {
+    let unit = |have: &[&str]| {
+        let b = extension(Rc::new(Installed(
+            have.iter().map(|s| (*s).to_owned()).collect(),
+        )));
+        let mut u = b.units();
+        assert_eq!(u.len(), 1);
+        u.remove(0)
+    };
+    let m = unit(&["Edge", "Firefox"]);
+    assert_eq!(m.id, TOOL);
+    assert_ne!(m.name, TOOL, "the manifest was read, not the bare id");
+    assert_eq!(m.settings.len(), 1);
+    assert_eq!(m.settings[0].key, SETTING);
+    assert_eq!(m.settings[0].choices, ["Edge"]);
+    assert!(unit(&[]).settings.is_empty(), "nothing to pick: no setting");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_manifest_choices_are_the_browser_table() {
+    let all: Vec<String> = cell::BROWSERS
+        .iter()
+        .map(|(n, _)| (*n).to_owned())
+        .collect();
+    let b = extension(Rc::new(Installed(all.clone())));
+    assert_eq!(b.units()[0].settings[0].choices, all);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_chosen_browser_is_used_and_a_missing_one_is_an_error() {
+    use std::path::PathBuf;
+    let have = || {
+        vec![
+            ("Edge", PathBuf::from("e.exe")),
+            ("Brave", PathBuf::from("b.exe")),
+        ]
+    };
+    assert_eq!(cell::pick(have(), None).unwrap(), PathBuf::from("e.exe"));
+    assert_eq!(
+        cell::pick(have(), Some("Brave")).unwrap(),
+        PathBuf::from("b.exe")
+    );
+    assert!(
+        cell::pick(have(), Some("Chrome"))
+            .unwrap_err()
+            .contains("Chrome")
+    );
+    assert!(cell::pick(Vec::new(), None).is_err());
 }
 
 #[cfg(windows)]

@@ -12,6 +12,7 @@ pub mod key;
 pub mod labels;
 pub mod log;
 pub mod mandate;
+pub mod memory;
 pub mod project;
 pub mod recover;
 pub mod sched;

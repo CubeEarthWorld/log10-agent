@@ -117,15 +117,14 @@ pub struct Catalog {
     groups: BTreeMap<String, String>,
     /// Sorted by name, unique; `exposure` is the effective one.
     tools: Vec<Tool>,
-    /// Hidden by config, not by the developer: declared deferred (so a session can `/use` it
-    /// without changing the tools array) but never listed or found.
-    masked: BTreeSet<String>,
     /// Pre-built `Cfg::tools` definitions and their total JSON byte size.
     declared: Vec<Value>,
     declared_bytes: usize,
     /// What a search reads of each deferred tool, built once in `new` (nothing changes a catalog
     /// after it: every method takes `&self`).
     docs: Vec<DocIx>,
+    /// Pre-tokenized BM25 index over `docs` (aligned 1:1 with `docs`).
+    index: rank::Index,
 }
 
 /// A deferred tool as the search sees it: its place in `tools`, where its short name starts in
@@ -151,14 +150,10 @@ impl Catalog {
             t.description = clean(&t.description, DESC_MAX);
             t.schema = clean_schema(&t.schema);
         }
-        let mut masked = BTreeSet::new();
         let mut free = BTreeSet::new();
         for t in &mut tools {
             let (u, p) = (last_rule(&s.user, &t.name), last_rule(&s.project, &t.name));
             let e = effective(t.exposure, u, p);
-            if e == Exposure::Hidden && t.exposure != Exposure::Hidden {
-                masked.insert(t.name.clone());
-            }
             if u.is_none() && p.is_none() {
                 free.insert(t.name.clone());
             }
@@ -184,7 +179,7 @@ impl Catalog {
         let mut declared = Vec::new();
         let mut declared_bytes = 0usize;
         for t in &tools {
-            if t.exposure != Exposure::Hidden || masked.contains(&t.name) {
+            if t.exposure != Exposure::Hidden {
                 let mut d = definition(t);
                 if t.exposure != Exposure::Direct
                     && let Some(o) = d.as_object_mut()
@@ -195,7 +190,7 @@ impl Catalog {
                 declared.push(d);
             }
         }
-        let docs = tools
+        let docs: Vec<DocIx> = tools
             .iter()
             .enumerate()
             .filter(|(_, t)| t.exposure == Exposure::Deferred)
@@ -206,25 +201,51 @@ impl Catalog {
                 name_lower: t.name.to_lowercase(),
             })
             .collect();
+        let rank_docs: Vec<Doc<'_>> = docs
+            .iter()
+            .filter_map(|d| {
+                let t = tools.get(d.tool)?;
+                Some(Doc {
+                    name: &t.name,
+                    short: t.name.get(d.short_at..)?,
+                    description: &t.description,
+                })
+            })
+            .collect();
+        let index = rank::Index::new(&rank_docs);
         Self {
             groups: groups.into_iter().collect(),
             tools,
-            masked,
             declared,
             declared_bytes,
             docs,
+            index,
         }
     }
 
     /// Some tool is declared deferred: the bridge (`tool_search`, `tool_call`) is on the wire.
     pub fn bridged(&self) -> bool {
-        !self.masked.is_empty() || self.deferred().next().is_some()
+        self.deferred().next().is_some()
     }
 
-    /// A session may load (`/use`) any tool the developer did not hide.
+    /// A session may load (`/use`) only what the array declares: a hidden tool (by the developer
+    /// or the settings) is not in it, and loading never changes the array.
     pub fn loadable(&self, name: &str) -> bool {
         self.get(name)
-            .is_some_and(|t| t.exposure != Exposure::Hidden || self.masked.contains(name))
+            .is_some_and(|t| t.exposure != Exposure::Hidden)
+    }
+
+    /// group -> one-line description.
+    pub fn groups(&self) -> &BTreeMap<String, String> {
+        &self.groups
+    }
+
+    /// The registry's tool `name` now has the description and schema this catalog recorded.
+    pub fn same(&self, name: &str, description: &str, schema: &str) -> bool {
+        let schema = serde_json::from_str(schema).unwrap_or_else(|_| json!({"type": "object"}));
+        self.get(name).is_some_and(|t| {
+            t.description == clean(description, DESC_MAX) && t.schema == clean_schema(&schema)
+        })
     }
 
     pub fn tools(&self) -> &[Tool] {
@@ -422,25 +443,12 @@ pub struct Found<'a> {
 /// BM25 over the deferred tools: name words weigh 3×, description words 1×; an exact (full or
 /// short) name ranks first; ties break by name. No hit → names within edit distance.
 pub fn search<'a>(c: &'a Catalog, query: &str, limit: usize) -> Found<'a> {
-    let (tools, docs): (Vec<&Tool>, Vec<Doc<'_>>) = c
-        .docs
-        .iter()
-        .filter_map(|d| {
-            let t = c.tools.get(d.tool)?;
-            let doc = Doc {
-                name: &t.name,
-                short: t.name.get(d.short_at..)?,
-                description: &t.description,
-            };
-            Some((t, doc))
-        })
-        .unzip();
-    let r = rank::rank(&docs, query, limit);
+    let r = c.index.search(query, limit);
     Found {
         tools: r
             .hits
             .iter()
-            .filter_map(|i| tools.get(*i).copied())
+            .filter_map(|i| c.docs.get(*i).and_then(|d| c.tools.get(d.tool)))
             .collect(),
         suggested: r.suggested,
         corrected: r.corrected,
@@ -615,16 +623,15 @@ pub fn referenced(body: &str) -> Vec<String> {
 
 /// Resolves a tool name the model called, through `tool_call` or directly (the Anthropic wire
 /// may return a deferred name). Naming a deferred tool exactly (full or listed short name) loads
-/// it: `Ok((tool, true))`; a separate search round would be pure overhead. A tool the developer
-/// hid, one config hid that no human loaded, or an unknown name answers like an unknown tool.
+/// it: `Ok((tool, true))`; a separate search round would be pure overhead. A hidden tool or an
+/// unknown name answers like an unknown tool.
 pub fn resolve<'a>(
     c: &'a Catalog,
     loaded: &BTreeSet<String>,
     name: &str,
 ) -> Result<(&'a Tool, bool), String> {
-    // Masked answers like unknown: "exists but hidden" would only teach the model that it exists.
-    let masked = |t: &&Tool| t.exposure == Exposure::Hidden && !loaded.contains(&t.name);
-    let exact = c.get(name).filter(|t| c.loadable(&t.name) && !masked(t));
+    // Hidden answers like unknown: "exists but hidden" would only teach the model that it exists.
+    let exact = c.get(name).filter(|t| c.loadable(&t.name));
     let mut by_short = c.deferred().filter(|t| short(t) == name);
     let listed = match (by_short.next(), by_short.next()) {
         (Some(t), None) => Some(t),
@@ -1102,8 +1109,8 @@ mod tests {
                 "{dev:?} {user:?} {project:?}"
             );
         }
-        // Config hides `create_*` (masked: declared deferred, never listed or found, `/use`-able);
-        // the developer's `secret` is neither declared nor loadable.
+        // Config hides `create_*` and the developer hides `secret`: neither is declared, listed,
+        // found or loadable (the array never carries a hidden tool behind the bridge).
         let s = Settings {
             user: vec![Rule {
                 pattern: "mcp__github__create_*".into(),
@@ -1117,7 +1124,7 @@ mod tests {
             .filter(|t| t.name == "secret")
             .for_each(|t| t.exposure = Exposure::Hidden);
         let c = Catalog::new([], tools, &s);
-        assert!(c.loadable("mcp__github__create_issue") && !c.loadable("secret"));
+        assert!(!c.loadable("mcp__github__create_issue") && !c.loadable("secret"));
         assert!(
             search(&c, "create_issue", 3)
                 .tools
@@ -1131,14 +1138,13 @@ mod tests {
             .map(|d| d["name"].as_str().unwrap().to_owned())
             .collect();
         assert!(
-            names.contains(&"mcp__github__create_issue".to_owned())
+            !names.contains(&"mcp__github__create_issue".to_owned())
                 && !names.contains(&"secret".to_owned())
         );
+        // Hidden, even if a log names it loaded: the very text of an unknown tool (hole hunt #1).
         let loaded = BTreeSet::from(["mcp__github__create_issue".to_owned()]);
         let call = json!({"name": "mcp__github__create_issue", "arguments": {"path": "p"}});
-        assert!(bridge_call(&c, &loaded, &call).is_ok());
-        // Masked and not loaded: the very text of an unknown tool (hole hunt #1).
-        let masked = bridge_call(&c, &BTreeSet::new(), &call).unwrap_err();
+        let masked = bridge_call(&c, &loaded, &call).unwrap_err();
         let none = json!({"name": "mcp__github__nothing_like_it", "arguments": {}});
         let unknown = bridge_call(&c, &BTreeSet::new(), &none).unwrap_err();
         assert!(

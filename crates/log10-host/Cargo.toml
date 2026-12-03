@@ -30,8 +30,11 @@ rustls-rustcrypto = "0.1.0-pre.0"
 tokio-rustls = { version = "0.26", default-features = false }
 webpki-roots = "1"
 url = { workspace = true }
-toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
 getrandom = { version = "0.4", default-features = false }
+# Extension archives (extensions.md §4.3): deflate only, in Rust (no C bzip2/zstd).
+zip = { version = "7.4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 proptest = { workspace = true }
