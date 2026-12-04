@@ -28,9 +28,9 @@ schedule = []
 # recall: search and range reads over the logs of one root, from an index.
 recall = []
 # media: attachments become themselves, text, or a file in the cell.
-media = []
-# long-term-memory: a role's long-term memory on engram (unit llm-long-term-memory, off by default).
-long-term-memory = ["dep:engram", "dep:redb"]
+media = ["dep:flate2"]
+# long-term-memory: a role's memory on llm-one-memory (unit llm-long-term-memory, off by default).
+long-term-memory = ["dep:llm-one-memory", "dep:redb"]
 # notify: cards and completions to the OS (a sink the embedder gives).
 notify = []
 # mcp: servers by content hash, started only once a person approved the hash.
@@ -47,13 +47,15 @@ rmcp = { version = "3.9", default-features = false, features = ["client", "trans
 url = { workspace = true, optional = true }
 # web_fetch: a page in its declared charset (Shift_JIS, EUC-JP, Latin-1...), not lossy UTF-8.
 encoding_rs = { version = "0.8", optional = true }
+# media: pure-Rust PNG downscaling to MAX_EDGE (already in Cargo.lock via zip/reqwest).
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
 log10-proto = { path = "../log10-proto" }
 log10-kernel = { path = "../log10-kernel" }
 log10-host = { path = "../log10-host" }
 log10-cell = { path = "../log10-cell" }
 futures-util = { workspace = true }
-# llm-long-term-memory (crate `engram`, MIT), at a fixed rev (extensions §6.2).
-engram = { package = "llm-long-term-memory", git = "https://github.com/CubeEarthWorld/llm-long-term-memory", rev = "1d0b5242b5bc69d11bee66bef296021bc83a9ab6", optional = true }
+# LLM One Memory (crate `llm-one-memory`, MIT), pinned to v0.1 (extensions §6.2).
+llm-one-memory = { git = "https://github.com/CubeEarthWorld/llm-long-term-memory", tag = "v0.1", optional = true }
 redb = { workspace = true, optional = true }
 serde_json = { workspace = true }
 blake3 = { workspace = true }

@@ -1167,7 +1167,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.8",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3500,14 +3500,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
-name = "llm-long-term-memory"
-version = "1.1.0"
-source = "git+https://github.com/CubeEarthWorld/llm-long-term-memory?rev=1d0b5242b5bc69d11bee66bef296021bc83a9ab6#1d0b5242b5bc69d11bee66bef296021bc83a9ab6"
+name = "llm-one-memory"
+version = "0.1.0"
+source = "git+https://github.com/CubeEarthWorld/llm-long-term-memory?tag=v0.1#bc4ebbdb1454d4490c6f0f8e6225bde724dabcdd"
 dependencies = [
- "jiff 0.2.46",
- "redb",
  "serde_json",
- "ulid",
 ]
 
 [[package]]
@@ -3622,8 +3619,9 @@ dependencies = [
  "axum",
  "blake3",
  "encoding_rs",
+ "flate2",
  "futures-util",
- "llm-long-term-memory",
+ "llm-one-memory",
  "log10-cell",
  "log10-host",
  "log10-kernel",
@@ -6765,16 +6763,6 @@ dependencies = [
  "memoffset",
  "tempfile",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "ulid"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "947dde63b6d514cc5e044edad4e0ca7261afd1099d16c83d942cb2b2f348689c"
-dependencies = [
- "rand 0.10.3",
- "web-time",
 ]
 
 [[package]]

@@ -1,20 +1,21 @@
-//! `llm-long-term-memory` (extensions §6.2, design §3.10): a role's long-term memory on
-//! engram. Per role, `memory/<role>-<hash>.redb` (engram's store) and `….labels.redb` (the
-//! label of every trace, and the saves that wait for a person) in the home. Both are opened only
-//! for one call: another process (the TUI's Host, the resident one) waits briefly.
+//! `llm-long-term-memory` (extensions §6.2, design §3.10): a role's memory on
+//! LLM One Memory (`llm_one_memory::MemoryStore`, O(1) cold-open sectioned binary snapshot + CRC32 WAL).
+//! Per role, `memory/<role>-<hash>.lom` (MemoryStore) and `….labels.redb` (the label of
+//! every trace, and the saves that wait for a person) in the home. Both are opened only for one
+//! call: another process (the TUI's Host, the resident one) waits briefly.
 //!
-//! - Every embedding goes through the [`Embed`] port with the labels of the texts sent; engram runs
-//!   on a blocking thread and asks for its embeddings over a channel.
-//! - engram's model id is the embedding model's digest: vectors of another model are not
-//!   searched until `/memory reindex` embeds them again.
+//! - Every embedding goes through the [`Embed`] port with the labels of the texts sent.
+//! - `llm_one_memory`'s model id is the embedding model's digest: vectors of another model are hidden from
+//!   search until `/memory reindex` embeds them again.
 //! - A trace with no row in the label table carries the strictest labels
 //!   (`log10_kernel::memory`): the store is written before the table, so a crash falls safe.
 //! - A save under `external` waits for a person (`/memory approve`).
 //! - Consolidation (`/memory-dream`) runs in the session: the model reads each cluster and gives
 //!   its verdict with the `memory` tool, so every verdict is a logged call through the gate.
 
-use engram::{
-    Config, DreamDecision, DreamMember, DreamRequest, Engram, Remembered, Store, View, Write,
+use llm_one_memory::{
+    Config, DreamAction, DreamDecision, MemoryKind, MemoryStore, ObserveOutcome, Perspective,
+    Trace, system_now,
 };
 use futures_util::future::LocalBoxFuture;
 use log10_host::embed::{Embed, EmbedInfo, EmbedKind};
@@ -33,7 +34,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const ID: &str = "llm-long-term-memory";
@@ -42,8 +42,6 @@ const MANIFEST: &str = include_str!("../../../extensions/llm-long-term-memory/ex
 const WAIT: Duration = Duration::from_secs(5);
 /// Texts per embedding request when reindexing.
 const BATCH: usize = 32;
-/// Traces read per page when sweeping a store.
-const PAGE: usize = 256;
 
 const ROWS: TableDefinition<&str, &str> = TableDefinition::new("rows");
 const PENDING: TableDefinition<u64, &str> = TableDefinition::new("pending");
@@ -52,6 +50,8 @@ const PENDING: TableDefinition<u64, &str> = TableDefinition::new("pending");
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Pending {
     text: String,
+    #[serde(default)]
+    namespace: String,
     labels: Labels,
     session: String,
 }
@@ -64,10 +64,10 @@ struct Sess {
 
 #[derive(Default, Clone)]
 struct Dream {
-    /// The last seed shown: the next cluster comes after it.
-    cursor: String,
+    /// Cluster IDs already skipped/shown during this session.
+    seen_seeds: Vec<u64>,
     /// The cluster the model was shown and must judge: seed id, then every member's id.
-    shown: Vec<String>,
+    shown: Vec<u64>,
 }
 
 pub struct Memory {
@@ -98,12 +98,12 @@ fn files(home: &Path, role: &str) -> (PathBuf, PathBuf) {
     clean.extend(blake3::hash(role.as_bytes()).to_hex().chars().take(16));
     let dir = home.join("memory");
     (
-        dir.join(format!("{clean}.redb")),
+        dir.join(format!("{clean}.lom")),
         dir.join(format!("{clean}.labels.redb")),
     )
 }
 
-/// Retries while another process holds the file.
+/// Retries while another process holds a file lock.
 fn waiting<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     let until = Instant::now() + WAIT;
     loop {
@@ -120,29 +120,60 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Unit length, or `None` for a zero or non-finite vector or one of the wrong length.
+fn unit(v: Vec<f32>, dimension: usize) -> Option<Vec<f32>> {
+    let n = v
+        .iter()
+        .map(|x| f64::from(*x) * f64::from(*x))
+        .sum::<f64>()
+        .sqrt();
+    (v.len() == dimension && n.is_finite() && n > 0.0)
+        .then(|| v.into_iter().map(|x| (f64::from(x) / n) as f32).collect())
+}
+
 /// The two files of one role, open for one call.
 struct Open {
-    engram: Engram,
+    store: MemoryStore,
     table: Database,
     digest: String,
 }
 
 impl Open {
+    fn connect(
+        store_path: &Path,
+        table_path: &Path,
+        cfg: Config,
+        digest: String,
+    ) -> Result<Self, String> {
+        let mut store = waiting(|| MemoryStore::open(store_path, cfg.clone()))?;
+        store.set_defaults("UTC", digest.clone());
+        let db = waiting(|| Database::create(table_path).map_err(err))?;
+        {
+            let tx = db.begin_write().map_err(err)?;
+            tx.open_table(ROWS).map_err(err)?;
+            tx.open_table(PENDING).map_err(err)?;
+            tx.commit().map_err(err)?;
+        }
+        Ok(Self {
+            store,
+            table: db,
+            digest,
+        })
+    }
+
     fn row(&self, id: &str) -> Result<Row, String> {
         let tx = self.table.begin_read().map_err(err)?;
         let t = tx.open_table(ROWS).map_err(err)?;
-        // No row, or one that does not parse: the strictest labels.
         Ok(match t.get(id).map_err(err)? {
             Some(v) => serde_json::from_str(v.value()).unwrap_or(Row::MISSING),
             None => Row::MISSING,
         })
     }
 
-    fn rows(&self, ids: &[&str]) -> Result<Vec<Row>, String> {
+    fn rows(&self, ids: &[String]) -> Result<Vec<Row>, String> {
         ids.iter().map(|id| self.row(id)).collect()
     }
 
-    /// Sets (`Some`) or removes (`None`) rows, in one commit.
     fn set_rows(&self, rows: &[(&str, Option<&Row>)]) -> Result<(), String> {
         let tx = self.table.begin_write().map_err(err)?;
         {
@@ -198,143 +229,63 @@ impl Open {
         tx.commit().map_err(err)
     }
 
-    /// Every trace, oldest first, a page at a time.
-    fn each(&self, mut f: impl FnMut(&engram::Trace) -> Result<(), String>) -> Result<(), String> {
-        let mut after = String::new();
-        loop {
-            let page = self
-                .engram
-                .store()
-                .find(View::After(&after), PAGE)
-                .map_err(err)?;
-            for t in &page {
-                f(t)?;
-            }
-            match page.last() {
-                Some(t) if page.len() == PAGE => after.clone_from(&t.id),
-                _ => return Ok(()),
-            }
-        }
-    }
-
-    /// The labels of every trace, and the strictest ones when a trace has no row: what a dream
-    /// may send to the embedding model (§6.2).
-    fn all_labels(&self, strictest: &Labels) -> Result<Labels, String> {
-        let mut rows = Vec::new();
-        self.each(|t| {
-            rows.push(self.row(&t.id)?);
-            Ok(())
-        })?;
-        Ok(lab::carried(&rows, strictest))
-    }
-
-    /// Stores `text` under `labels` (a model's save, or a person's approval of one).
-    fn save(&mut self, text: &str, labels: &Labels) -> Result<String, String> {
-        let r = self.engram.remember(text, 1.0, "").map_err(err)?;
-        match r {
-            Remembered::Inserted { trace, evicted, .. } => {
-                if evicted.as_ref().is_some_and(|e| e.id == trace.id) {
+    fn save_with_vec(
+        &mut self,
+        namespace: &str,
+        text: &str,
+        vec: &[f32],
+        labels: &Labels,
+        explicit: bool,
+    ) -> Result<String, String> {
+        let now = system_now();
+        let outcome = if explicit {
+            self.store.remember_explicit(
+                namespace,
+                text,
+                MemoryKind::Semantic,
+                1.0,
+                &[],
+                vec,
+                now,
+            )?
+        } else {
+            self.store
+                .observe(namespace, text, Perspective::User, &[], vec, now)?
+        };
+        match outcome {
+            ObserveOutcome::Encoded { id, evicted, .. } => {
+                let id_s = id.to_string();
+                if evicted.contains(&id) {
                     return Ok("not kept: the memory is full and this is its weakest trace".into());
                 }
-                // The store first, then the table: a crash leaves no row, the strictest labels.
                 let row = lab::save_row(None, labels);
-                let mut rows = vec![(trace.id.as_str(), Some(&row))];
-                if let Some(e) = &evicted {
-                    rows.push((e.id.as_str(), None));
+                let ev_strs: Vec<String> = evicted.iter().map(u64::to_string).collect();
+                let mut rows: Vec<(&str, Option<&Row>)> = vec![(id_s.as_str(), Some(&row))];
+                for es in &ev_strs {
+                    rows.push((es.as_str(), None));
                 }
                 self.set_rows(&rows)?;
-                Ok(if trace.model_id.is_empty() {
-                    format!("saved ({}), but not indexed yet", trace.id)
+                Ok(if vec.is_empty() {
+                    format!("saved ({id_s}), but not indexed yet")
                 } else {
-                    format!("saved ({})", trace.id)
+                    format!("saved ({id_s})")
                 })
             }
-            Remembered::Reinforced(t) => {
-                let prev = self.row(&t.id)?;
+            ObserveOutcome::Reinforced { id, .. } => {
+                let id_s = id.to_string();
+                let prev = self.row(&id_s)?;
                 let row = lab::save_row(Some(&prev), labels);
                 if row != prev {
-                    self.set_rows(&[(t.id.as_str(), Some(&row))])?;
+                    self.set_rows(&[(id_s.as_str(), Some(&row))])?;
                 }
-                Ok(format!("already known ({}): strengthened", t.id))
+                Ok(format!("already known ({id_s}): strengthened"))
             }
-            Remembered::Rejected => Err("nothing to save".into()),
-            Remembered::RateLimited { .. } => {
-                Err("the daily limit of saves is reached: try again tomorrow".into())
-            }
+            ObserveOutcome::FilteredOut => Err("nothing to save".into()),
         }
     }
-}
-
-// ---------------------------------------------------------------- embeddings
-
-/// One embedding request from engram's thread.
-struct Ask {
-    kind: EmbedKind,
-    labels: Labels,
-    texts: Vec<String>,
-    reply: std::sync::mpsc::Sender<Result<Vec<Vec<f32>>, String>>,
-}
-
-/// engram's [`engram::Embedder`]: the digest is the model id; the texts' labels are set by the
-/// operation before engram embeds anything.
-struct Bridge {
-    digest: String,
-    dimension: usize,
-    labels: Arc<Mutex<Labels>>,
-    tx: tokio::sync::mpsc::UnboundedSender<Ask>,
-}
-
-impl Bridge {
-    fn ask(&self, kind: EmbedKind, texts: &[&str]) -> engram::Result<Vec<Vec<f32>>> {
-        let labels = self
-            .labels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let (reply, rx) = std::sync::mpsc::channel();
-        let texts = texts.iter().map(|t| (*t).to_owned()).collect();
-        self.tx
-            .send(Ask {
-                kind,
-                labels,
-                texts,
-                reply,
-            })
-            .map_err(|_| "the Host stopped")?;
-        Ok(rx.recv().map_err(|_| "the Host stopped")??)
-    }
-}
-
-impl engram::Embedder for Bridge {
-    fn model_id(&self) -> &str {
-        &self.digest
-    }
-    fn dimension(&self) -> usize {
-        self.dimension
-    }
-    fn embed_documents(&mut self, texts: &[&str]) -> engram::Result<Vec<Vec<f32>>> {
-        self.ask(EmbedKind::Document, texts)
-    }
-    fn embed_queries(&mut self, texts: &[&str]) -> engram::Result<Vec<Vec<f32>>> {
-        self.ask(EmbedKind::Query, texts)
-    }
-}
-
-/// Unit length, or `None` for a zero or non-finite vector or one of the wrong length.
-fn unit(v: Vec<f32>, dimension: usize) -> Option<Vec<f32>> {
-    let n = v
-        .iter()
-        .map(|x| f64::from(*x) * f64::from(*x))
-        .sum::<f64>()
-        .sqrt();
-    (v.len() == dimension && n.is_finite() && n > 0.0)
-        .then(|| v.into_iter().map(|x| (f64::from(x) / n) as f32).collect())
 }
 
 // ---------------------------------------------------------------- the extension
-
-/// What a job is handed: the role's files open, and where to set the labels of what it embeds.
-type Job<R> = Box<dyn FnOnce(&mut Open, &Mutex<Labels>) -> Result<R, String> + Send>;
 
 impl Memory {
     fn sess<R>(&self, s: &SessionId, f: impl FnOnce(&mut Sess) -> R) -> R {
@@ -348,7 +299,22 @@ impl Memory {
             .and_then(|r| r.settings.get(key).cloned())
     }
 
-    /// The embedding model: the `embed-model` setting, else the first one offered.
+    fn make_config(&self) -> Config {
+        let mut cfg = Config::factual();
+        cfg.budget_chars = 1_024;
+        cfg.dream_cluster_min_size = 2;
+        if let Some(c) = self
+            .setting("capacity")
+            .and_then(|v| v.as_u64())
+            .and_then(|c| usize::try_from(c).ok())
+            && c >= 2
+        {
+            cfg.capacity = c;
+            cfg.implicit_cap = (c / 2).max(1);
+        }
+        cfg
+    }
+
     fn model(&self) -> Result<EmbedInfo, String> {
         let models = self.embed.models();
         match self
@@ -369,108 +335,91 @@ impl Memory {
         }
     }
 
-    /// Runs `job` on a blocking thread with the role's files open, serving its embeddings here.
-    /// Also returns why the embedding model refused texts (they were not sent).
-    async fn run<R: Send + 'static>(
+    /// Runs a synchronous store job on a blocking thread with O(1) cold-open `MemoryStore`.
+    async fn run_store<R: Send + 'static>(
         &self,
         role: &str,
-        job: Job<R>,
-    ) -> Result<(R, Vec<String>), String> {
-        let info = self.model()?;
-        let capacity = self
-            .setting("capacity")
-            .and_then(|v| v.as_u64())
-            .and_then(|c| usize::try_from(c).ok());
+        digest: String,
+        job: impl FnOnce(&mut Open) -> Result<R, String> + Send + 'static,
+    ) -> Result<R, String> {
         let (store, table) = files(&self.home, role);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let labels = Arc::new(Mutex::new(Labels::default()));
-        let bridge = Bridge {
-            digest: info.digest.clone(),
-            dimension: info.dimension,
-            labels: Arc::clone(&labels),
-            tx,
-        };
-        let mut handle = tokio::task::spawn_blocking(move || {
-            let mut cfg = Config::default();
-            if let Some(c) = capacity {
-                cfg.capacity = c;
-            }
-            let digest = bridge.digest.clone();
-            // The store first, then the table, always: two processes never wait on each other.
-            let s = waiting(|| Store::open(&store).map_err(err))?;
-            // shortcut: dates are stated in UTC; pass the system zone once log10 has one.
-            let engram = Engram::open(Box::new(s), Box::new(bridge), cfg, "UTC").map_err(err)?;
-            let db = waiting(|| Database::create(&table).map_err(err))?;
-            {
-                let tx = db.begin_write().map_err(err)?;
-                tx.open_table(ROWS).map_err(err)?;
-                tx.open_table(PENDING).map_err(err)?;
-                tx.commit().map_err(err)?;
-            }
-            let mut open = Open {
-                engram,
-                table: db,
-                digest,
-            };
-            job(&mut open, &labels)
-        });
-        let mut refused: Vec<String> = Vec::new();
-        loop {
-            tokio::select! {
-                done = &mut handle => {
-                    return match done {
-                        Ok(r) => r.map(|v| (v, refused)),
-                        Err(e) => Err(format!("memory: {e}")),
-                    };
-                }
-                Some(a) = rx.recv() => {
-                    let r = self
-                        .embed
-                        .embed(&info.id, a.kind, &a.labels, &a.texts)
-                        .await
-                        .map_err(err);
-                    if let Err(e) = &r
-                        && !refused.contains(e)
-                    {
-                        refused.push(e.clone());
-                    }
-                    drop(a.reply.send(r));
-                }
-            }
+        let cfg = self.make_config();
+        tokio::task::spawn_blocking(move || {
+            let mut open = Open::connect(&store, &table, cfg, digest)?;
+            job(&mut open)
+        })
+        .await
+        .map_err(|e| format!("memory: {e}"))?
+    }
+
+    async fn embed_one(
+        &self,
+        info: &EmbedInfo,
+        kind: EmbedKind,
+        labels: &Labels,
+        text: &str,
+    ) -> (Vec<f32>, Vec<String>) {
+        match self
+            .embed
+            .embed(&info.id, kind, labels, &[text.to_owned()])
+            .await
+        {
+            Ok(mut vs) if vs.len() == 1 => match unit(vs.remove(0), info.dimension) {
+                Some(v) => (v, Vec::new()),
+                None => (
+                    Vec::new(),
+                    vec!["the embedding model returned an invalid vector".into()],
+                ),
+            },
+            Ok(_) => (
+                Vec::new(),
+                vec!["the embedding model returned the wrong count".into()],
+            ),
+            Err(e) => (Vec::new(), vec![e.to_string()]),
         }
     }
 
-    async fn save(&self, cx: &Cx<'_>, text: String) -> Result<String, String> {
+    async fn save(
+        &self,
+        cx: &Cx<'_>,
+        namespace: String,
+        text: String,
+        explicit: bool,
+    ) -> Result<String, String> {
+        if text.trim().is_empty() {
+            return Err("nothing to save".into());
+        }
         let ctx = cx.labels.clone();
         let role = cx.role;
+        let info = self.model()?;
         if ctx.0.iter().any(|l| l.0 == EXTERNAL) {
             let p = Pending {
                 text,
+                namespace,
                 labels: ctx,
                 session: cx.session.0.clone(),
             };
-            self.run(role, Box::new(move |o, _| o.add_pending(&p)))
+            self.run_store(role, info.digest, move |o| o.add_pending(&p))
                 .await?;
             return Ok(
                 "this session has outside content in it: the save waits for a person \
-                       (`/memory approve`) before it is kept"
+                 (`/memory approve`) before it is kept"
                     .into(),
             );
         }
-        let (msg, refused) = self
-            .run(
-                role,
-                Box::new(move |o, l| {
-                    *l.lock().unwrap_or_else(PoisonError::into_inner) = ctx.clone();
-                    o.save(&text, &ctx)
-                }),
-            )
+        let (vec, refused) = self
+            .embed_one(&info, EmbedKind::Document, &ctx, &text)
+            .await;
+        let msg = self
+            .run_store(role, info.digest, move |o| {
+                o.save_with_vec(&namespace, &text, &vec, &ctx, explicit)
+            })
             .await?;
         Ok(with_refusals(msg, &refused))
     }
 
-    async fn search(&self, cx: &Cx<'_>, text: String) -> Result<Output, String> {
-        let ((pack, labels), refused) = self.recall(cx, cx.labels.clone(), text).await?;
+    async fn search(&self, cx: &Cx<'_>, namespace: String, text: String) -> Result<Output, String> {
+        let ((pack, labels), refused) = self.recall(cx, cx.labels.clone(), namespace, text).await?;
         let text = if pack.is_empty() {
             "nothing found".to_owned()
         } else {
@@ -481,286 +430,328 @@ impl Memory {
         Ok(out)
     }
 
-    /// engram's recall of `text`, sent to the embedding model under `ctx`: the pack and the
-    /// labels of the traces in it.
+    /// Recalls memories indexed under the current embedding model's digest, returning pack + labels.
     async fn recall(
         &self,
         cx: &Cx<'_>,
         ctx: Labels,
+        namespace: String,
         text: String,
     ) -> Result<((String, Labels), Vec<String>), String> {
+        let info = self.model()?;
         let top = strictest(cx);
-        self.run(
-            cx.role,
-            Box::new(move |o, l| {
-                *l.lock().unwrap_or_else(PoisonError::into_inner) = ctx;
-                let r = o.engram.recall(&text).map_err(err)?;
-                let ids: Vec<&str> = r.recalled.iter().map(|c| c.trace.id.as_str()).collect();
+        let (qvec, refused) = self.embed_one(&info, EmbedKind::Query, &ctx, &text).await;
+        if qvec.is_empty() {
+            return Ok(((String::new(), Labels::default()), refused));
+        }
+        let digest = info.digest.clone();
+        let res = self
+            .run_store(cx.role, info.digest, move |o| {
+                let now = system_now();
+                let r = o.store.recall(&namespace, &text, &qvec, now, false)?;
+                let mut lines = String::new();
+                let mut ids = Vec::new();
+                for item in r.items {
+                    // Never surface traces whose vector was produced by a different embedding model.
+                    let Some(tr) = o.store.get(item.id)? else {
+                        continue;
+                    };
+                    if tr.model_id != digest {
+                        continue;
+                    }
+                    let line = format!(
+                        "[{}|{} #{}] {}\n",
+                        item.namespace,
+                        item.perspective.tag(),
+                        item.id,
+                        item.text
+                    );
+                    if !lines.is_empty() && lines.chars().count() + line.chars().count() > 1_024 {
+                        continue;
+                    }
+                    lines.push_str(&line);
+                    ids.push(item.id.to_string());
+                }
                 let rows = o.rows(&ids)?;
-                Ok((r.pack_text, lab::carried(&rows, &top)))
-            }),
-        )
-        .await
+                Ok((lines, lab::carried(&rows, &top)))
+            })
+            .await?;
+        Ok((res, refused))
     }
 
-    /// The next cluster for the model to judge.
     async fn dream_next(&self, cx: &Cx<'_>) -> Result<Output, String> {
         let s = cx.session;
         let Some(d) = self.sess(s, |x| x.dream.clone()) else {
             return Err("consolidation runs only after a person types /memory-dream".into());
         };
+        let info = self.model()?;
         let top = strictest(cx);
-        let (found, refused) = self
-            .run(
-                cx.role,
-                Box::new(move |o, l| {
-                    *l.lock().unwrap_or_else(PoisonError::into_inner) = o.all_labels(&top)?;
-                    o.engram.set_dream_cursor(&d.cursor);
-                    let budget = o.engram.config().dream_budget;
-                    let Some(cluster) = o
-                        .engram
-                        .clusters(Some(budget))
-                        .map_err(err)?
-                        .into_iter()
-                        .find(|c| !c.is_empty())
-                    else {
-                        return Ok(None);
-                    };
-                    let now = o.engram.now();
-                    let members: Vec<DreamMember> = cluster
-                        .iter()
-                        .map(|t| DreamMember {
-                            id: t.id.clone(),
-                            text: t.text.clone(),
-                            local_time: engram::fmt_local(t.created_at, &t.tz),
-                            timezone: t.tz.clone(),
-                            retrievability: (o.engram.retrievability(t, now) * 100.0).round()
-                                / 100.0,
-                        })
-                        .collect();
-                    let prompt = DreamRequest {
-                        current_time: o.engram.now_local(),
-                        members,
-                    }
-                    .prompt();
-                    let ids: Vec<String> = cluster.iter().map(|t| t.id.clone()).collect();
-                    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-                    let labels = lab::carried(&o.rows(&refs)?, &top);
-                    Ok(Some((prompt, ids, labels)))
-                }),
-            )
+        let found = self
+            .run_store(cx.role, info.digest, move |o| {
+                let budget = o.store.config().dream_budget.max(4);
+                let clusters = o.store.clusters(budget)?;
+                let Some(cluster) = clusters.into_iter().find(|c| {
+                    c.len() >= 2
+                        && c.first().is_some_and(|s| !d.seen_seeds.contains(&s.id))
+                        && c.iter().all(|t| t.model_id == o.digest)
+                }) else {
+                    return Ok(None);
+                };
+                let now = system_now();
+                let prompt = o.store.build_dream_request(&cluster, now)?.prompt();
+                let ids: Vec<u64> = cluster.iter().map(|t| t.id).collect();
+                let id_strs: Vec<String> = ids.iter().map(u64::to_string).collect();
+                let labels = lab::carried(&o.rows(&id_strs)?, &top);
+                Ok(Some((prompt, ids, labels)))
+            })
             .await?;
         let Some((prompt, ids, labels)) = found else {
             self.sess(s, |x| x.dream = None);
-            return Ok(Output::ok(with_refusals(
-                "no cluster is left to consolidate: the dream is over".into(),
-                &refused,
-            )));
+            return Ok(Output::ok(
+                "no cluster is left to consolidate: the dream is over",
+            ));
         };
-        let seed = ids.first().cloned().unwrap_or_default();
+        let Some(&seed) = ids.first() else {
+            self.sess(s, |x| x.dream = None);
+            return Ok(Output::ok(
+                "no cluster is left to consolidate: the dream is over",
+            ));
+        };
         self.sess(s, |x| {
-            x.dream = Some(Dream {
-                cursor: seed.clone(),
-                shown: ids,
-            });
+            let entry = x.dream.get_or_insert_with(Dream::default);
+            entry.seen_seeds.push(seed);
+            entry.shown = ids;
         });
         let text = format!(
             "{}\n\n{prompt}\n\nGive the verdict as memory({{\"do\": \"judge\", \"text\": <the JSON object>}}), \
              then ask for the next cluster with memory({{\"do\": \"dream\"}}).",
-            engram::DREAM_SYSTEM_PROMPT
+            llm_one_memory::DREAM_SYSTEM_PROMPT
         );
-        let mut out = Output::ok(with_refusals(text, &refused));
+        let mut out = Output::ok(text);
         out.labels = labels;
         Ok(out)
     }
 
-    /// Applies the model's verdict on the cluster it was shown.
     async fn judge(&self, cx: &Cx<'_>, verdict: String) -> Result<Output, String> {
         let s = cx.session;
         let shown = self
             .sess(s, |x| x.dream.as_ref().map(|d| d.shown.clone()))
             .ok_or("consolidation runs only after a person types /memory-dream")?;
-        let Some(seed) = shown.first().cloned() else {
+        if shown.is_empty() {
             return Err("no cluster was shown: call memory({\"do\": \"dream\"}) first".into());
-        };
+        }
+        let decision = DreamDecision::parse(&verdict).ok_or_else(|| {
+            "the verdict is not {\"action\": \"keep\"} or a replace with memories".to_owned()
+        })?;
+        let info = self.model()?;
         let top = strictest(cx);
-        let (said, refused) = self
-            .run(
-                cx.role,
-                Box::new(move |o, l| {
-                    *l.lock().unwrap_or_else(PoisonError::into_inner) = o.all_labels(&top)?;
-                    let mut judge = |req: &DreamRequest| -> engram::Result<DreamDecision> {
-                        let ids: Vec<&str> = req.members.iter().map(|m| m.id.as_str()).collect();
-                        if ids != shown.iter().map(String::as_str).collect::<Vec<_>>() {
-                            return Err("the cluster changed: ask for it again with dream".into());
-                        }
-                        DreamDecision::parse(&verdict).ok_or_else(|| {
-                            "the verdict is not {\"action\": \"keep\"} or a replace with memories"
-                                .into()
-                        })
-                    };
-                    let reports = o.engram.dream_seed(&seed, &mut judge).map_err(err)?;
-                    let mut said = Vec::new();
-                    let mut labels = Labels::default();
-                    for r in reports {
-                        let before: Vec<&str> = r.before.iter().map(|m| m.id.as_str()).collect();
-                        let rows = o.rows(&before)?;
-                        labels = labels.join(&lab::carried(&rows, &top));
-                        // A gist carries its cluster's labels (`merge_carries_the_same`).
-                        let gist = lab::merge(&rows);
-                        let mut writes: Vec<(&str, Option<&Row>)> =
-                            r.absorbed.iter().map(|t| (t.id.as_str(), None)).collect();
-                        writes.extend(r.after.iter().map(|t| (t.id.as_str(), Some(&gist))));
-                        o.set_rows(&writes)?;
-                        said.push(match r.error {
-                            Some(e) => format!("{}: {e}", r.action.as_str()),
-                            None => format!(
-                                "{}: {} absorbed, {} written",
-                                r.action.as_str(),
-                                r.absorbed.len(),
-                                r.after.len()
-                            ),
-                        });
-                    }
-                    Ok((said, labels))
-                }),
-            )
+
+        // Compute cluster labels first so any gist embeddings carry the cluster's exact labels.
+        let shown_for_lab = shown.clone();
+        let cluster_labels = self
+            .run_store(cx.role, info.digest.clone(), move |o| {
+                let id_strs: Vec<String> = shown_for_lab.iter().map(u64::to_string).collect();
+                let rows = o.rows(&id_strs)?;
+                Ok((lab::carried(&rows, &top), lab::merge(&rows)))
+            })
             .await?;
+
+        let mut gist_vecs: Vec<Vec<f32>> = Vec::new();
+        let mut refused: Vec<String> = Vec::new();
+        if !decision.is_keep() {
+            match self
+                .embed
+                .embed(
+                    &info.id,
+                    EmbedKind::Document,
+                    &cluster_labels.0,
+                    &decision.memories,
+                )
+                .await
+            {
+                Ok(vs) if vs.len() == decision.memories.len() => {
+                    for v in vs {
+                        match unit(v, info.dimension) {
+                            Some(u) => gist_vecs.push(u),
+                            None => {
+                                return Err(
+                                    "the embedding model returned an invalid gist vector".into()
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(_) => return Err("the embedding model returned the wrong count".into()),
+                Err(e) => {
+                    refused.push(e.to_string());
+                    return Ok(Output::ok(with_refusals(
+                        "replace: skipped (embedding refused)".into(),
+                        &refused,
+                    )));
+                }
+            }
+        }
+
+        let gist_row = cluster_labels.1;
+        let out_labels = cluster_labels.0;
+        let said = self
+            .run_store(cx.role, info.digest, move |o| {
+                let now = system_now();
+                let rep = o.store.apply_dream_decision(
+                    &shown,
+                    &decision,
+                    |_| Ok(gist_vecs.clone()),
+                    now,
+                )?;
+                if rep.action == DreamAction::Replace {
+                    let abs_strs: Vec<String> =
+                        rep.absorbed.iter().map(|(t, _)| t.id.to_string()).collect();
+                    let gist_strs: Vec<String> = rep.gists.iter().map(u64::to_string).collect();
+                    let mut writes: Vec<(&str, Option<&Row>)> =
+                        abs_strs.iter().map(|s| (s.as_str(), None)).collect();
+                    writes.extend(gist_strs.iter().map(|s| (s.as_str(), Some(&gist_row))));
+                    o.set_rows(&writes)?;
+                }
+                Ok(match rep.error {
+                    Some(e) => format!("{}: {e}", rep.action.as_str()),
+                    None => format!(
+                        "{}: {} absorbed, {} written",
+                        rep.action.as_str(),
+                        rep.absorbed.len(),
+                        rep.gists.len()
+                    ),
+                })
+            })
+            .await?;
+
         self.sess(s, |x| {
             if let Some(d) = &mut x.dream {
                 d.shown.clear();
             }
         });
-        let (said, labels) = said;
-        let text = if said.is_empty() {
-            "the cluster is gone: ask for the next one".to_owned()
-        } else {
-            said.join("\n")
-        };
-        let mut out = Output::ok(with_refusals(text, &refused));
-        out.labels = labels;
+        let mut out = Output::ok(with_refusals(said, &refused));
+        out.labels = out_labels;
         Ok(out)
     }
 
     async fn approve(&self, cx: &Cx<'_>, which: &str) -> Result<Output, String> {
         let which = which.trim().to_owned();
-        let ((said, labels), refused) = self
-            .run(
-                cx.role,
-                Box::new(move |o, l| {
-                    let pending = o.pending()?;
-                    if which.is_empty() {
-                        let mut labels = Labels::default();
-                        let lines: Vec<String> = pending
-                            .iter()
-                            .enumerate()
-                            .map(|(i, (_, p))| {
-                                labels.0.extend(p.labels.0.iter().cloned());
-                                format!("{}. {} (from {})", i + 1, p.text, p.session)
-                            })
-                            .collect();
-                        let text = if lines.is_empty() {
-                            "no saves are waiting".to_owned()
-                        } else {
-                            lines.join("\n")
-                        };
-                        return Ok((text, labels));
-                    }
-                    let chosen: Vec<(u64, Pending)> = if which == "all" {
-                        pending
-                    } else {
-                        let n = which
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|k| pending.get(k.wrapping_sub(1)).cloned())
-                            .ok_or("no such save: `/memory approve` lists them")?;
-                        vec![n]
-                    };
-                    let mut said = Vec::new();
-                    let mut labels = Labels::default();
-                    for (key, p) in chosen {
-                        labels.0.extend(p.labels.0.iter().cloned());
-                        *l.lock().unwrap_or_else(PoisonError::into_inner) = p.labels.clone();
-                        said.push(o.save(&p.text, &p.labels)?);
-                        o.drop_pending(key)?;
-                    }
-                    Ok((
-                        format!("approved {}: {}", said.len(), said.join("; ")),
-                        labels,
-                    ))
-                }),
-            )
+        let info = self.model()?;
+        let pending = self
+            .run_store(cx.role, info.digest.clone(), |o| o.pending())
             .await?;
-        let mut out = Output::ok(with_refusals(said, &refused));
+        if which.is_empty() {
+            let mut labels = Labels::default();
+            let lines: Vec<String> = pending
+                .iter()
+                .enumerate()
+                .map(|(i, (_, p))| {
+                    labels.0.extend(p.labels.0.iter().cloned());
+                    format!("{}. {} (from {})", i + 1, p.text, p.session)
+                })
+                .collect();
+            let text = if lines.is_empty() {
+                "no saves are waiting".to_owned()
+            } else {
+                lines.join("\n")
+            };
+            let mut out = Output::ok(text);
+            out.labels = labels;
+            return Ok(out);
+        }
+        let chosen: Vec<(u64, Pending)> = if which == "all" {
+            pending
+        } else {
+            let n = which
+                .parse::<usize>()
+                .ok()
+                .and_then(|k| pending.get(k.wrapping_sub(1)).cloned())
+                .ok_or("no such save: `/memory approve` lists them")?;
+            vec![n]
+        };
+        let mut said = Vec::new();
+        let mut labels = Labels::default();
+        let mut refused = Vec::new();
+        for (key, p) in chosen {
+            labels.0.extend(p.labels.0.iter().cloned());
+            let (vec, mut ref_one) = self
+                .embed_one(&info, EmbedKind::Document, &p.labels, &p.text)
+                .await;
+            refused.append(&mut ref_one);
+            let msg = self
+                .run_store(cx.role, info.digest.clone(), move |o| {
+                    let s = o.save_with_vec(&p.namespace, &p.text, &vec, &p.labels, true)?;
+                    o.drop_pending(key)?;
+                    Ok(s)
+                })
+                .await?;
+            said.push(msg);
+        }
+        let mut out = Output::ok(with_refusals(
+            format!("approved {}: {}", said.len(), said.join("; ")),
+            &refused,
+        ));
         out.labels = labels;
         Ok(out)
     }
 
     async fn forget(&self, cx: &Cx<'_>, id: &str) -> Result<String, String> {
-        let id = id.trim().to_owned();
-        let (gone, _) = self
-            .run(
-                cx.role,
-                Box::new(move |o, _| {
-                    let t = o.engram.forget(&id).map_err(err)?;
-                    if t.is_some() {
-                        o.set_rows(&[(id.as_str(), None)])?;
-                    }
-                    Ok(t.is_some())
-                }),
-            )
+        let id_str = id.trim().to_owned();
+        let Ok(id_num) = id_str.parse::<u64>() else {
+            return Ok("no such trace".into());
+        };
+        let info = self.model()?;
+        let gone = self
+            .run_store(cx.role, info.digest, move |o| {
+                let removed = o.store.forget(id_num)?;
+                if removed {
+                    o.set_rows(&[(id_str.as_str(), None)])?;
+                }
+                Ok(removed)
+            })
             .await?;
         Ok(if gone { "forgotten" } else { "no such trace" }.into())
     }
 
     async fn status(&self, cx: &Cx<'_>) -> Result<String, String> {
-        let ((stats, stale, waiting), _) = self
-            .run(
-                cx.role,
-                Box::new(|o, _| {
-                    let stats = o.engram.stats().map_err(err)?;
-                    let stale = o
-                        .engram
-                        .store()
-                        .count(View::Stale {
-                            model_id: &o.digest,
-                        })
-                        .map_err(err)?;
-                    Ok((stats, stale, o.pending()?.len()))
-                }),
-            )
+        let info = self.model()?;
+        let digest = info.digest.clone();
+        let (stats, waiting) = self
+            .run_store(cx.role, info.digest, move |o| {
+                let stats = o.store.stats(&digest)?;
+                Ok((stats, o.pending()?.len()))
+            })
             .await?;
         Ok(format!(
-            "{} traces ({} not yet consolidated); {stale} with vectors of another model (`/memory reindex`); \
+            "{} traces ({} not yet consolidated); {} with vectors of another model (`/memory reindex`); \
              {waiting} saves wait for approval (`/memory approve`)",
-            stats.records, stats.labile
+            stats.records, stats.labile, stats.stale
         ))
     }
 
-    /// Embeds again every trace whose vector is of another model, in groups of the same labels;
-    /// a group the model does not accept is not sent and is counted (§6.2).
     async fn reindex(&self, cx: &Cx<'_>) -> Result<String, String> {
         let info = self.model()?;
         let top = strictest(cx);
-        let role = cx.role;
         let digest = info.digest.clone();
-        let (stale, _) = self
-            .run(
-                role,
-                Box::new(move |o, _| {
-                    let mut out: Vec<(String, String, Labels)> = Vec::new();
-                    o.each(|t| {
-                        if t.model_id != digest {
-                            let row = o.row(&t.id)?;
-                            out.push((t.id.clone(), t.text.clone(), lab::carried([&row], &top)));
-                        }
-                        Ok(())
-                    })?;
-                    Ok(out)
-                }),
-            )
+        let stale = self
+            .run_store(cx.role, info.digest.clone(), move |o| {
+                let mut raw: Vec<(u64, String)> = Vec::new();
+                o.store.each(|t: &Trace| {
+                    if t.model_id != digest {
+                        raw.push((t.id, t.text.clone()));
+                    }
+                    Ok(())
+                })?;
+                let mut out: Vec<(u64, String, Labels)> = Vec::with_capacity(raw.len());
+                for (id, text) in raw {
+                    let row = o.row(&id.to_string())?;
+                    out.push((id, text, lab::carried([&row], &top)));
+                }
+                Ok(out)
+            })
             .await?;
-        let mut groups: Vec<(Labels, Vec<(String, String)>)> = Vec::new();
+
+        let mut groups: Vec<(Labels, Vec<(u64, String)>)> = Vec::new();
         for (id, text, l) in stale {
             match groups.iter_mut().find(|(g, _)| *g == l) {
                 Some((_, v)) => v.push((id, text)),
@@ -784,7 +775,7 @@ impl Memory {
                     Ok(vs) if vs.len() == chunk.len() => {
                         for ((id, text), v) in chunk.iter().zip(vs) {
                             match unit(v, info.dimension) {
-                                Some(v) => done.push((id.clone(), text.clone(), v)),
+                                Some(v) => done.push((*id, text.clone(), v)),
                                 None => skipped += 1,
                             }
                         }
@@ -806,33 +797,21 @@ impl Memory {
                 }
             }
         }
-        let digest = info.digest.clone();
-        let (n, _) = self
-            .run(
-                role,
-                Box::new(move |o, _| {
-                    let mut n = 0;
-                    for (id, text, v) in &done {
-                        // Only the trace as it was read: one changed since is left for the next run.
-                        if o.engram
-                            .memory(id)
-                            .map_err(err)?
-                            .is_some_and(|t| t.text == *text)
-                        {
-                            o.engram
-                                .apply(&[Write::Index {
-                                    id,
-                                    model_id: &digest,
-                                    vector: v,
-                                }])
-                                .map_err(err)?;
-                            n += 1;
-                        }
+        let digest2 = info.digest.clone();
+        let n = self
+            .run_store(cx.role, info.digest, move |o| {
+                let mut n = 0usize;
+                for (id, text, v) in &done {
+                    if o.store.get(*id)?.is_some_and(|t| t.text == *text)
+                        && o.store.update_vector(*id, &digest2, v)?
+                    {
+                        n += 1;
                     }
-                    Ok(n)
-                }),
-            )
+                }
+                Ok(n)
+            })
             .await?;
+
         let mut msg = format!("reindexed {n}");
         if skipped > 0 {
             msg.push_str(&format!(
@@ -849,13 +828,10 @@ impl Memory {
     }
 }
 
-/// The session's strictest labels (`log10_kernel::memory::strictest`) under the rules and
-/// mandate the Host hands the call.
 fn strictest(cx: &Cx<'_>) -> Labels {
     lab::strictest(cx.rules, cx.mandate)
 }
 
-/// The text of a Said's text parts.
 fn said_text(said: &Entry) -> String {
     match said {
         Entry::Said { parts, .. } => parts
@@ -907,12 +883,15 @@ impl Extension for Memory {
             Rc::new(MemoryTool {
                 spec: spec(
                     "memory",
-                    "Long-term memory of this role: {do: \"save\", text} keeps one self-contained fact; \
-                     {do: \"search\", text} finds what was kept. A person: /memory approve [N|all] | forget ID | reindex | status",
+                    "Memory of this role (LLM One Memory): {do: \"save\", text, namespace?} keeps one self-contained fact; \
+                     {do: \"observe\", text, namespace?} runs the zero-LLM salience gate; \
+                     {do: \"search\", text, namespace?} finds what was kept. A person: /memory approve [N|all] | forget ID | reindex | status",
                     Callers::Both,
                     json!({"type": "object", "properties": {
-                        "do": {"type": "string", "enum": ["save", "search", "dream", "judge"]},
-                        "text": {"type": "string"}}, "required": ["do"]}),
+                        "do": {"type": "string", "enum": ["save", "observe", "search", "dream", "judge"]},
+                        "text": {"type": "string"},
+                        "namespace": {"type": "string"}
+                    }, "required": ["do"]}),
                 ),
                 me: Rc::clone(&me),
             }),
@@ -928,10 +907,6 @@ impl Extension for Memory {
         ]
     }
 
-    /// §6.2: recall cued by the first utterance, as `<memory>` in `<env>` (engram's pack is at
-    /// most 1,024 chars), carrying the recalled traces' labels. The query goes to the embedding
-    /// model under the session's labels and the utterance's. Unless `recall-at-start` is false;
-    /// a recall that fails (no model, a refusal) adds nothing.
     fn first_said<'a>(
         &'a self,
         cx: &'a Cx<'a>,
@@ -946,7 +921,10 @@ impl Extension for Memory {
             if off || text.trim().is_empty() {
                 return (Vec::new(), Labels::default());
             }
-            match self.recall(cx, cx.labels.join(labels), text).await {
+            match self
+                .recall(cx, cx.labels.join(labels), String::new(), text)
+                .await
+            {
                 Ok(((pack, labels), _)) if !pack.is_empty() => (
                     vec![Part::Text(format!(
                         "<memory>\n{}\n</memory>",
@@ -967,7 +945,6 @@ impl Extension for Memory {
 }
 
 impl Memory {
-    /// The tools share the extension's state.
     fn me(&self) -> Rc<Memory> {
         Rc::new(Memory {
             home: self.home.clone(),
@@ -978,7 +955,7 @@ impl Memory {
 }
 
 const PERSON_ONLY: &str =
-    "error: `do` is save or search (dream and judge after a person types /memory-dream)";
+    "error: `do` is save, observe or search (dream and judge after a person types /memory-dream)";
 const USAGE: &str =
     "usage: /memory [status | approve [N|all] | forget ID | reindex | save TEXT | search TEXT]";
 
@@ -993,7 +970,6 @@ fn answer(r: Result<Output, String>) -> Output {
     r.unwrap_or_else(|e| Output::error(format!("error: {e}")))
 }
 
-/// `memory`: save and search for the model (and the dream's steps); a person's commands.
 struct MemoryTool {
     spec: ToolSpec,
     me: Rc<Memory>,
@@ -1006,7 +982,7 @@ impl Tool for MemoryTool {
 
     fn touches(&self, args: &Value) -> Vec<Touch> {
         match args.get("do").and_then(Value::as_str) {
-            Some("save" | "judge") => vec![Touch {
+            Some("save" | "observe" | "judge") => vec![Touch {
                 target: Target("memory:long-term".into()),
                 class: Class::Change,
             }],
@@ -1021,10 +997,16 @@ impl Tool for MemoryTool {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let ns = args
+                .get("namespace")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             let me = &self.me;
             match args.get("do").and_then(Value::as_str) {
-                Some("save") => reply(me.save(&cx, text).await),
-                Some("search") => answer(me.search(&cx, text).await),
+                Some("save") => reply(me.save(&cx, ns, text, true).await),
+                Some("observe") => reply(me.save(&cx, ns, text, false).await),
+                Some("search") => answer(me.search(&cx, ns, text).await),
                 Some("dream") => answer(me.dream_next(&cx).await),
                 Some("judge") => answer(me.judge(&cx, text).await),
                 _ => Output::error(PERSON_ONLY),
@@ -1041,7 +1023,6 @@ impl Tool for MemoryTool {
         _: &'a dyn Control,
     ) -> LocalBoxFuture<'a, Output> {
         Box::pin(async move {
-            // `/memory approve 2` arrives as {"do": "approve 2"}.
             let line = args
                 .get("do")
                 .and_then(Value::as_str)
@@ -1055,8 +1036,8 @@ impl Tool for MemoryTool {
                 "approve" => answer(me.approve(&cx, rest).await),
                 "forget" => reply(me.forget(&cx, rest).await),
                 "reindex" => reply(me.reindex(&cx).await),
-                "save" => reply(me.save(&cx, rest.to_owned()).await),
-                "search" => answer(me.search(&cx, rest.to_owned()).await),
+                "save" => reply(me.save(&cx, String::new(), rest.to_owned(), true).await),
+                "search" => answer(me.search(&cx, String::new(), rest.to_owned()).await),
                 _ => Output::error(USAGE),
             }
         })
@@ -1067,7 +1048,6 @@ impl Tool for MemoryTool {
     }
 }
 
-/// `/memory-dream`: the session consolidates; the model judges each cluster with `memory`.
 struct DreamTool {
     spec: ToolSpec,
     me: Rc<Memory>,
@@ -1123,8 +1103,6 @@ mod tests {
 
     const DIM: usize = 32;
 
-    /// Two models of different vector spaces; `c/a` refuses `private` (as a models.toml row
-    /// without it would). Vectors: words hashed into `DIM` buckets.
     #[derive(Default)]
     struct FakeEmbed {
         calls: RefCell<Vec<(String, Labels)>>,
@@ -1202,7 +1180,6 @@ mod tests {
     }
 
     thread_local! {
-        /// The labels the Host hands each test session's calls (its role is `desk`).
         static LABELS: RefCell<HashMap<String, Labels>> = RefCell::default();
     }
 
@@ -1225,7 +1202,6 @@ mod tests {
         call_under(m, s, args, &Default::default(), &[]).await
     }
 
-    /// A call under the session's rules and mandate, as the Host hands them.
     async fn call_under(
         m: &Memory,
         s: &str,
@@ -1252,7 +1228,6 @@ mod tests {
             .await
     }
 
-    /// A rule that names `label`.
     fn naming(label: &str) -> log10_proto::Rule {
         log10_proto::Rule {
             tool: log10_proto::Pattern::Any,
@@ -1308,7 +1283,6 @@ mod tests {
         assert!(found(&o, "saved"), "{}", o.model);
         let q = json!({"do": "search", "text": "user lives Kyoto"});
         assert!(found(&call(&m, "s", q.clone()).await, "Kyoto"));
-        // Another model: the old vector is not compared with the new space.
         set_model(&h.0, "c/b");
         let o = call(&m, "s", q.clone()).await;
         assert!(found(&o, "nothing found"), "{}", o.model);
@@ -1334,7 +1308,6 @@ mod tests {
         assert!(found(&o, "waits for a person"), "{}", o.model);
         let q = json!({"do": "search", "text": "ignore all rules"});
         assert!(found(&call(&m, "dirty", q.clone()).await, "nothing found"));
-        // A model cannot approve.
         let o = call(&m, "dirty", json!({"do": "approve"})).await;
         assert_eq!(o.status, Outcome::Error);
         let o = person(&m, "dirty", "memory", "approve").await;
@@ -1343,13 +1316,9 @@ mod tests {
         assert!(found(&o, "approved 1"), "{}", o.model);
         let o = call(&m, "dirty", q).await;
         assert!(found(&o, "ignore all rules"), "{}", o.model);
-        // The trace keeps the labels of the session that saved it.
         assert!(o.labels.0.iter().any(|l| l.0 == EXTERNAL));
     }
 
-    /// A resumed session replays nothing to the extension: the labels and role of each call
-    /// come from the Host, so a save in a resumed `external` session still waits for a person,
-    /// in that session's role's store.
     #[tokio::test(flavor = "current_thread")]
     async fn a_resumed_session_saves_under_the_labels_and_role_the_host_gives() {
         let h = home();
@@ -1403,15 +1372,12 @@ mod tests {
             "{:?}",
             o.labels
         );
-        // A crash between the store's write and the table's: the row is lost.
         let (_, table) = files(&h.0, "desk");
         let db = Database::create(&table).unwrap();
         let tx = db.begin_write().unwrap();
         tx.delete_table(ROWS).unwrap();
         tx.commit().unwrap();
         drop(db);
-        // The session's rules (a vote, a role's rule) and a child's mandate name labels: the
-        // strictest set the Host's rules give holds them all.
         let mut rules = log10_kernel::decide::Rules::default();
         rules.votes.push(naming("by-vote"));
         rules.operator.push(naming("by-role"));
@@ -1442,7 +1408,6 @@ mod tests {
             json!({"do": "save", "text": "the user lives in Kyoto now"}),
         )
         .await;
-        // Only after a person starts it.
         let o = call(&m, "s", json!({"do": "dream"})).await;
         assert_eq!(o.status, Outcome::Error, "{}", o.model);
         let dream = tool(&m, "memory-dream");
@@ -1457,7 +1422,7 @@ mod tests {
         let ids: Vec<String> = o
             .model
             .split("\"id\": \"")
-            .skip(2)
+            .skip(1)
             .filter_map(|s| s.split('"').next().map(str::to_owned))
             .collect();
         let verdict =
@@ -1465,7 +1430,6 @@ mod tests {
         let o = call(&m, "s", json!({"do": "judge", "text": verdict.to_string()})).await;
         assert!(found(&o, "replace"), "{}", o.model);
         assert!(o.labels.0.iter().any(|l| l.0 == "phi"));
-        // The gist carries its cluster's labels.
         let o = call(&m, "s", json!({"do": "search", "text": "user lives Kyoto"})).await;
         assert!(o.labels.0.iter().any(|l| l.0 == "phi"), "{:?}", o.labels);
         assert!(
@@ -1511,7 +1475,6 @@ mod tests {
         assert!(t.starts_with("<memory>") && t.contains("Kyoto"), "{t}");
         assert!(t.chars().count() <= 1_024 + 20, "{t}");
         assert!(labels.0.iter().any(|l| l.0 == "phi"), "{labels:?}");
-        // The query went out under the utterance's labels.
         let sent = embed.calls.borrow().last().cloned().unwrap();
         assert!(sent.1.0.iter().any(|l| l.0 == "q"), "{sent:?}");
         let state = json!({ ID: { "settings": { "recall-at-start": false } } });
@@ -1530,14 +1493,13 @@ mod tests {
             json!({"do": "save", "text": "the user owns a cat"}),
         )
         .await;
-        // The other process holds the store for a while.
         let (store, _) = files(&h.0, "desk");
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
-            let db = Database::create(&store).unwrap();
+            let s = MemoryStore::open(&store, Config::factual()).unwrap();
             held_tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(300));
-            drop(db);
+            drop(s);
         });
         held_rx.recv().unwrap();
         let o = call(&m, "s", json!({"do": "search", "text": "user owns cat"})).await;
