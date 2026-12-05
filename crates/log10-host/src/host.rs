@@ -452,6 +452,8 @@ pub struct Host<S: Store, M: Model> {
     fronts: Flag<usize>,
     /// The roles' data (default mode, rules, exposure, instructions policy...).
     role_data: RefCell<BTreeMap<RoleName, crate::roles::RoleData>>,
+    /// The [`PREFIX_LIMIT`] budget is enforced (false only for [`Host::new_unbounded`]).
+    bounded: bool,
     /// §3.13 item 2: resend reasoning only where a provider's contract needs it.
     min_reasoning: bool,
     /// §3.13 item 7: at a compaction, show the summarizer short traces for superseded and large
@@ -690,13 +692,14 @@ impl<S: Store, M: Model> Host<S, M> {
         extensions: Vec<Rc<dyn crate::tool::Extension>>,
         roles: Vec<Role>,
     ) -> Result<Self, Error> {
-        let host = Self::new_unbounded(store, model, seal, home, extensions, roles)?;
+        let mut host = Self::new_unbounded(store, model, seal, home, extensions, roles)?;
+        host.bounded = true;
         host.check_prefix()?;
         Ok(host)
     }
 
-    /// Like [`Host::new`], without the fixed-part prefix budget check (for baseline benchmarks
-    /// that intentionally declare 30–1,000 direct tools).
+    /// Like [`Host::new`], without the fixed-part prefix budget, at construction or session
+    /// start (for baseline benchmarks that intentionally declare 30–1,000 direct tools).
     pub fn new_unbounded(
         store: Rc<S>,
         model: Rc<M>,
@@ -746,6 +749,7 @@ impl<S: Store, M: Model> Host<S, M> {
             resident: Flag::new(false),
             fronts: Flag::new(0),
             role_data: RefCell::default(),
+            bounded: false,
             min_reasoning: env_flag("LOG10_ABLATE_REASONING"),
             trace_outputs: env_flag("LOG10_ABLATE_PRUNE"),
             effort: None,
@@ -1202,7 +1206,11 @@ impl<S: Store, M: Model> Host<S, M> {
             &shown,
         );
         // A role a person edited since the Host started may no longer fit (§2.3).
-        if let Some(e) = prefix_over(&role.name, &data, cat.declared()) {
+        if let Some(e) = self
+            .bounded
+            .then(|| prefix_over(&role.name, &data, cat.declared()))
+            .flatten()
+        {
             return Err(Error::Refused(e));
         }
         let here = shown
