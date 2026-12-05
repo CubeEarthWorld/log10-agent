@@ -1,10 +1,11 @@
 # PROGRESS
 
-更新: 2026-12-03 JST（P1〜P19 全工程完了・二次レビュー High 0・Why3 全件証明・`v0.1.0` 比較＆RSS 契約回復・静的テスト強化・Hydrogen 監査修正を反映） / 担当: Antigravity（Hydrogen サブエージェント併用）
+更新: 2026-12-04 JST（6スイート DeepSeek v4.1 Flash / Claude Sonnet 5.5 実モデルベンチマーク＋第一原理に基づく v3〜v5 根本修正を反映） / 担当: Antigravity
 このファイルは未完了の作業だけを持つ。検証まで完了した項目は載せない。
 
 ## 未着手（依存順）
 
+- [ ] **6スイート実モデルベンチマーク後処理（v5）**: 今回修正（`ThinkingOff::BetweenTools`・`bash` 16KB 上限・`tier_boundary=128k`・Sonnet 5.5 `default_effort="medium"`・純Rust `PngResize`＋ツール添付 `admit` 統合・`agents` 遅延公開・Linux `cell-exec` 回収）の全 workspace テスト実行とコミット（および TB4 Sonnet 難問 `batched-eval-parity`/`vba-userform-port` での `--effort high` 併用評価）。
 - [ ] **P19 後の確認・配布残り**: `zenist_todo` の iOS・macOS・Linux ビルドおよび Supabase Edge Function 単体試験は Windows 環境のため未実行。`cs-platform` の `vendor-log10.ps1` 再実行は `log10-agent` コミット後に実施。
 - [ ] **監査の残課題（中〜低優先・構造変更を伴うもの）**: (a) 常駐 Host の長時間稼働時の `Host::live` / `FsStore::writers` / `mcp::Server::pool` / `Recall::index` の回収ポリシー設計。(b) `log10-host/src/transport.rs` の常駐ソケット接続元に対する「どのセルにも属さない」チェック（`TokenIsAppContainer` / セル PID 照合）。(c) `log10-desktop` を `windows 0.62` から `windows-sys` へ置換し依存をさらに削減。(d) `exec --dump-request` のレイテンシ（現在 ~310 ms vs `v0.1.0` 33.9 ms：`Host::new` + 全拡張初期化が支配的）をさらに短縮する場合は、`--dump-request` 専用の軽量経路を設計。
 
@@ -13,11 +14,10 @@
 
 - [ ] **F1–F3**（`spec/v2/workplan.md` §4 F）実装と単体試験と通しの確認は済み、別文脈のレビュー待ち。F1：フリートの話題は Host が Spawn/開始/End で流す（`log10-host/src/host/agents.rs` の `fleet`・`publish_task`）。F2：子ごとの model・effort・budget・provider（`home/providers.toml`）。F3：`ask` は `questions` の列、答えは1つの発話。
 - [ ] **F4・F5** 実装済み。2026-11-17 に実モデル（meta/muse-ember、meta 固定）で簡易確認：`exec --attach` の画像を正しく読んだ、`command` の外部 CLI を呼んで `save_as` で保存し新しいセッションで名前とモデルを指定して呼べた（一覧外の値は拒否）、子の報告は A2A の Task。全 crate の試験合格。未確認：TUI・GUI の画面での表示と回答、`provider` の切り替え、外の A2A エージェントとの会話の継続。別文脈のレビュー待ち。
-- [ ] **既知の課題（2026-11-17 の小計測）** polyglot の grade-school で 49KB の bash 出力が履歴に残り、meta がキャッシュしないため log10 の費用が膨らむ（明示キャッシュ R4 か bash の上限 48KB の見直しを実測で決める）。
 
 - [ ] **Q1–Q7** 往復を減らす（`spec/v2/workplan.md` §4 Q）。Q1〜Q4・Q6 は実装済み（Sonnet、2026-11-17。単体試験と模擬のみ。Opus のレビュー待ち）。Q5 とレビューは Opus が実施中。Q7（測り直し）は鍵が要るので所有者が行う。
 - [ ] **R1・R3・R4・R6・R7** 実測からの修正（`spec/v2/workplan.md` §4 R）。R5・R0・R2 は完了し、`C:\Users\mosim\bench\v2-or-muse-r2\` に再実測結果と全370セッションの入出力トランスクリプト（`transcripts/`）を保存済み。残順は R1・R3・R4 → R7 → R6。
-- [ ] **C2** Linuxセル実機検証（Docker/WSL2。このPCにWSL配布は未導入）。
+- [ ] **C2** Linux OS セル（Landlock/namespaces）の実機検証（Docker/WSL2 導入済みだが、Harbor 試験は `--cell host` で実施したため Linux OS セル単体試験が残る）。
 - [ ] **C3残り** (a) Linuxのセル内中継（`relay.rs` はWindows専用）と `serve_unix` のソケットのマウント（C2）。(b) 実ネットワークでの cargo/git/pip/npm の確認（M1試験はループバックの上流だけ）。(c) 中継に使える道具は CONNECT を話すものだけ（平文 HTTP の絶対形式の要求は 405）。`NO_PROXY=localhost,127.0.0.1,::1` なので、ループバック宛ては中継されずセルで拒まれる。(d) 人が `/名前` で呼んだ道具の出口の digest は Said に載らない（ラベルだけ）。
 - [ ] **C5残り** 配布: brush・uutils（coreutilsは本来の名前でも）を `log10.exe` の隣の `tools\` に置く手順（今は `m0\tools\bin` に手で作ったものだけ。ビルド脚本がない）。`tools\` がない時の実行器は cmd（Windows）。
 - [ ] **C7残り** Linux/macOS では `ExecCell::stop` が証明できないので常に拒否（戻さずに警告するだけ）。札は proto に「知らせ」の型がないため、System の Said（from=host）で出している。セル内gitはreftableで初期化する（C4実測: files backendの`git init`はC:\Usersのstatで失敗）。
@@ -51,18 +51,18 @@
 - [ ] **GUI/CLI の実機確認（2026-11-17 の修正分）** 単体・通し試験は通った: 道具ごとの打ち切り（`Tool::deadline`、既定600秒、bash 1860秒、agents・前面はなし）、取り消し後5秒の猶予で道具を手放す、固定部の上限は遅延の道具を数えない（技能やMCPを入れると general が起動できなかった）、TUI は取り消しから30秒で画面を解放、GUI は止めるの2回目で解放・実行中の表示は流れている文でも立つ・再接続で送信待ちを送る。未: Computer Use での GUI の手の確認（Enter で待ち・Ctrl+Enter で割り込み・待ちの割り込み/編集/取り消し・止める）と実モデルでの通し。GUI は OS セルだけを使うので、作業場所は先に `log10 trust <フォルダ>`（cargo などは `--toolchain`）が要る。
 - [ ] **X1–X4** ブラウザ・コンピュータ制御（X2 Servo試作は未着手）。
 - [ ] **B1残り**: (a) 「同時に動いた組の数」はイベントに出ない（Hostが宣言された触れ先から作る。`host.rs` の `calls`）。出すにはHost側で `Admin` か Result にグループ番号を足す必要がある（host担当）。現状は1応答あたりの呼び出し数だけ（`log10-bench coding` の "calls per response" 表、`--tasks t6` が独立読み取り4つの課題）。(b) 全機能スモーク: `crates/log10/tests/tools.rs` が模擬の openai-chat 端点で実バイナリの `log10 exec --cell host` を動かし、write・read（ファイルとフォルダ）・glob・grep・edit・bash・場の技能・プラグインの技能の Result を確かめる。残り: 同じ台本に agents・mcp・schedule・recall を足す、ログの鎖とdigestとRSS。1,000体の指揮・1,000回のブリーフもE2/E8待ち。
-- [ ] **B2** Harborアダプタ `bench/harbor/`（`log10_agent.py`、README）と `scripts/build-linux.sh` は作成済み。musl向けビルドは未成功: TIOCSTI/TIOCLINUX の型は修正済み（`cargo check --target x86_64-unknown-linux-musl -p log10-cell` が通る）。リンクまでは未確認。未実行: WSL配布・Docker・harbor が無い。exec の既定は OS セルになったので、アダプタと `log10-bench coding` は `--cell host` を渡す。`exec` は `-` でstdinからプロンプトを読む（B2で追加）。
 - [ ] **B3** トークンの切替は、Hostに環境変数/旗がなく、自明に足せない。足す場所と対象（design 3.13）: #2 推論の再送の最小化（Wireの形式ごと、`model/encode.rs`）、#3 読み直しの「変更なし」（`log10-ext` の files に実装済み、切替なし）、#7 圧縮境界での古いreadの跡化（`session` の fold）、#8 既定のeffort（`LOG10_EFFORT` と `--effort` は既にあり、これだけで測れる）。確認と審査役の回数は、`--approver human|reviewer` と `external` で測る（Resultの `rules` とAdmin Answerを数える）。#2/#3/#7はM1後にhost担当が切替を足す。
 - [ ] **M1受け入れ残り** Windows は `crates/log10/tests/m1.rs`（`LOG10_CELL_IT=1`）で確認済み: 実バイナリの exec が信頼したフォルダの AppContainer で書き込みとコマンドを実行し、直接の通信と外への書き込みが拒まれ、許可した宛先だけ出口を通り、ログの鎖が検証でき、Result に規則の digest と `external` が残る。信頼していないフォルダは拒否。残り: Linux（C2）、§6 の「小さい課題 5 × 3 の測り直し」（実モデル、B段）、信頼の時の「自分のものか外から来たものか」の問い（`log10 trust` は聞かない）、`doctor` からの取り消し（今は `log10 trust --revoke` と、install の取り消しの口がない）。
 
 ## 阻害要因
 
-- このPCにWSL配布がなく、C2の実機検証はDockerかWSL導入が要る。
-- C ドライブの空きが少なく、前回の実モデル試験でディスク容量不足が発生した。今回の試験では再生成可能なビルドキャッシュを一部整理した。
+- C ドライブの空き容量が逼迫しやすい（Docker Desktop の `ext4.vhdx` が非スパースのため、重いスイート間で `docker builder/image prune` が必要。現在空き ~14 GB）。
 - 前回の実モデル試験スクリプト `scratchpad/run3.sh` に OpenCode Go の API キーが平文で残っている。キーを失効・交換する必要がある。
+- `docker image prune -a` で削除した `zapier-base:latest` / `log10-why3:latest` は次回利用時に再ビルドが必要。
 
 ## 実APIの累計費用（このセッション）
 
+- 2026-12-04 6スイート比較ベンチマーク（DeepSeek v4.1 Flash via OpenCode Go + Anthropic Claude Sonnet 5.5、`C:\Users\mosim\bench\run_suite.py` 集計）: 合計 **$14.8042**（DeepSeek v4.1 Flash **$2.0737** + Claude Sonnet 5.5 **$12.7305**）。
 - Claude Code の OpenCode Go 試験と今回の再試験: 金額不明（利用量・課金明細を未確認）。
 
 - R5/R0/R2後 再実測（`C:\Users\mosim\bench\v2-or-muse-r2\`、`meta/muse-ember`）: 合計 **$1.3031**（`coding` $0.0090 + `polyglot` $0.0675 + `tool-search` $1.2266）。

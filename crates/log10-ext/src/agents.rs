@@ -1966,6 +1966,10 @@ impl<S: Store + 'static, M: Model + 'static> Tool for AgentTool<S, M> {
         &self.spec
     }
 
+    fn exposure(&self) -> log10_proto::Exposure {
+        log10_proto::Exposure::Deferred
+    }
+
     /// spawn/send wait on child sessions (each bounded by its own calls), ask on a person.
     fn deadline(&self) -> Option<std::time::Duration> {
         None

@@ -113,11 +113,13 @@ pub fn encode(
     provider: &Provider,
     resolve: Resolve<'_>,
 ) -> Vec<u8> {
-    let caps = provider.table.info(&settings.model).caps(provider.format);
+    let info = provider.table.info(&settings.model);
+    let caps = info.caps(provider.format);
+    let default_effort = info.default_effort.as_deref();
     let (head, key, items) = match provider.format {
-        Format::Anthropic => anthropic(req, settings, provider, &caps, resolve),
-        Format::Chat => chat(req, settings, provider, &caps, resolve),
-        Format::Responses => responses(req, settings, provider, &caps, resolve),
+        Format::Anthropic => anthropic(req, settings, provider, &caps, default_effort, resolve),
+        Format::Chat => chat(req, settings, provider, &caps, default_effort, resolve),
+        Format::Responses => responses(req, settings, provider, &caps, default_effort, resolve),
     };
     let mut out = Vec::with_capacity((items.len().saturating_mul(256)).max(4096));
     out.push(b'{');
@@ -206,8 +208,8 @@ enum Think {
     Effort(String),
 }
 
-fn think(settings: &Settings, caps: &Caps) -> Think {
-    match settings.effort.as_deref() {
+fn think(settings: &Settings, caps: &Caps, default_effort: Option<&str>) -> Think {
+    match settings.effort.as_deref().or(default_effort) {
         None => Think::Default,
         Some("off" | "none") if caps.can_disable_thinking => Think::Off,
         Some("off" | "none") => Think::Effort("low".into()),
@@ -385,6 +387,7 @@ fn anthropic(
     settings: &Settings,
     p: &Provider,
     caps: &Caps,
+    default_effort: Option<&str>,
     resolve: Resolve<'_>,
 ) -> Parts {
     let mut head = vec![
@@ -400,9 +403,9 @@ fn anthropic(
             json!([{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}]),
         ),
     ];
-    match think(settings, caps) {
+    match think(settings, caps, default_effort) {
         Think::Default => {}
-        Think::Off => head.push(("thinking", json!({"type": "disabled"}))),
+        Think::Off => head.push(("thinking", json!({"type": caps.thinking_off.as_str()}))),
         Think::Effort(e) => {
             head.push(("thinking", json!({"type": "adaptive"})));
             head.push(("output_config", json!({"effort": e})));
@@ -478,6 +481,7 @@ fn chat(
     settings: &Settings,
     p: &Provider,
     caps: &Caps,
+    default_effort: Option<&str>,
     resolve: Resolve<'_>,
 ) -> Parts {
     let tools: Vec<Value> = bridged(&req.tools)
@@ -497,7 +501,7 @@ fn chat(
         "max_tokens",
         json!(output_cap(settings, caps, Format::Chat)),
     ));
-    match think(settings, caps) {
+    match think(settings, caps, default_effort) {
         Think::Default => {}
         // DeepSeek's own API names the switch `thinking`; every OpenAI-compatible router that
         // fronts several providers (OpenRouter) reads `reasoning.enabled` instead and ignores the
@@ -648,6 +652,7 @@ fn responses(
     settings: &Settings,
     p: &Provider,
     caps: &Caps,
+    default_effort: Option<&str>,
     resolve: Resolve<'_>,
 ) -> Parts {
     let tools: Vec<Value> = bridged(&req.tools)
@@ -667,7 +672,7 @@ fn responses(
     ];
     let cap = output_cap(settings, caps, Format::Responses);
     head.push(("max_output_tokens", json!(cap)));
-    match think(settings, caps) {
+    match think(settings, caps, default_effort) {
         Think::Default => {}
         Think::Off => head.push(("reasoning", json!({"effort": "none"}))),
         Think::Effort(e) => head.push(("reasoning", json!({"effort": e}))),

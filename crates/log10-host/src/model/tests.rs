@@ -631,7 +631,33 @@ fn caps_table_keeps_forbidden_fields_off_the_wire() {
         ToolChoice::Tool("read".into()),
     );
     assert!(!b.contains("tool_choice"));
-    assert!(b.contains(r#""thinking":{"type":"disabled"}"#));
+    assert!(b.contains(r#""thinking":{"type":"between_tools"}"#));
+    assert!(b.contains(r#""max_tokens":64000"#));
+    // Default effort from models.toml applies when effort is None, and explicit effort overrides it.
+    let def_s = Settings {
+        model: "claude-sonnet-5-5".into(),
+        effort: None,
+        max_output: None,
+        provider: None,
+        session: None,
+    };
+    let p_anth = Provider::new(
+        Format::Anthropic,
+        "https://api.anthropic.com/v1",
+        "",
+        "claude-sonnet-5-5",
+    );
+    let mut blobs = Blobs::new();
+    let r = request(Format::Anthropic, 1, &mut blobs);
+    let def_b = String::from_utf8(encode(&r, &def_s, &p_anth, &res!(&blobs))).unwrap();
+    assert!(def_b.contains(r#""effort":"medium""#), "{def_b}");
+    let hi_b = body(
+        Format::Anthropic,
+        "claude-sonnet-5-5",
+        "high",
+        ToolChoice::Auto,
+    );
+    assert!(hi_b.contains(r#""effort":"high""#), "{hi_b}");
     assert!(
         body(
             Format::Anthropic,

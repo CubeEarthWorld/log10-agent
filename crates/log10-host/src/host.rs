@@ -1727,7 +1727,7 @@ impl<S: Store, M: Model> Host<S, M> {
                     });
                 }
                 lowered = true;
-                let note = "Your answer was empty (only thinking, or cut before any text). Take                             the next concrete step now: call a tool, or answer briefly.";
+                let note = "Your answer was empty (only thinking, or cut before any text). Take the next concrete step now: call a tool, or answer briefly.";
                 self.say_host(&live, note).await?;
                 continue;
             }
@@ -1740,7 +1740,7 @@ impl<S: Store, M: Model> Host<S, M> {
                     });
                 }
                 continued = true;
-                let note = "Your answer was cut at the output limit. Continue where it stopped,                             in smaller parts.";
+                let note = "Your answer was cut at the output limit. Continue where it stopped, in smaller parts.";
                 self.say_host(&live, note).await?;
                 continue;
             }
@@ -2348,14 +2348,12 @@ impl<S: Store, M: Model> Host<S, M> {
                 let files = std::mem::take(&mut out.attachments);
                 if !files.is_empty() {
                     let accepts = self.models.info(&live.config()?.model).attachments;
-                    let (sent, left): (Vec<_>, Vec<_>) = files
-                        .into_iter()
-                        .partition(|(m, b)| accepted(&accepts, m) && b.len() <= admit::ATTACH_MAX);
+                    let (sent, left): (Vec<_>, Vec<_>) =
+                        files.into_iter().partition(|(m, _)| accepted(&accepts, m));
                     for (m, b) in &left {
                         out.model.push_str(&format!(
-                            "\n[a {m} of {} bytes is not shown to you: the model does not read {m}, or it is over {} bytes]",
-                            b.len(),
-                            admit::ATTACH_MAX
+                            "\n[a {m} of {} bytes is not shown to you: the model does not read {m}]",
+                            b.len()
                         ));
                     }
                     if !sent.is_empty() {
@@ -2366,7 +2364,7 @@ impl<S: Store, M: Model> Host<S, M> {
             }
         }
         // A result's files follow all of the round's results (the wires want the results
-        // together), as a Said with the result's labels.
+        // together), as a Said with the result's labels, admitted (resized / size-checked).
         for (call, labels, files) in shown {
             let mut parts = vec![Part::Text(format!(
                 "[files the result of {} carries]",
@@ -2384,6 +2382,7 @@ impl<S: Store, M: Model> Host<S, M> {
                 parts,
                 labels,
             };
+            let said = self.admit(live, said).await?;
             self.push(live, said).await?;
         }
         if loaded.len() > before {

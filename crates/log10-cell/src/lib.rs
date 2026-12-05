@@ -356,7 +356,7 @@ impl Tools {
     pub(crate) fn resolve(&self, shown: &str) -> Result<PathBuf, String> {
         let fail = |why: &str| {
             format!(
-                "{why}: {shown}; the workspace root is {}; use a path relative to the workspace",
+                "{why}: {shown}; the workspace root is {}; use a path relative to the workspace (scratch: .log10/tmp)",
                 self.root.display()
             )
         };

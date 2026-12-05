@@ -2,7 +2,7 @@
 //! of guessed from substrings of its name. A model is found by its exact id; one that is not
 //! listed gets the conservative defaults.
 
-use super::{Caps, Format};
+use super::{Caps, Format, ThinkingOff};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,6 +21,9 @@ pub struct Info {
     pub tier_boundary: Option<u64>,
     pub forced_choice: bool,
     pub can_disable_thinking: bool,
+    pub thinking_off: ThinkingOff,
+    /// Reasoning effort used when the session sets none (overridden by `--effort`/`LOG10_EFFORT`).
+    pub default_effort: Option<String>,
     pub prompt_cache_key: bool,
     /// The chat format marks cache breakpoints with `cache_control` (Anthropic behind a router).
     pub cache_control: bool,
@@ -64,6 +67,7 @@ impl Info {
         Caps {
             forced_choice: self.forced_choice,
             can_disable_thinking: self.can_disable_thinking,
+            thinking_off: self.thinking_off,
             parallel_param: format != Format::Anthropic,
             prompt_cache_key: format == Format::Responses
                 || (format == Format::Chat && self.prompt_cache_key),

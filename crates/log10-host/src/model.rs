@@ -145,6 +145,24 @@ pub enum ToolChoice {
     Tool(String),
 }
 
+/// How the Anthropic wire format disables thinking for a model (`models.toml`: `thinking_off`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingOff {
+    #[default]
+    Disabled,
+    BetweenTools,
+}
+
+impl ThinkingOff {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::BetweenTools => "between_tools",
+        }
+    }
+}
+
 /// What a model accepts. The constraints table ([`Table`], `models.toml`) is the source; the
 /// wire format supplies the format-dependent facts. No guessing from the model's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +171,8 @@ pub struct Caps {
     pub forced_choice: bool,
     /// "thinking disabled" is accepted (not on Opus 5.5, Fable 5.2).
     pub can_disable_thinking: bool,
+    /// Anthropic `thinking.type` when disabling thinking (`between_tools` on Sonnet 5.5).
+    pub thinking_off: ThinkingOff,
     /// The API has a `parallel_tool_calls` parameter (Anthropic parallelises by default).
     pub parallel_param: bool,
     pub prompt_cache_key: bool,

@@ -25,6 +25,9 @@ cache_control = true
 window = 1000000
 tier_boundary = 200000
 can_disable_thinking = true
+thinking_off = "between_tools"
+default_effort = "medium"
+max_output = 64000
 prompt_cache_key = true
 attachments = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]
 price_input = 2.0
@@ -36,6 +39,7 @@ price_cache_write = 2.5
 cache_control = true
 window = 1000000
 tier_boundary = 200000
+max_output = 64000
 prompt_cache_key = true
 attachments = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]
 price_input = 4.0
@@ -47,6 +51,7 @@ price_cache_write = 5.0
 cache_control = true
 window = 1000000
 tier_boundary = 200000
+max_output = 64000
 prompt_cache_key = true
 attachments = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]
 
@@ -77,6 +82,7 @@ price_cache_read = 0.003
 # continued once with its reasoning replayed.
 [models."deepseek-v4.1-flash"]
 window = 1000000
+tier_boundary = 128000
 forced_choice = true
 can_disable_thinking = true
 reasoning_content = true

@@ -444,8 +444,9 @@ fn a_child_asks_its_parent_the_parent_asks_the_person_and_the_answer_comes_back(
             Entry::Said { speaker: Speaker::Agent { from }, parts, .. }
                 if from == "c" && matches!(parts.first(), Some(Part::Text(t)) if t.contains("which color?")))));
         let p_log = rig.host.entries(&p).unwrap();
-        let Some(Entry::Result { display, .. }) = p_log.last() else {
-            panic!("the ask ends the turn: {:?}", p_log.last())
+        let last = p_log.iter().rev().find(|e| !matches!(e, Entry::Admin(_)));
+        let Some(Entry::Result { display, .. }) = last else {
+            panic!("the ask ends the turn: {last:?}")
         };
         assert!(display.is_some());
         // One card carries the three questions, in order, with their options and `multi`.

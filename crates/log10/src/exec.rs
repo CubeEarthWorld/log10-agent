@@ -45,9 +45,9 @@ pub fn run(o: &Exec, seal: &'static Seal, out: &mut impl Write) -> Result<i32, S
     let session = o.session.get_or_insert_with(new_session_id).clone();
     let rt = crate::runtime()?;
     let ran = tokio::task::LocalSet::new().block_on(&rt, async {
-        let launch = match o.cell {
-            CellKind::Os => launch_os(&home, &ws, &session)?,
-            CellKind::Host => launch_executor(&home, &ws)?,
+        let (launch, mut host_child) = match o.cell {
+            CellKind::Os => (launch_os(&home, &ws, &session)?, None),
+            CellKind::Host => launch_executor_with_child(&home, &ws)?,
         };
         let name = p.cfg.model.clone();
         let effort = o.effort.clone().or_else(|| p.effort.clone());
@@ -55,7 +55,17 @@ pub fn run(o: &Exec, seal: &'static Seal, out: &mut impl Write) -> Result<i32, S
             &home,
             p.model(crate::secrets(&home).await)?,
         ));
-        run_inner(&o, seal, &home, name, effort, model, &ws, launch, tty, out).await
+        let res = run_inner(&o, seal, &home, name, effort, model, &ws, launch, tty, out).await;
+        // Reap the host-cell executor cleanly after its stdin pipe closes (no zombie/orphan race).
+        if let Some(ref mut ch) = host_child
+            && tokio::time::timeout(std::time::Duration::from_secs(2), ch.wait())
+                .await
+                .is_err()
+        {
+            ch.kill().await.ok();
+            ch.wait().await.ok();
+        }
+        res
     });
     // The cell (and its job) is gone with the runtime; its container profile goes too.
     #[cfg(windows)]
@@ -92,6 +102,13 @@ fn workspace(dir: Option<&Path>) -> Result<PathBuf, String> {
 /// restarted with `--role cell-exec` in the workspace. It ends when its stdin closes. Each
 /// command it runs is capped at `home`'s `cell_memory` (the executor itself is not).
 pub(crate) fn launch_executor(home: &Path, workspace: &Path) -> Result<Launch, String> {
+    Ok(launch_executor_with_child(home, workspace)?.0)
+}
+
+fn launch_executor_with_child(
+    home: &Path,
+    workspace: &Path,
+) -> Result<(Launch, Option<tokio::process::Child>), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = tokio::process::Command::new(exe);
     match log10_host::settings::host_cell_memory(home)? {
@@ -115,18 +132,24 @@ pub(crate) fn launch_executor(home: &Path, workspace: &Path) -> Result<Launch, S
     );
     // The git guard stops the cell before it restores `.git` (C7); only Windows can prove it.
     #[cfg(windows)]
-    let cell = cell.with_stop(Box::new(move || {
-        Box::pin(log10_cell::exec::stop_executor(child))
-    }));
+    let (cell, reap) = (
+        cell.with_stop(Box::new(move || {
+            Box::pin(log10_cell::exec::stop_executor(child))
+        })),
+        None,
+    );
     #[cfg(not(windows))]
-    drop(child);
-    Ok(Launch {
-        exits: Some(cell.job_exits()),
-        cell: Rc::new(cell),
-        kind: "host",
-        egress: false,
-        external: false,
-    })
+    let reap = Some(child);
+    Ok((
+        Launch {
+            exits: Some(cell.job_exits()),
+            cell: Rc::new(cell),
+            kind: "host",
+            egress: false,
+            external: false,
+        },
+        reap,
+    ))
 }
 
 fn new_session_id() -> String {
@@ -529,7 +552,11 @@ impl Model for DumpModel {
     {
         let bytes = log10_host::model::encode(req, settings, &self.provider, resolve);
         *self.captured.borrow_mut() = Some(bytes);
-        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        drop(
+            tx.send(Ok(log10_host::model::Event::Text(".".into())))
+                .await,
+        );
         drop(
             tx.send(Ok(log10_host::model::Event::Stop(
                 log10_host::model::Stop::EndTurn,
@@ -537,6 +564,10 @@ impl Model for DumpModel {
             .await,
         );
         Ok(rx)
+    }
+
+    fn search_schemas(&self) -> bool {
+        self.provider.format != log10_host::model::Format::Anthropic
     }
 }
 

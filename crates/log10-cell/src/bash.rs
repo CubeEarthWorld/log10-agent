@@ -15,9 +15,10 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
-/// What the model sees of a long output (a round trip costs about 20 KB, so cut late).
-const HEAD: usize = 36 * 1024;
-const TAIL: usize = 12 * 1024;
+/// What the model sees of a long output: keep head context and full error/summary tail,
+/// spooling anything larger to `.log10/out/` so noisy commands do not bloat every later turn.
+const HEAD: usize = 6 * 1024;
+const TAIL: usize = 10 * 1024;
 /// Longest output returned whole.
 const INLINE_MAX: usize = HEAD + TAIL;
 /// Bytes of a stream kept in memory (its head; the last `TAIL` are kept too). Past this the
@@ -1159,7 +1160,7 @@ mod tests {
         };
         let o = call(&t, "bash", json!({"command": cmd})).await.model;
         let marker = o.find("[... ").expect("omission marker");
-        assert!(o.len() < 49_500, "{}", o.len());
+        assert!(o.len() < super::INLINE_MAX + 1500, "{}", o.len());
         let tail = o.get(marker..).unwrap_or_default();
         let path = tail
             .split("full output: ")
@@ -1186,18 +1187,18 @@ mod tests {
         assert!(g.contains("abcdefghi"));
     }
 
-    /// Q2: a round trip costs more than 40 KB of result, so 40 KB arrives whole.
+    /// Output within `INLINE_MAX` arrives whole without spooling.
     #[tokio::test]
-    async fn bash_output_of_forty_kb_arrives_in_one_result() {
+    async fn bash_output_within_inline_limit_arrives_in_one_result() {
         let (_d, t) = tools();
         let cmd = if ps(&t) {
-            "1..4000 | ForEach-Object { 'abcdefghi' }"
+            "1..1200 | ForEach-Object { 'abcdefghi' }"
         } else {
-            "yes abcdefghi | head -n 4000"
+            "yes abcdefghi | head -n 1200"
         };
         let o = call(&t, "bash", json!({"command": cmd})).await.model;
         assert!(!o.contains(crate::CUT), "{}", o.len());
-        assert_eq!(o.matches("abcdefghi").count(), 4000);
+        assert_eq!(o.matches("abcdefghi").count(), 1200);
     }
 
     /// Q4: `.log10/tmp` exists for read, write and bash, and git does not see it.
