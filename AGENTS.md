@@ -48,9 +48,9 @@ Participation vs. spectation
 
 SPECを読むことでコンセプト、開発方針、構造を理解してください。
 
-- `spec/v2/design.md`：設計（コンセプト、構造、安全の不変条件、crate の分割）
-- `spec/v2/ui.md`：TUI と GUI の画面設計
-- `spec/v2/workplan.md`：作業の単位、受け入れ条件、状態
+- `spec/design.md`：設計（コンセプト、構造、安全の不変条件、crate の分割）
+- `spec/ui.md`：TUI と GUI の画面設計
+- `spec/workplan.md`：作業の単位、受け入れ条件、状態
 - `spec/why3/model/`：安全の不変条件と最適化等価性の Why3 モデル（`scripts/why3-prove.sh` が Docker の `log10-why3`（Why3・cvc5・z3）で検証する）
 
 crate は `log10-proto`（型）、`log10-kernel`（純粋な核）、`log10-cell`（OS のセルとツール実行器）、`log10-host`（actor、保存、モデル接続、指揮）、`log10-ext`（標準拡張）、`log10-browser`（ブラウザ制御）、`log10-desktop`（GUI/デスクトップ制御）、`log10`（CLI・TUI・`serve`）、`log10-gui`（デスクトップ/Web 殻）、`log10-ui`（Dioxus WASM 画面）、`log10-bench`（ベンチマーク）。

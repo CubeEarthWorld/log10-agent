@@ -81,7 +81,7 @@ const fn c(
     }
 }
 
-// The v2 Class is Read/Change/Commit: the old Reversible maps to Change, Irreversible and
+// Class is Read/Change/Commit: the old Reversible maps to Change, Irreversible and
 // Communicates to Commit. Scoring only distinguishes Read from writes, so this keeps its meaning.
 use Class::{Change as Rev, Commit as Comm, Commit as Irr, Read};
 
@@ -922,7 +922,7 @@ fn fill_tool(group: &str, blurb: &str, flag: char, obj: &str, ja: &str, v: Verb)
 pub struct Generated {
     pub groups: Vec<(String, String)>,
     pub tools: Vec<Tool>,
-    /// The bench's class per tool name: the v2 catalog Tool no longer carries one, but scoring
+    /// The bench's class per tool name: the catalog Tool no longer carries one, but scoring
     /// needs Read vs write.
     pub classes: BTreeMap<String, Class>,
 }

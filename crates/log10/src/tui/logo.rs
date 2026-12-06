@@ -1,23 +1,23 @@
-//! The mark at startup: `assets/logo.svg` sampled on a 30 x 30 grid (the 28-unit line is three
-//! samples thick) and drawn with half blocks, two sample rows per text row.
+//! The mark at startup: `assets/logo.svg` sampled on a 26 x 30 grid and drawn with half blocks,
+//! two sample rows per text row.
 use super::md::{Ink, Line, Sty, ink};
 
 const ART: [&str; 15] = [
-    " ▄████████████████████████████",
-    "███▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀██████████",
-    "███              ▄█████▀▀  ███",
-    "███           ▄████▀▀      ███",
-    "███        ▄████▀▀         ███",
-    "███      ▄████▀            ███",
-    "███    ▄███▀               ███",
-    "███   ████                 ███",
-    "███ ▄███▀                  ███",
-    "███▄███                    ███",
-    "██████                     ███",
-    "█████                      ███",
-    "████                       ███",
-    "████▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄███",
-    "████████████████████████████▀",
+    "███     ▄█████████████████",
+    "███    ███▀▀▀▀▀▀▀▀▀▀██████",
+    "███    ███       ▄███▀▀███",
+    "███    ███      ███▀   ███",
+    "███    ███    ▄███     ███",
+    "███    ███   ███▀      ███",
+    "███    ███  ███        ███",
+    "███    ███ ███         ███",
+    "███    ██████          ███",
+    "███    █████▀          ███",
+    "███    █████           ███",
+    "███    ████            ███",
+    "███    ████            ███",
+    "███    ███▄▄▄▄▄▄▄▄▄▄▄▄▄███",
+    "███    ▀█████████████████▀",
 ];
 /// The name is written beside this row of the mark, the version on the next.
 const NAME_ROW: usize = 6;
@@ -68,9 +68,9 @@ mod tests {
     fn the_mark_is_a_rectangle_of_half_blocks() {
         assert!(
             ART.iter()
-                .all(|r| r.chars().all(|c| " ▀▄█".contains(c)) && r.chars().count() <= 30)
+                .all(|r| r.chars().all(|c| " ▀▄█".contains(c)) && r.chars().count() <= 26)
         );
-        assert_eq!(ART.iter().map(|r| r.chars().count()).max(), Some(30));
+        assert_eq!(ART.iter().map(|r| r.chars().count()).max(), Some(26));
     }
 
     #[test]
@@ -85,7 +85,7 @@ mod tests {
         }
         let beside: String = lines.get(NAME_ROW).map(Line::text).unwrap_or_default();
         assert!(beside.ends_with("log10"));
-        assert!(banner(30 + SIDE - 1).is_empty());
-        assert!(!banner(30 + SIDE).is_empty());
+        assert!(banner(26 + SIDE - 1).is_empty());
+        assert!(!banner(26 + SIDE).is_empty());
     }
 }

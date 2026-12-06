@@ -13,7 +13,7 @@ log10-host = { path = "../log10-host" }
 futures-util = { workspace = true }
 blake3 = { workspace = true }
 tokio = { version = "1", default-features = false, features = ["sync", "time"] }
-# Pure Rust on every OS (spec/v2/prototypes/secrets.md §1).
+# Pure Rust on every OS (spec/prototypes/secrets.md §1).
 keyring-core = "1.1.0"
 
 [target.'cfg(windows)'.dependencies]

@@ -1,4 +1,4 @@
-(* ROUND 2. A copy of spec/v2/extensions.md §2.2, §2.3 and the table of §2.4 (one `op_*` function
+(* ROUND 2. A copy of spec/extensions.md §2.2, §2.3 and the table of §2.4 (one `op_*` function
    per row, in the table's order of conditions), plus §3.2 (who is a "人").
 
    result = Refused why | Done s'

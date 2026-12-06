@@ -1,4 +1,4 @@
-//! The cell executor protocol (design v2 §3.4): the only thing that runs inside a cell is
+//! The cell executor protocol (spec/design.md §3.4): the only thing that runs inside a cell is
 //! `log10 --role cell-exec`, which serves [`Tools`] over JSONL on its stdin/stdout.
 //!
 //! Request  `{"id":N,"tool":"read","args":{...}}`, cancel `{"id":N,"cancel":true}`.

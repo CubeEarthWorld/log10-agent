@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Proving loop and inventory for the Why3 port of the log10 formal model
-# (spec/v2/design.md §6, spec/v2/workplan.md L1).
+# (spec/design.md §6, spec/workplan.md L1).
 #
 #   scripts/why3-prove.sh [--strict] [--no-hash] [FILE...]
 #

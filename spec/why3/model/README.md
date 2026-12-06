@@ -1,6 +1,6 @@
 # Why3 model: mapping from the (retired) Lean specification
 
-The formal model of `spec/v2/design.md` §3 and §6 was written in Lean 4
+The formal model of `spec/design.md` §3 and §6 was written in Lean 4
 (`spec/lean/`) and has been migrated to WhyML (`spec/why3/model/`); `spec/lean` and
 `scripts/lean-prove.sh` were then removed, so this Why3 tree is the only formal model.
 This file is the mapping: every Lean definition and every Lean statement has a Why3

@@ -1,4 +1,4 @@
-//! log10 command line (redesign). See spec/v2/design.md §3.2, §3.5, §3.8: `exec`, the resident
+//! log10 command line. See spec/design.md §3.2, §3.5, §3.8: `exec`, the resident
 //! `serve`, `doctor`, `ext`, and the `--role cell-exec` executor entry.
 #![forbid(unsafe_code)]
 

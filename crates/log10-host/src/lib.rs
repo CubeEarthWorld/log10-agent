@@ -1,4 +1,4 @@
-//! log10 host (spec/v2/design.md §3.5–§3.7): the store, the one loop, the gate, the extension
+//! log10 host (spec/design.md §3.5–§3.7): the store, the one loop, the gate, the extension
 //! registry and the model wires.
 #![forbid(unsafe_code)]
 

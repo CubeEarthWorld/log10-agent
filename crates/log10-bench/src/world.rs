@@ -1,6 +1,6 @@
 //! One benchmark world: a catalog of recording tools, shown to the model in one of the arms.
 //!
-//! v2: the tools live in one `Extension` the Host registers, each under its generated group
+//! The tools live in one `Extension` the Host registers, each under its generated group
 //! (`Tool::group`, `Extension::groups`). The Host writes the index of those groups into the
 //! session's first message (`<tools>`); it is computed here too, to report its tier.
 
@@ -22,7 +22,7 @@ pub enum Arm {
     Direct,
     /// Deferred: the Host's bridge (`tool_search`, `tool_call`) finds and loads tools.
     Deferred,
-    /// The product default: the developer's exposure is kept (here: Direct). The v2 Host never
+    /// The product default: the developer's exposure is kept (here: Direct). The Host never
     /// promotes tools by size (`direct_budget` 0), so the old "small catalogs become all-direct"
     /// rule is gone.
     Auto,
@@ -169,7 +169,7 @@ impl World {
         let g = catalogs::generate(size);
         let log = Rc::new(RefCell::new(Vec::new()));
         // Direct and Auto declare every tool direct; the deferred arms measure deferral whatever
-        // the catalog size. Auto keeps the developer's exposure: the v2 Host never promotes by
+        // the catalog size. Auto keeps the developer's exposure: the Host never promotes by
         // size (direct_budget 0), so the old size-based promotion is gone.
         let exposure = match arm {
             Arm::Direct | Arm::Auto => Exposure::Direct,
@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn auto_keeps_the_developers_exposure() {
-        // v2: no size-based promotion. Auto keeps what the developer declared (Direct here),
+        // No size-based promotion. Auto keeps what the developer declared (Direct here),
         // so even a big catalog stays direct; the deferred arms still defer at every size.
         for n in [30, 1000] {
             let w = World::build(n, Arm::Auto, Format::Chat).unwrap();

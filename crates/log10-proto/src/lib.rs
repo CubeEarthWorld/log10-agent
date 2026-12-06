@@ -1,4 +1,4 @@
-//! Types shared by Front, Host and kernel (spec/v2/design.md §3.3, §3.5, §3.7). Types only: no
+//! Types shared by Front, Host and kernel (spec/design.md §3.3, §3.5, §3.7). Types only: no
 //! logic beyond a few one-line accessors, no dependency but serde.
 #![forbid(unsafe_code)]
 

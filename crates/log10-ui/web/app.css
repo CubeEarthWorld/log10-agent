@@ -1,4 +1,4 @@
-/* v2 layout/stream utilities and shadcn/ui overrides. Colours and sizes come from tokens.css only. */
+/* Layout/stream utilities and shadcn/ui overrides. Colours and sizes come from tokens.css only. */
 .shell{height:100vh}
 /* Virtual list: only the rows in view exist; positions are style properties. */
 .g-list{position:relative;overflow-y:auto;min-height:8rem;max-height:60vh}

@@ -1,4 +1,4 @@
-//! Pure kernel of log10 (spec/v2/design.md §3.3, §3.5): no I/O, no clock, no randomness. The one
+//! Pure kernel of log10 (spec/design.md §3.3, §3.5): no I/O, no clock, no randomness. The one
 //! piece of process state is the one-shot [`seal::Seal`].
 #![forbid(unsafe_code)]
 
