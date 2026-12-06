@@ -473,6 +473,7 @@ impl Subject {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use log10_proto::Class;
 
     #[test]
     fn the_memo_never_changes_a_canonical_pattern() {
@@ -491,7 +492,6 @@ mod tests {
             assert_eq!(canonical_pattern(p), want, "memoized {p}");
         }
     }
-    use log10_proto::Class;
 
     fn subject(tool: &str, target: &str, class: Class, args: &str, root: &str) -> Subject {
         let touch = Touch {
@@ -778,7 +778,7 @@ mod tests {
         assert_eq!(c("cell:a/../b"), s("cell:a/../b"));
         let touch = Touch {
             target: Target("web:https://u@evil.org/".into()),
-            class: log10_proto::Class::Read,
+            class: Class::Read,
         };
         assert!(Subject::new("f", &touch, &Json("{}".into()), &[], "/").refused());
     }

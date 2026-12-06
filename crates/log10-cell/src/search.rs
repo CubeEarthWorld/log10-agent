@@ -189,26 +189,26 @@ impl Tools {
                     continue;
                 }
                 use std::io::Read;
-                let mut head = [0u8; 8192];
-                let mut head_len = 0usize;
-                while head_len < head.len() {
-                    let Some(dst) = head.get_mut(head_len..) else {
-                        break;
-                    };
-                    match file.read(dst) {
-                        Ok(0) => break,
-                        Ok(k) => head_len += k,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => {
-                            head_len = usize::MAX;
+                fn read_head(file: &mut std::fs::File, head: &mut [u8]) -> Option<usize> {
+                    let mut len = 0;
+                    while len < head.len() {
+                        let Some(dst) = head.get_mut(len..) else {
                             break;
+                        };
+                        match file.read(dst) {
+                            Ok(0) => break,
+                            Ok(k) => len += k,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(_) => return None,
                         }
                     }
+                    Some(len)
                 }
-                if head_len == usize::MAX {
+                let mut head = [0u8; 8192];
+                let Some(head_len) = read_head(&mut file, &mut head) else {
                     big += 1;
                     continue;
-                }
+                };
                 let head_slice = head.get(..head_len).unwrap_or_default();
                 if head_slice.contains(&0) {
                     binary += 1;

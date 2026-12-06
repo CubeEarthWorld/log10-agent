@@ -1,7 +1,7 @@
-//! Mandates: a child's is never more than its parent's (§3.3, Lean 5).
+//! Mandates: a child's is never more than its parent's (§3.3).
 
 use crate::decide::strictness;
-use crate::log::canonical;
+use crate::log::canonical_digest;
 pub use log10_proto::{Budget, Mandate, View, Workspace};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,11 +18,9 @@ pub fn le(a: &Mandate, b: &Mandate) -> bool {
             .iter()
             .all(|(p, l)| a.view.labelled.get(p).is_some_and(|m| l.is_subset(m)));
     let (x, y) = (&a.budget, &b.budget);
-    let deadline = match (x.deadline_ms, y.deadline_ms) {
-        (_, None) => true,
-        (Some(c), Some(p)) => c <= p,
-        (None, Some(_)) => false,
-    };
+    let deadline = y
+        .deadline_ms
+        .is_none_or(|p| x.deadline_ms.is_some_and(|c| c <= p));
     let budget = deadline
         && x.tokens <= y.tokens
         && x.agents <= y.agents
@@ -36,14 +34,7 @@ pub fn le(a: &Mandate, b: &Mandate) -> bool {
 
 /// blake3 (hex) of the canonical encoding.
 pub fn digest(m: &Mandate) -> String {
-    let mut h = blake3::Hasher::new();
-    if serde_json::to_value(m).is_ok_and(|v| canonical(&v, &mut h).is_ok()) {
-        h.finalize().to_hex().to_string()
-    } else {
-        blake3::hash(format!("{m:?}").as_bytes())
-            .to_hex()
-            .to_string()
-    }
+    canonical_digest(m)
 }
 
 pub fn attenuate(parent: &Mandate, requested: Mandate) -> Result<Mandate, Exceeds> {

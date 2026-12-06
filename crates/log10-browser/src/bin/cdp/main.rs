@@ -1,7 +1,7 @@
 //! `log10-browser-cdp`: the CDP engine of the `browser` extension (design §3.12). It runs inside
 //! an engine cell of its own, borrows the installed Chrome or Edge executable only (a fresh
 //! profile in the cell, never the user's), and points it at the Host's egress through
-//! [`proxy`]. It speaks the engine port's JSONL on stdio (see `log10_browser::port`).
+//! [`proxy`]. It speaks the engine port's JSONL on stdio (see `log10_browser`).
 //!
 //! Policy the engine applies in the browser: only `http` and `https` load (other schemes,
 //! internal pages and DevTools fail); a main-frame document of another origin than the page's,
@@ -69,12 +69,7 @@ fn main() -> ExitCode {
 
 fn arg(name: &str) -> Option<String> {
     let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
-        if a == name {
-            return it.next();
-        }
-    }
-    None
+    it.find(|a| a == name).and_then(|_| it.next())
 }
 
 fn say(v: &Value) -> Result<(), String> {
@@ -331,12 +326,12 @@ impl Engine {
     }
 
     fn event(&mut self, m: &Value) -> Result<(), String> {
-        let p = m.get("params").cloned().unwrap_or(Value::Null);
+        let p = m.get("params").unwrap_or(&Value::Null);
         let session = s(m, "sessionId");
         match m.get("method").and_then(Value::as_str).unwrap_or_default() {
-            "Target.attachedToTarget" => self.attached(&p),
+            "Target.attachedToTarget" => self.attached(p),
             "Target.detachedFromTarget" => {
-                let gone = s(&p, "sessionId");
+                let gone = s(p, "sessionId");
                 self.tabs.retain(|t| t.session != gone);
                 if self.current >= self.tabs.len() {
                     self.current = self.tabs.len().saturating_sub(1);
@@ -344,18 +339,18 @@ impl Engine {
                 Ok(())
             }
             "Target.targetInfoChanged" => {
-                let info = p.get("targetInfo").cloned().unwrap_or(Value::Null);
-                let id = s(&info, "targetId");
+                let info = p.get("targetInfo").unwrap_or(&Value::Null);
+                let id = s(info, "targetId");
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.target == id) {
-                    t.title = s(&info, "title");
+                    t.title = s(info, "title");
                 }
                 Ok(())
             }
-            "Fetch.requestPaused" => self.paused(&session, &p),
+            "Fetch.requestPaused" => self.paused(&session, p),
             "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
                 let started =
                     m.get("method").and_then(Value::as_str) == Some("Page.frameStartedLoading");
-                let frame = s(&p, "frameId");
+                let frame = s(p, "frameId");
                 if let Some(t) = self.by_session(&session)
                     && t.target == frame
                 {
@@ -363,7 +358,7 @@ impl Engine {
                 }
                 Ok(())
             }
-            "Page.frameNavigated" => self.navigated(&session, &p),
+            "Page.frameNavigated" => self.navigated(&session, p),
             "Page.fileChooserOpened" => {
                 self.notes.push(
                     "the page asked for a file to upload: uploads are refused (the engine's cell cannot see your files)"
@@ -373,7 +368,7 @@ impl Engine {
             }
             "Page.javascriptDialogOpening" => {
                 self.notes
-                    .push(format!("dismissed a page dialog: {}", s(&p, "message")));
+                    .push(format!("dismissed a page dialog: {}", s(p, "message")));
                 self.send(
                     &session,
                     "Page.handleJavaScriptDialog",
@@ -381,7 +376,7 @@ impl Engine {
                 )
             }
             "Browser.downloadWillBegin" => {
-                let url = s(&p, "url");
+                let url = s(p, "url");
                 let ok = match origin_of(&url) {
                     Some((sc, o)) if web(&sc) => self.ask("commit", &o, "download", &url)?,
                     _ => false,
@@ -389,7 +384,7 @@ impl Engine {
                 if ok {
                     self.notes.push(format!(
                         "downloaded {} into the engine's cell (not into your workspace)",
-                        s(&p, "suggestedFilename")
+                        s(p, "suggestedFilename")
                     ));
                     Ok(())
                 } else {
@@ -397,7 +392,7 @@ impl Engine {
                         .send(
                             None,
                             "Browser.cancelDownload",
-                            json!({"guid": s(&p, "guid")}),
+                            json!({"guid": s(p, "guid")}),
                         )
                         .map(drop)
                 }
@@ -407,9 +402,9 @@ impl Engine {
     }
 
     fn attached(&mut self, p: &Value) -> Result<(), String> {
-        let info = p.get("targetInfo").cloned().unwrap_or(Value::Null);
+        let info = p.get("targetInfo").unwrap_or(&Value::Null);
         let session = s(p, "sessionId");
-        if s(&info, "type") == "page" {
+        if s(info, "type") == "page" {
             self.send(&session, "Page.enable", json!({}))?;
             self.send(
                 &session,
@@ -423,10 +418,10 @@ impl Engine {
             )?;
             let opened_by_page = !self.tabs.is_empty();
             self.tabs.push(Tab {
-                target: s(&info, "targetId"),
+                target: s(info, "targetId"),
                 session: session.clone(),
-                url: s(&info, "url"),
-                title: s(&info, "title"),
+                url: s(info, "url"),
+                title: s(info, "title"),
                 origin: None,
                 approved: None,
                 world: None,
@@ -443,8 +438,8 @@ impl Engine {
 
     fn paused(&mut self, session: &str, p: &Value) -> Result<(), String> {
         let rid = s(p, "requestId");
-        let req = p.get("request").cloned().unwrap_or(Value::Null);
-        let (url, method) = (s(&req, "url"), s(&req, "method"));
+        let req = p.get("request").unwrap_or(&Value::Null);
+        let (url, method) = (s(req, "url"), s(req, "method"));
         let safe = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
         let ok = match origin_of(&url) {
             Some((scheme, o)) if web(&scheme) => {
@@ -488,11 +483,11 @@ impl Engine {
     }
 
     fn navigated(&mut self, session: &str, p: &Value) -> Result<(), String> {
-        let frame = p.get("frame").cloned().unwrap_or(Value::Null);
+        let frame = p.get("frame").unwrap_or(&Value::Null);
         if frame.get("parentId").is_some() {
             return Ok(());
         }
-        let url = s(&frame, "url");
+        let url = s(frame, "url");
         let Some(t) = self.by_session(session) else {
             return Ok(());
         };
@@ -550,15 +545,14 @@ impl Engine {
         let r = self.act(&v, &mut image);
         self.call = None;
         self.acting_until = None;
-        let mut text = match &r {
-            Ok(t) | Err(t) => t.clone(),
-        };
+        let ok = r.is_ok();
+        let mut text = r.unwrap_or_else(|e| e);
         if !self.notes.is_empty() {
             text.push_str("\n\n");
             text.push_str(&self.notes.join("\n"));
         }
         let origin = self.tab().ok().and_then(|t| t.origin.clone());
-        say(&json!({"id": id, "ok": r.is_ok(), "text": text, "origin": origin, "image": image}))
+        say(&json!({"id": id, "ok": ok, "text": text, "origin": origin, "image": image}))
     }
 
     fn act(&mut self, v: &Value, image: &mut Option<String>) -> Result<String, String> {
@@ -583,13 +577,10 @@ impl Engine {
             }
             "read" => self.read(),
             "click" => {
-                self.click(n.ok_or("ref is required")?)?;
+                let n = n.ok_or("ref is required")?;
+                self.click(n)?;
                 self.settle()?;
-                Ok(format!(
-                    "clicked [{}]; now at {}",
-                    n.unwrap_or_default(),
-                    self.tab()?.url
-                ))
+                Ok(format!("clicked [{n}]; now at {}", self.tab()?.url))
             }
             "type" => {
                 if let Some(n) = n {
@@ -606,13 +597,10 @@ impl Engine {
                 Ok("typed".into())
             }
             "key" => {
-                self.key(&s(v, "key"))?;
+                let k = s(v, "key");
+                self.key(&k)?;
                 self.settle()?;
-                Ok(format!(
-                    "pressed {}; now at {}",
-                    s(v, "key"),
-                    self.tab()?.url
-                ))
+                Ok(format!("pressed {k}; now at {}", self.tab()?.url))
             }
             "scroll" => {
                 let session = self.tab()?.session.clone();

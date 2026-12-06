@@ -62,11 +62,13 @@ fn arguments(raw: &str) -> Result<Value, ModelError> {
 /// A call's arguments as sent on. Arguments that are not JSON are kept as they came only when
 /// the answer may have been cut at the output limit (`cut`, or not yet known): the Host tells
 /// the model so instead of asking again for the same cut answer. `bad` marks such a call.
-fn args_of(raw: &str, cut: bool, bad: &mut bool) -> Result<Json, ModelError> {
+fn args_of(raw: &str, cut: bool, bad: Option<&mut bool>) -> Result<Json, ModelError> {
     match arguments(raw) {
         Ok(v) => Ok(Json(super::encode::sorted_string(&v))),
         Err(_) if cut => {
-            *bad = true;
+            if let Some(b) = bad {
+                *b = true;
+            }
             Ok(Json(raw.to_owned()))
         }
         Err(e) => Err(e),
@@ -138,8 +140,9 @@ impl Anth {
                         json: String::new(),
                     },
                     _ => {
-                        if !str_of(cb, "text").is_empty() {
-                            out.push(Event::Text(str_of(cb, "text").into()));
+                        let text = str_of(cb, "text");
+                        if !text.is_empty() {
+                            out.push(Event::Text(text.into()));
                         }
                         Blk::Text
                     }
@@ -171,7 +174,7 @@ impl Anth {
                 Some(Blk::Tool { id, name, json }) => out.push(Event::Call(Call {
                     id: CallId(id),
                     tool: name,
-                    args: args_of(&json, true, &mut self.bad)?,
+                    args: args_of(&json, true, Some(&mut self.bad))?,
                 })),
                 _ => {}
             },
@@ -270,9 +273,10 @@ impl Chat {
             rc => rc,
         };
         self.reasoning.push_str(rc);
-        if !str_of(d, "content").is_empty() {
+        let content = str_of(d, "content");
+        if !content.is_empty() {
             self.flush_reasoning(out);
-            out.push(Event::Text(str_of(d, "content").into()));
+            out.push(Event::Text(content.into()));
         }
         for tc in d
             .get("tool_calls")
@@ -286,8 +290,9 @@ impl Chat {
             let Some(e) = self.calls.get_mut(p) else {
                 continue;
             };
-            if !str_of(tc, "id").is_empty() {
-                e.0 = str_of(tc, "id").into();
+            let id = str_of(tc, "id");
+            if !id.is_empty() {
+                e.0 = id.into();
             }
             e.1.push_str(str_of(f, "name"));
             match f.get("arguments") {
@@ -350,7 +355,6 @@ impl Chat {
 
     fn flush_calls(&mut self, out: &mut Vec<Event>) -> Result<(), ModelError> {
         let cut = self.stop == Some(Stop::MaxTokens);
-        let mut bad = false;
         self.at.clear();
         // A call without an id (some local servers) keeps it empty: the Host names it, uniquely
         // in the session's log.
@@ -363,7 +367,7 @@ impl Chat {
             out.push(Event::Call(Call {
                 id: CallId(id),
                 tool: name,
-                args: args_of(&raw, cut, &mut bad)?,
+                args: args_of(&raw, cut, None)?,
             }));
         }
         Ok(())
@@ -406,7 +410,7 @@ impl Resp {
                         out.push(Event::Call(Call {
                             id: CallId(str_of(it, "call_id").into()),
                             tool: str_of(it, "name").into(),
-                            args: args_of(str_of(it, "arguments"), true, &mut self.bad)?,
+                            args: args_of(str_of(it, "arguments"), true, Some(&mut self.bad))?,
                         }));
                     }
                     _ => {}

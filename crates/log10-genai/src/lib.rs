@@ -1,7 +1,7 @@
 //! log10 on [genai](https://crates.io/crates/genai) 0.7.6 (extensions §6.1).
 //!
 //! Without the `host` feature only the Host-free parts build (proto, kernel and genai), as
-//! zenist_todo uses them (§8.1). With it: `GenaiEmbed`, the `Embed` port.
+//! zenist_todo uses them (§8.1). With it: `GenaiEmbed`, `GenaiModel`, and `local::LocalEngine`.
 
 pub mod catalog;
 pub mod convert;

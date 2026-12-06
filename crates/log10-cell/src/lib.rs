@@ -360,18 +360,14 @@ impl Tools {
                 self.root.display()
             )
         };
-        let translated;
-        let mut p = shown;
-        if cfg!(windows) && shown.starts_with('/') {
-            match msys_drive(shown) {
-                Some(w) => {
-                    translated = w;
-                    p = &translated;
-                }
-                None => return Err(fail("MSYS path is not a Windows path")),
-            }
-        }
-        let p = Path::new(p);
+        let p = if cfg!(windows) && shown.starts_with('/') {
+            std::borrow::Cow::Owned(
+                msys_drive(shown).ok_or_else(|| fail("MSYS path is not a Windows path"))?,
+            )
+        } else {
+            std::borrow::Cow::Borrowed(shown)
+        };
+        let p = Path::new(p.as_ref());
         let joined = if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -506,27 +502,9 @@ mod tests {
 
     #[test]
     fn a_cgroup_limit_is_a_number_and_unlimited_is_none() {
-        assert_eq!(
-            parse_limit(
-                "8589934592
-"
-            ),
-            Some(8 << 30)
-        );
-        assert_eq!(
-            parse_limit(
-                "max
-"
-            ),
-            None
-        );
-        assert_eq!(
-            parse_limit(
-                "9223372036854771712
-"
-            ),
-            None
-        );
+        assert_eq!(parse_limit("8589934592\n"), Some(8 << 30));
+        assert_eq!(parse_limit("max\n"), None);
+        assert_eq!(parse_limit("9223372036854771712\n"), None);
         assert_eq!(parse_limit(""), None);
     }
 
@@ -629,7 +607,7 @@ mod tests {
         assert!(t.resolve("a/../b").is_ok());
     }
 
-    /// Finding 2: a junction or symlink inside the workspace must not lead read/write outside it.
+    /// A junction or symlink inside the workspace must not lead read/write outside it.
     #[tokio::test]
     async fn links_inside_the_workspace_do_not_escape_it() {
         let (d, t) = tools();

@@ -1,4 +1,4 @@
-//! M1 acceptance (workplan §3, §6): the real `log10 exec` binary runs its tools inside the
+//! End-to-end acceptance test: the real `log10 exec` binary runs its tools inside the
 //! Windows OS cell of a trusted folder. One turn of a scripted model (a loopback openai-chat
 //! server) writes a file and runs one command in the cell; the command shows that direct network
 //! fails, that writing outside the folder fails, and that the egress carries an allowed host

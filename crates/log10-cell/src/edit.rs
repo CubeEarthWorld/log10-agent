@@ -38,16 +38,14 @@ fn collapse(l: &str) -> String {
 /// Why `old` was not found in `content`: line endings, whitespace, or something else.
 fn diagnose(content: &str, old: &str) -> String {
     use std::borrow::Cow;
-    let c: Cow<str> = if content.contains('\r') {
-        Cow::Owned(content.replace('\r', ""))
-    } else {
-        Cow::Borrowed(content)
-    };
-    let o: Cow<str> = if old.contains('\r') {
-        Cow::Owned(old.replace('\r', ""))
-    } else {
-        Cow::Borrowed(old)
-    };
+    fn strip_cr(s: &str) -> Cow<'_, str> {
+        if s.contains('\r') {
+            Cow::Owned(s.replace('\r', ""))
+        } else {
+            Cow::Borrowed(s)
+        }
+    }
+    let (c, o) = (strip_cr(content), strip_cr(old));
     if let Some(i) = c.find(o.as_ref()) {
         return format!(
             "not found: line endings differ (the text is at line {})",
@@ -215,8 +213,7 @@ impl Tools {
                 if count == 1 { "" } else { "s" }
             ),
             display: Some(diff),
-            exit: None,
-            attachments: Vec::new(),
+            ..Output::default()
         })
     }
 }

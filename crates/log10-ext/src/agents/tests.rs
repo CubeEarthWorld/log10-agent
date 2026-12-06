@@ -1,4 +1,4 @@
-//! E2: plans with a scripted model on an in-memory store. Also the rig the lead, schedule and
+//! Plans with a scripted model on an in-memory store. Also the rig the lead, schedule and
 //! recall tests share.
 #![allow(
     clippy::unwrap_used,

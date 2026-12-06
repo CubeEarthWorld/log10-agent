@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use tokio::sync::{Notify, oneshot};
@@ -720,7 +721,7 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
                     .ok_or_else(|| Error::NotFound(format!("no A2A peer `{p}`")))?;
                 let context = self.contexts.borrow().get(id).cloned();
                 let mut cancel = host.cancelled(id)?;
-                let (status, text) = tokio::select! {
+                tokio::select! {
                     out = within(OUTSIDE_TIMEOUT, r.ask(p, prompt, context)) => match out {
                         Ok(resp) => {
                             let (t, c, s) = report::reply(resp);
@@ -732,8 +733,7 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
                         Err(e) => (Status::Failed, e),
                     },
                     _ = cancel.wait_for(|c| *c) => (Status::Canceled, "cancelled".to_owned()),
-                };
-                (status, text)
+                }
             }
             Doer::Command(argv) => {
                 let (argv, stdin) = with_prompt(argv, &prompt);
@@ -1182,10 +1182,10 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
                 cut(s.about.lines().next().unwrap_or(""), ABOUT_MAX)
             );
             if !s.model.is_empty() {
-                l.push_str(&format!(" (model: {})", s.model.join(" | ")));
+                write!(&mut l, " (model: {})", s.model.join(" | ")).ok();
             }
             if !s.effort.is_empty() {
-                l.push_str(&format!(" (effort: {})", s.effort.join(" | ")));
+                write!(&mut l, " (effort: {})", s.effort.join(" | ")).ok();
             }
             lines.push(l);
         }
@@ -1243,12 +1243,10 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
                 break;
             }
             if host.has_mail(parent) {
-                let mut o = Output::ok(format!(
+                return Ok(Output::ok(format!(
                     "A message arrived (shown next). Still running: {}. Answer it, then call spawn with no tasks to wait again.",
                     left.join(", ")
-                ));
-                o.status = Outcome::Ok;
-                return Ok(o);
+                )));
             }
             tokio::select! {
                 () = &mut notified => {}
@@ -1372,9 +1370,11 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
                 cost_unknown: true,
             };
             let r = Report::new(facts, Labels::of(&[log10_proto::EXTERNAL]));
-            let mut o = Output::ok(r.json());
-            o.labels = r.labels;
-            return Ok(o);
+            let json = r.json();
+            return Ok(Output {
+                labels: r.labels,
+                ..Output::ok(json)
+            });
         }
         let target = self.resolve(&host, me, to)?;
         let labels = host.view(me)?.labels;
@@ -1404,9 +1404,11 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
             let r = self
                 .exchange(&host, &target, &name, &spec.doer, text, labels)
                 .await?;
-            let mut o = Output::ok(r.json());
-            o.labels = r.labels;
-            return Ok(o);
+            let json = r.json();
+            return Ok(Output {
+                labels: r.labels,
+                ..Output::ok(json)
+            });
         }
         // A question waiting for its owner's answer.
         if host.parent(&target)?.as_ref() == Some(me)
@@ -1467,9 +1469,11 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
             summary: r.summary(),
         };
         host.note_task(&target, e).await?;
-        let mut o = Output::ok(r.json());
-        o.labels = r.labels;
-        Ok(o)
+        let json = r.json();
+        Ok(Output {
+            labels: r.labels,
+            ..Output::ok(json)
+        })
     }
 
     async fn ask(&self, me: &SessionId, args: Value, cx: &Cx<'_>) -> Output {
@@ -1513,7 +1517,7 @@ impl<S: Store + 'static, M: Model + 'static> Inner<S, M> {
                 let mut l = format!("{}. {}", i + 1, q.question.trim());
                 if !q.options.is_empty() {
                     let how = if q.multi { "one or more of" } else { "one of" };
-                    l.push_str(&format!(" ({how}: {})", q.options.join(" | ")));
+                    write!(&mut l, " ({how}: {})", q.options.join(" | ")).ok();
                 }
                 l
             })
@@ -2046,8 +2050,7 @@ impl<S: Store + 'static, M: Model + 'static> Extension for Agents<S, M> {
         "agents"
     }
 
-    /// The agents a task can name, in the first message (shortcut: every role's, also one
-    /// without these tools; scope it to the role's extensions when that list reaches here).
+    /// The agents a task can name, in the first message.
     fn session_context<'a>(&'a self, cx: &'a SessionCx<'a>) -> LocalBoxFuture<'a, Vec<Part>> {
         Box::pin(async move {
             let t = self.0.targets(cx.home);

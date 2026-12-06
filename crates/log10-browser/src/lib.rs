@@ -364,15 +364,11 @@ impl BrowserTool {
             let o = engine.origin.borrow().clone().ok_or("open a page first")?;
             self.ask(&cx, &web(&o, Class::Read), &args).await?;
         }
-        let r = match self.call(&engine, &args, &mut cx).await {
-            Ok(r) => r,
-            Err(e) => {
-                if e != "cancelled" {
-                    self.engines.borrow_mut().remove(cx.session);
-                }
-                return Err(e);
+        let r = self.call(&engine, &args, &mut cx).await.inspect_err(|e| {
+            if e != "cancelled" {
+                self.engines.borrow_mut().remove(cx.session);
             }
-        };
+        })?;
         *engine.origin.borrow_mut() = r.get("origin").and_then(Value::as_str).map(str::to_owned);
         let mut text = r
             .get("text")

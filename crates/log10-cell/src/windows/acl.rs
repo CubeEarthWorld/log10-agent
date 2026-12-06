@@ -240,21 +240,42 @@ fn get_dacl(p: &[u16]) -> io::Result<(*mut ACL, Local)> {
         )
     })?;
     let sd = Local(sd);
-    match dacl.is_null() {
-        true => Err(io::Error::other("object has no DACL")),
-        false => Ok((dacl, sd)),
+    if dacl.is_null() {
+        Err(io::Error::other("object has no DACL"))
+    } else {
+        Ok((dacl, sd))
     }
 }
 
-fn check(ok: i32) -> io::Result<()> {
+pub(crate) fn check(ok: i32) -> io::Result<()> {
     match ok {
         0 => Err(io::Error::last_os_error()),
         _ => Ok(()),
     }
 }
 
+/// # Safety
+/// `dacl` must point to a valid `ACL`.
+unsafe fn acl_info(dacl: *mut ACL) -> io::Result<ACL_SIZE_INFORMATION> {
+    let mut info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    // SAFETY: caller guarantees `dacl` is valid; `info` is the struct AclSizeInformation expects.
+    check(unsafe {
+        GetAclInformation(
+            dacl,
+            (&raw mut info).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    })?;
+    Ok(info)
+}
+
 /// Cuts `sid` off `path` entirely: the DACL stops inheriting, keeps every other ACE as an
-/// explicit copy and drops all of `sid`'s ACEs. Measured in W10b: a deny ACE does not stop an
+/// explicit copy and drops all of `sid`'s ACEs. A deny ACE does not stop an
 /// AppContainer from using a file it inherits Modify on; having no allow ACE does. The
 /// original DACL is recorded as SDDL first; `revoke_all` puts it back.
 pub(crate) fn hide(m: &Path, path: &Path, sid: &Sid) -> io::Result<()> {
@@ -305,20 +326,8 @@ pub(crate) fn hide(m: &Path, path: &Path, sid: &Sid) -> io::Result<()> {
 /// explicit and `sid`'s inherited ACEs are dropped too (a replaced DACL must not re-inherit).
 /// Otherwise only `sid`'s explicit ACEs are dropped; inherited ones stay for the next propagation.
 fn without(dacl: *mut ACL, sid: &Sid, explicit: bool) -> io::Result<Vec<u32>> {
-    let mut info = ACL_SIZE_INFORMATION {
-        AceCount: 0,
-        AclBytesInUse: 0,
-        AclBytesFree: 0,
-    };
-    // SAFETY: `dacl` is valid; `info` is the struct AclSizeInformation expects, with its size.
-    check(unsafe {
-        GetAclInformation(
-            dacl,
-            (&raw mut info).cast(),
-            size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    })?;
+    // SAFETY: `dacl` is valid.
+    let info = unsafe { acl_info(dacl) }?;
     // SAFETY: `sid` holds a valid SID.
     let size = info.AclBytesInUse + 16 + unsafe { GetLengthSid(sid.ptr()) };
     let mut buf = vec![0u32; (size as usize).div_ceil(4)];
@@ -445,8 +454,9 @@ pub(crate) fn label_sddl(path: &Path) -> io::Result<String> {
 /// True when `sddl` holds a Medium-or-higher label that inherits into children.
 fn medium_inherits(sddl: &str) -> bool {
     sddl.split("(ML;").skip(1).any(|ace| {
-        let flags = ace.split(';').next().unwrap_or_default();
-        let level = ace.split(';').nth(4).unwrap_or_default();
+        let mut fields = ace.split(';');
+        let flags = fields.next().unwrap_or_default();
+        let level = fields.nth(3).unwrap_or_default();
         let inherits = flags.contains("OI") || flags.contains("CI");
         inherits && matches!(level.trim_end_matches(')'), "ME" | "HI" | "SI")
     })
@@ -629,9 +639,10 @@ pub(crate) fn set_ace(
     let ea = EXPLICIT_ACCESS_W {
         grfAccessPermissions: mask,
         grfAccessMode: mode,
-        grfInheritance: match tree {
-            false => NO_INHERITANCE,
-            true => SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        grfInheritance: if tree {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            NO_INHERITANCE
         },
         Trustee: TRUSTEE_W {
             pMultipleTrustee: null_mut(),
@@ -645,10 +656,9 @@ pub(crate) fn set_ace(
     // SAFETY: `ea` is one valid entry; `dacl` points into `sd`, alive until the end of this function.
     win32(unsafe { SetEntriesInAclW(1, &ea, dacl, &mut new) })?;
     let _new = Local(new.cast());
-    match tree {
-        false => set_dacl_here(&p, sd.0, new),
+    if tree {
         // SAFETY: `p` NUL-terminated; `new` is a valid ACL from SetEntriesInAclW.
-        true => win32(unsafe {
+        win32(unsafe {
             SetNamedSecurityInfoW(
                 p.as_ptr(),
                 SE_FILE_OBJECT,
@@ -658,7 +668,9 @@ pub(crate) fn set_ace(
                 new,
                 null(),
             )
-        }),
+        })
+    } else {
+        set_dacl_here(&p, sd.0, new)
     }
 }
 
@@ -740,21 +752,21 @@ pub(crate) fn read_manifest(m: &Path) -> io::Result<Vec<Entry>> {
     };
     text.lines()
         .map(|l| {
+            let bad = || io::Error::other(format!("bad manifest line: {l}"));
             let mut f = l.splitn(3, '\t');
-            let (scope, saved) = match f.next() {
-                Some("tree") => (Scope::Tree, ""),
-                Some("read") => (Scope::Read, ""),
-                Some("here") => (Scope::Here, ""),
-                Some(k) => match k.strip_prefix("hide=") {
-                    Some(s) => (Scope::Hide, s),
-                    None => match k.strip_prefix("label=") {
-                        Some(s) => (Scope::Label, s),
-                        None => {
-                            return Err(io::Error::other(format!("bad manifest line: {l}")));
-                        }
-                    },
-                },
-                None => return Err(io::Error::other(format!("bad manifest line: {l}"))),
+            let head = f.next().ok_or_else(bad)?;
+            let (scope, saved) = if head == "tree" {
+                (Scope::Tree, "")
+            } else if head == "read" {
+                (Scope::Read, "")
+            } else if head == "here" {
+                (Scope::Here, "")
+            } else if let Some(s) = head.strip_prefix("hide=") {
+                (Scope::Hide, s)
+            } else if let Some(s) = head.strip_prefix("label=") {
+                (Scope::Label, s)
+            } else {
+                return Err(bad());
             };
             match (f.next(), f.next()) {
                 (Some(sid), Some(path)) => Ok(Entry {
@@ -763,7 +775,7 @@ pub(crate) fn read_manifest(m: &Path) -> io::Result<Vec<Entry>> {
                     path: path.into(),
                     saved: saved.into(),
                 }),
-                _ => Err(io::Error::other(format!("bad manifest line: {l}"))),
+                _ => Err(bad()),
             }
         })
         .collect()
@@ -877,12 +889,13 @@ pub(crate) fn revoke_all(m: &Path) -> io::Result<()> {
         }
     }
     write_manifest(m, &left)?;
-    match errors.is_empty() {
-        true => Ok(()),
-        false => Err(io::Error::other(format!(
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
             "ACEs not removed: {}",
             errors.join("; ")
-        ))),
+        )))
     }
 }
 
@@ -906,9 +919,10 @@ pub(crate) fn checked(p: &Path) -> Result<&str, String> {
     broad.extend(std::env::var_os("USERPROFILE").map(PathBuf::from));
     let too_broad = !p.components().any(|c| matches!(c, Component::Normal(_)))
         || broad.iter().any(|b| low(b).starts_with(low(p)));
-    match normal && !too_broad {
-        true => Ok(s),
-        false => Err(format!("refusing path {s}: not normal, or too broad")),
+    if normal && !too_broad {
+        Ok(s)
+    } else {
+        Err(format!("refusing path {s}: not normal, or too broad"))
     }
 }
 
@@ -925,20 +939,8 @@ pub struct InstallReport {
 /// the object itself and includes read. Reads only; deny ACEs are not weighed.
 pub(crate) fn allows_read(path: &Path, sid: &Sid) -> io::Result<bool> {
     let (dacl, _sd) = get_dacl(&wide(path))?;
-    let mut info = ACL_SIZE_INFORMATION {
-        AceCount: 0,
-        AclBytesInUse: 0,
-        AclBytesFree: 0,
-    };
-    // SAFETY: `dacl` is valid while `_sd` lives; `info` is the struct AclSizeInformation expects.
-    check(unsafe {
-        GetAclInformation(
-            dacl,
-            (&raw mut info).cast(),
-            size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    })?;
+    // SAFETY: `dacl` is valid while `_sd` lives.
+    let info = unsafe { acl_info(dacl) }?;
     let read = FILE_READ_DATA | GENERIC_READ | GENERIC_ALL;
     for i in 0..info.AceCount {
         let mut ace = null_mut();
@@ -994,13 +996,16 @@ pub(crate) fn install_manifest(home: &Path) -> PathBuf {
     home.join("cell").join("install.acl")
 }
 
+pub(crate) fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
 /// The per-folder capability name: FNV-1a 64 of the lower-cased path (case-insensitive, as
 /// Windows treats paths). One capability per folder, so a session in A cannot read B.
 pub fn folder_capability(folder: &Path) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in folder.to_string_lossy().to_lowercase().bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-    }
+    let h = fnv(folder.to_string_lossy().to_lowercase().as_bytes());
     format!("log10.folder.{h:016x}")
 }
 

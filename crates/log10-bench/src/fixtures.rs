@@ -1,4 +1,4 @@
-//! The five coding fixtures of the W8 comparison (t1..t5): files, the prompt and the check
+//! The five coding fixtures (t1..t5): files, the prompt and the check
 //! command. Needs `python` (with pytest) and `node` on PATH when run.
 
 pub struct Fixture {
@@ -107,7 +107,7 @@ pub const ALL: &[Fixture] = &[
     },
 ];
 
-/// B1's parallel-read probe: four independent reads. Not in `all` (the W8 set stays t1..t5), so
+/// Parallel-read probe: four independent reads. Not in `all` (the default set stays t1..t5), so
 /// pick it with `--tasks t6`.
 pub const PARALLEL: Fixture = Fixture {
     id: "t6",

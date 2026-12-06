@@ -1,4 +1,4 @@
-//! The chat `Model` on genai (extensions §6.1, P10). The head of every body comes from the own
+//! The chat `Model` on genai (extensions §6.1). The head of every body comes from the own
 //! encoder (`extra_body`); the messages from `convert` on the OpenAI formats, and on Anthropic
 //! the own encoder's blocks as they are (genai passes raw blocks through), so there genai only
 //! sends and decodes. Which formats use it by default is decided by the gates; until then the
@@ -214,10 +214,11 @@ impl Model for GenaiModel {
         }
         let p = &self.provider;
         let w = p.format;
-        let attached = req.messages.iter().flat_map(|m| &m.parts);
         if w != Format::Anthropic
-            && attached
-                .into_iter()
+            && req
+                .messages
+                .iter()
+                .flat_map(|m| &m.parts)
                 .any(|x| matches!(x, Part::Attachment { .. }))
         {
             return Err(Error::Model(ModelError::Fatal(
@@ -238,7 +239,6 @@ impl Model for GenaiModel {
                 m.remove(k);
             }
         }
-        let head = body;
         let mut o = ChatOptions::default()
             .with_capture_content(true)
             .with_capture_tool_calls(true)
@@ -246,7 +246,7 @@ impl Model for GenaiModel {
             .with_capture_usage(true)
             .with_stream_header_timeout(HEADERS)
             .with_stream_read_timeout(IDLE)
-            .with_extra_body(head);
+            .with_extra_body(body);
         if w == Format::Chat {
             // Sends nothing on Chat, and stops genai reading an effort off the model's name.
             o = o.with_reasoning_effort(ReasoningEffort::Budget(0));
@@ -268,23 +268,20 @@ impl Model for GenaiModel {
         let mut stream = res.map_err(|e| crate::model_error(&e, &key))?.stream;
         // genai sends on the first poll: read until the first event so `send` fails, as the own
         // wire does, when nothing was accepted.
-        let mut first = Vec::new();
-        let mut pending = Pending::default();
-        loop {
+        let first = loop {
             match stream.next().await {
                 Some(Ok(ChatStreamEvent::Start | ChatStreamEvent::Heartbeat)) => {}
-                Some(Ok(ev)) => {
-                    first.push(ev);
-                    break;
-                }
+                Some(Ok(ev)) => break ev,
                 Some(Err(e)) => return Err(Error::Model(stream_error(&e, &key))),
                 None => return Err(Error::Model(retry("stream closed before the first event"))),
             }
-        }
+        };
+        let mut pending = Pending::default();
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            let mut events = futures_util::stream::iter(first.into_iter().map(Ok)).chain(stream);
+            let mut events = futures_util::stream::iter(std::iter::once(Ok(first))).chain(stream);
             while let Some(ev) = events.next().await {
+                let mut finished = false;
                 let items: Vec<Item> = match ev {
                     Ok(ChatStreamEvent::ReasoningChunk(c)) => {
                         pending.text.push_str(&c.content);
@@ -303,18 +300,13 @@ impl Model for GenaiModel {
                     }
                     Ok(ChatStreamEvent::Start | ChatStreamEvent::Heartbeat) => continue,
                     Ok(ChatStreamEvent::End(e)) => {
+                        finished = true;
                         let r = pending.flush(w).into_iter().map(Ok);
                         let tail = match end(w, &e) {
                             Ok(v) => v.into_iter().map(Ok).collect(),
                             Err(m) => vec![Err(m)],
                         };
-                        let items: Vec<Item> = r.chain(tail).collect();
-                        for i in items {
-                            if tx.send(i).await.is_err() {
-                                return;
-                            }
-                        }
-                        return;
+                        r.chain(tail).collect()
                     }
                     Err(e) => vec![Err(stream_error(&e, &key))],
                 };
@@ -324,6 +316,9 @@ impl Model for GenaiModel {
                     if tx.send(i).await.is_err() || stop {
                         return;
                     }
+                }
+                if finished {
+                    return;
                 }
             }
             drop(

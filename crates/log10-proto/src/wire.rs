@@ -1,4 +1,4 @@
-//! Commands (Front → Host) and events (Host → Front) for the five topics (§3.7). Only what the
+//! Commands (Front → Host) and events (Host → Front) for the six topics (§3.7). Only what the
 //! topics need: subscribing, speaking, cancelling, answering cards.
 
 use crate::{

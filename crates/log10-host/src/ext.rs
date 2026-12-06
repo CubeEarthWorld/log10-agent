@@ -202,7 +202,7 @@ fn is_true(b: &bool) -> bool {
 }
 
 /// One unit's row of the state table (§2.3).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
     /// `None`: the manifest's `default` (built-in units).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +241,26 @@ pub struct Row {
     /// start tries again ([`finish_removals`]).
     #[serde(default, skip_serializing_if = "is_false")]
     pub removing: bool,
+}
+
+impl Default for Row {
+    fn default() -> Self {
+        Self {
+            enabled: None,
+            model: true,
+            settings: BTreeMap::new(),
+            source: None,
+            install: None,
+            version: None,
+            hash: None,
+            approved: None,
+            files: BTreeMap::new(),
+            mcp: BTreeSet::new(),
+            tampered: None,
+            secrets: BTreeSet::new(),
+            removing: false,
+        }
+    }
 }
 
 pub type State = BTreeMap<String, Row>;
@@ -426,10 +446,7 @@ pub fn units(home: &Path, builtins: &[Manifest]) -> Vec<Unit> {
         .map(|m| Unit {
             manifest: m.clone(),
             builtin: true,
-            row: st.get(&m.id).cloned().unwrap_or_else(|| Row {
-                model: true,
-                ..Row::default()
-            }),
+            row: st.get(&m.id).cloned().unwrap_or_default(),
         })
         .collect();
     for (id, row) in st {
@@ -590,12 +607,7 @@ pub fn set_enabled(
         ));
     }
     settings::update(&state_path(home), |s: &mut State| {
-        s.entry(id.to_owned())
-            .or_insert_with(|| Row {
-                model: true,
-                ..Row::default()
-            })
-            .enabled = Some(on);
+        s.entry(id.to_owned()).or_default().enabled = Some(on);
         Ok(())
     })
 }
@@ -604,12 +616,7 @@ pub fn set_enabled(
 pub fn set_model(home: &Path, builtins: &[Manifest], id: &str, on: bool) -> Result<(), String> {
     find(&units(home, builtins), id)?;
     settings::update(&state_path(home), |s: &mut State| {
-        s.entry(id.to_owned())
-            .or_insert_with(|| Row {
-                model: true,
-                ..Row::default()
-            })
-            .model = on;
+        s.entry(id.to_owned()).or_default().model = on;
         Ok(())
     })
 }
@@ -668,10 +675,7 @@ pub fn set_setting(
     }
     settings::update(&state_path(home), |st: &mut State| {
         st.entry(id.to_owned())
-            .or_insert_with(|| Row {
-                model: true,
-                ..Row::default()
-            })
+            .or_default()
             .settings
             .insert(key.to_owned(), value);
         Ok(())
@@ -704,16 +708,7 @@ pub fn approve(
     if builtins.iter().any(|m| m.id == id) {
         return Err(format!("`{id}` is built in"));
     }
-    let dir = home.join(version_dir(id, hash));
-    let table = files(&dir)?;
-    if unit_hash(&table) != hash {
-        return Err(format!(
-            "`{id}` changed since it was shown: look at it again"
-        ));
-    }
-    let manifest = crate::tool::read_text(&dir.join("extension.toml"))
-        .map_err(|e| format!("extension.toml: {}", e.kind()))
-        .and_then(|t| Manifest::parse(&t))?;
+    let (dir, table, manifest) = verified_manifest(home, id, hash)?;
     if manifest.id != id {
         return Err(format!("the manifest names `{}`, not `{id}`", manifest.id));
     }
@@ -794,10 +789,11 @@ pub fn prune_versions(home: &Path, in_use: &BTreeSet<String>) -> Result<(), Stri
     })
 }
 
-/// Version `hash` of the installed unit `id` as its approval card shows it (§2.2): that
-/// version's own manifest and file list, read from its folder (refused when the folder's hash
-/// is not `hash`).
-pub fn version(home: &Path, id: &str, hash: &str) -> Result<(Manifest, Vec<String>), String> {
+fn verified_manifest(
+    home: &Path,
+    id: &str,
+    hash: &str,
+) -> Result<(PathBuf, BTreeMap<String, String>, Manifest), String> {
     let dir = home.join(version_dir(id, hash));
     let table = files(&dir)?;
     if unit_hash(&table) != hash {
@@ -805,9 +801,23 @@ pub fn version(home: &Path, id: &str, hash: &str) -> Result<(Manifest, Vec<Strin
             "`{id}` changed since it was shown: look at it again"
         ));
     }
-    let m = crate::tool::read_text(&dir.join("extension.toml"))
+    let manifest = crate::tool::read_text(&dir.join("extension.toml"))
         .map_err(|e| format!("extension.toml: {}", e.kind()))
         .and_then(|t| Manifest::parse(&t))?;
+    Ok((dir, table, manifest))
+}
+
+fn nonce_hex() -> Result<String, String> {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    Ok(nonce.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Version `hash` of the installed unit `id` as its approval card shows it (§2.2): that
+/// version's own manifest and file list, read from its folder (refused when the folder's hash
+/// is not `hash`).
+pub fn version(home: &Path, id: &str, hash: &str) -> Result<(Manifest, Vec<String>), String> {
+    let (_, table, m) = verified_manifest(home, id, hash)?;
     Ok((m, table.into_keys().collect()))
 }
 
@@ -913,12 +923,7 @@ pub fn install_checked(
     let dir = home.join(version_dir(&m.id, &hash));
     let placed_now = !dir.is_dir();
     if placed_now {
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-        let tmp = home.join(DIR).join(format!(
-            ".tmp-{}",
-            nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        ));
+        let tmp = home.join(DIR).join(format!(".tmp-{}", nonce_hex()?));
         let fail = |e: std::io::Error| format!("{}: {}", m.id, e.kind());
         let placed = (|| {
             for (p, b) in files {
@@ -944,16 +949,13 @@ pub fn install_checked(
         }
         return Err(e);
     }
-    let mut install = [0u8; 8];
-    getrandom::fill(&mut install).map_err(|e| e.to_string())?;
-    let install: String = install.iter().map(|b| format!("{b:02x}")).collect();
+    let install = nonce_hex()?;
     settings::update(&state_path(home), |s: &mut State| {
         // A pruning in between took it (it was not recorded yet): nothing is recorded.
         if !dir.is_dir() {
             return Err(format!("`{}` was not placed: try again", m.id));
         }
         let r = s.entry(m.id.clone()).or_insert_with(|| Row {
-            model: true,
             install: Some(install),
             ..Row::default()
         });
@@ -988,12 +990,7 @@ pub(crate) fn remove(home: &Path, builtins: &[Manifest], id: &str) -> Result<(),
     }
     find(&units(home, builtins), id)?;
     let dir = home.join(DIR).join(id);
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-    let trash = home.join(DIR).join(format!(
-        ".trash-{}",
-        nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    ));
+    let trash = home.join(DIR).join(format!(".trash-{}", nonce_hex()?));
     let moved = match std::fs::rename(&dir, &trash) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -1022,10 +1019,7 @@ pub fn record_secret(
 ) -> Result<(), String> {
     settings::update(&state_path(home), |s: &mut State| {
         s.entry(id.to_owned())
-            .or_insert_with(|| Row {
-                model: true,
-                ..Row::default()
-            })
+            .or_default()
             .secrets
             .insert(name.as_str().to_owned());
         Ok(())
@@ -1114,10 +1108,7 @@ pub fn mcp_approved(home: &dyn Home) -> BTreeSet<String> {
 pub fn approve_mcp(home: &dyn Home, hash: &str) -> Result<(), String> {
     let add = |s: &mut State| {
         s.entry(MCP.to_owned())
-            .or_insert_with(|| Row {
-                model: true,
-                ..Row::default()
-            })
+            .or_default()
             .mcp
             .insert(hash.to_owned());
         Ok(())
@@ -1161,7 +1152,6 @@ mod tests {
             s.insert(
                 id.into(),
                 Row {
-                    model: true,
                     hash: Some(h.clone()),
                     install: Some("i1".into()),
                     ..Row::default()

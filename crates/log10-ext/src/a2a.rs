@@ -1,4 +1,4 @@
-//! `a2a` (design §3.9, E6), on the official A2A v1 crates (a2aproject/a2a-rs).
+//! `a2a` (design §3.9), on the official A2A v1 crates (a2aproject/a2a-rs).
 //!
 //! Inbound ([`serve`]): JSON-RPC and SSE on loopback by default, every request with the launch's
 //! bearer token; the AgentCard lists the endpoints (the roles a person offered) as skills. A
@@ -16,7 +16,7 @@
 
 use crate::agents::Remote;
 use a2a::{
-    A2AError, AgentCard, Message, Part as APart, PartContent, Role as ARole, SendMessageRequest,
+    A2AError, AgentCard, Message, Part as APart, Role as ARole, SendMessageRequest,
     SendMessageResponse, StreamResponse,
 };
 use a2a_client::A2AClient;
@@ -114,17 +114,6 @@ struct Job {
 /// The server side of a request: hands it to the Host's thread and waits for the answer.
 struct Exec(mpsc::UnboundedSender<Job>);
 
-fn text_of(parts: &[APart]) -> String {
-    parts
-        .iter()
-        .filter_map(|p| match &p.content {
-            PartContent::Text(t) => Some(t.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 impl AgentExecutor for Exec {
     fn execute(
         &self,
@@ -140,7 +129,7 @@ impl AgentExecutor for Exec {
         let text = ctx
             .message
             .as_ref()
-            .map(|m| text_of(&m.parts))
+            .map(|m| crate::agents::report::texts(&m.parts))
             .unwrap_or_default();
         let context = ctx.context_id.clone();
         Box::pin(futures_util::stream::once(async move {

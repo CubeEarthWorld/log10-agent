@@ -2,7 +2,7 @@
 //! Operator, through the same gate; a `/name` inside a sentence loads the tool for the model. Also
 //! what the `front` tools may ask of the Host ([`Control`]).
 
-use super::{Host, Live, widen};
+use super::{AuthCall, Host, Live, widen};
 use crate::error::Error;
 use crate::shape::shape;
 use crate::store::Store;
@@ -71,13 +71,13 @@ fn arguments(tool: &dyn Tool, rest: &str) -> Result<Value, String> {
 }
 
 impl<S: Store, M: crate::model::Model> Host<S, M> {
-    async fn say_front(&self, live: &Live, text: String) -> Result<(), Error> {
+    async fn say_front(&self, live: &Live, text: String, labels: Labels) -> Result<(), Error> {
         let said = Entry::Said {
             speaker: Speaker::System {
                 from: "front".into(),
             },
             parts: vec![Part::Text(text)],
-            labels: log10_proto::Labels::default(),
+            labels,
         };
         self.push(live, said).await
     }
@@ -104,7 +104,8 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
             Ok(t) => t,
             Err(why) => {
                 self.push(live, entry.clone()).await?;
-                self.say_front(live, format!("error: {why}")).await?;
+                self.say_front(live, format!("error: {why}"), Labels::default())
+                    .await?;
                 return Ok(Some(false));
             }
         };
@@ -120,15 +121,7 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
             Ok(args) => self.run_as(live, op, &tool, name, args).await,
         };
         let go_on = prompts && out.status == log10_proto::Outcome::Ok;
-        let outside = out.labels.clone();
-        let said = Entry::Said {
-            speaker: Speaker::System {
-                from: "front".into(),
-            },
-            parts: vec![Part::Text(out.model)],
-            labels: outside,
-        };
-        self.push(live, said).await?;
+        self.say_front(live, out.model, out.labels).await?;
         Ok(Some(go_on))
     }
 
@@ -163,14 +156,7 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
         let said = super::Input::Operator(op, vec![Part::Text(format!("/{name} {args}"))]).entry();
         self.push(&live, said).await?;
         let out = self.run_as(&live, op, &tool, name, args).await;
-        let said = Entry::Said {
-            speaker: Speaker::System {
-                from: "front".into(),
-            },
-            parts: vec![Part::Text(out.model)],
-            labels: out.labels,
-        };
-        self.push(&live, said).await?;
+        self.say_front(&live, out.model, out.labels).await?;
         self.check_git(id).await?;
         Ok(if *live.cancel.borrow() {
             log10_proto::TurnEnd::Cancelled
@@ -193,15 +179,18 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
         let labels = live.labels();
         for t in &touches {
             match self
-                .authorize_by(
+                .authorize(
                     live,
-                    &tool.spec().paths,
-                    name,
-                    t,
-                    &args,
-                    Some(op),
-                    &args_json,
-                    &labels,
+                    AuthCall {
+                        paths: &tool.spec().paths,
+                        name,
+                        touch: t,
+                        args: &args,
+                        args_json: &args_json,
+                        labels: &labels,
+                        by: Some(op),
+                        may_ask: true,
+                    },
                 )
                 .await
             {
@@ -255,9 +244,8 @@ impl<S: Store, M: crate::model::Model> Host<S, M> {
             let Part::Text(t) = p else { continue };
             for w in inline(t) {
                 let deferred = cat
-                    .tools()
-                    .iter()
-                    .any(|x| x.name == w && x.exposure == log10_proto::Exposure::Deferred);
+                    .get(w)
+                    .is_some_and(|x| x.exposure == log10_proto::Exposure::Deferred);
                 if deferred && !loaded.contains(w) && !tools.iter().any(|x| x == w) {
                     tools.push(w.to_owned());
                 }

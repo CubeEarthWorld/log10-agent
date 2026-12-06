@@ -21,8 +21,19 @@ fn with_items<T>(ctx: &Ctx, session: &str, f: impl FnOnce(&[Item]) -> T) -> Opti
 /// The result viewer's one pretty-printed args body (the session view keeps the raw text).
 fn pretty_args(raw: &str) -> String {
     serde_json::from_str::<serde_json::Value>(raw)
-        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_else(|_| raw.to_owned()))
+        .and_then(|v| serde_json::to_string_pretty(&v))
         .unwrap_or_else(|_| raw.to_owned())
+}
+
+fn numbered_text(text: &str) -> Element {
+    rsx! {
+        pre { class: "viewer-page selectable",
+            for (n , line) in text.lines().enumerate() {
+                span { class: "meta tnum", "{n + 1:>5}  " }
+                "{line}\n"
+            }
+        }
+    }
 }
 
 fn workspace(items: &[Item]) -> String {
@@ -85,19 +96,19 @@ fn FileView(workspace: String, path: String) -> Element {
         div { class: "viewer-document",
             if let Some(e) = view.error {
                 p { class: "hint", "{e}" }
-            } else if let Some(src) = view.text.clone().filter(|s| s.starts_with("data:image/")) {
-                img { class: "viewer-image", src: "{src}", alt: "{path}" }
-            } else if let Some(src) = view.text.clone().filter(|s| s.starts_with("data:audio/")) {
-                audio { controls: true, src: "{src}", aria_label: "{path}" }
-            } else if let Some(text) = view.text {
-                pre { class: "viewer-page selectable",
-                    for (n , line) in text.lines().enumerate() {
-                        span { class: "meta tnum", "{n + 1:>5}  " }
-                        "{line}\n"
-                    }
-                }
             } else {
-                p { class: "hint", {t("読み込み中、またはファイルがありません。")} }
+                match view.text.as_deref() {
+                    Some(src) if src.starts_with("data:image/") => rsx! {
+                        img { class: "viewer-image", src: "{src}", alt: "{path}" }
+                    },
+                    Some(src) if src.starts_with("data:audio/") => rsx! {
+                        audio { controls: true, src: "{src}", aria_label: "{path}" }
+                    },
+                    Some(text) => numbered_text(text),
+                    None => rsx! {
+                        p { class: "hint", {t("読み込み中、またはファイルがありません。")} }
+                    },
+                }
             }
         }
     }
@@ -144,7 +155,7 @@ fn ArtifactView(session: String, path: String) -> Element {
                     if let Some(n) = s.note {
                         p { class: "hint", "{n}" }
                     }
-                    if let (Some(url), false) = (s.url.clone(), source()) {
+                    if let Some(url) = s.url.as_deref().filter(|_| !source()) {
                         iframe {
                             class: "artifact-frame",
                             src: "{url}",
@@ -156,12 +167,7 @@ fn ArtifactView(session: String, path: String) -> Element {
                         if s.kind == "markdown" {
                             super::markdown::Markdown { text }
                         } else {
-                            pre { class: "viewer-page selectable",
-                                for (n , line) in text.lines().enumerate() {
-                                    span { class: "meta tnum", "{n + 1:>5}  " }
-                                    "{line}\n"
-                                }
-                            }
+                            {numbered_text(&text)}
                         }
                     }
                 },

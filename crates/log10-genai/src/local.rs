@@ -87,7 +87,7 @@ impl LocalEngine {
             trust_read(home, &models).map_err(io)?;
         }
         let token = log10_host::transport::token()?;
-        let mut argv: Vec<std::ffi::OsString> = vec![bin.join("log10-local.exe").into()];
+        let mut argv: Vec<std::ffi::OsString> = vec![dst.into()];
         for s in slots {
             argv.push(if s.embed { "--embed" } else { "--chat" }.into());
             argv.push(format!("{}={}", s.name, s.file.display()).into());
@@ -255,16 +255,18 @@ fn models_dir(home: &Path) -> PathBuf {
     home.join("models")
 }
 
+fn read_slots(path: &Path) -> Result<SlotsFile, Error> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => toml::from_str(&t).map_err(|e| Error::Config(format!("{SLOTS}: {}", e.message()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SlotsFile::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// The slots, as the engine takes them. A missing file is no slots.
 pub fn slots(home: &Path) -> Result<Vec<Slot>, Error> {
     let dir = models_dir(home);
-    let text = match std::fs::read_to_string(dir.join(SLOTS)) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    let f: SlotsFile =
-        toml::from_str(&text).map_err(|e| Error::Config(format!("{SLOTS}: {}", e.message())))?;
+    let f = read_slots(&dir.join(SLOTS))?;
     Ok(f.slot
         .into_iter()
         .map(|r| Slot {
@@ -292,13 +294,7 @@ pub fn add_slot(home: &Path, name: &str, embed: bool, file: &str) -> Result<Slot
         sha256: sha256_of(&dir.join(file))?,
     };
     let path = dir.join(SLOTS);
-    let mut f: SlotsFile = match std::fs::read_to_string(&path) {
-        Ok(t) => {
-            toml::from_str(&t).map_err(|e| Error::Config(format!("{SLOTS}: {}", e.message())))?
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SlotsFile::default(),
-        Err(e) => return Err(e.into()),
-    };
+    let mut f = read_slots(&path)?;
     f.slot.retain(|r| r.name != name);
     f.slot.push(row.clone());
     let text = toml::to_string(&f).map_err(|e| Error::Config(e.to_string()))?;
@@ -342,10 +338,7 @@ pub async fn download(
         return Ok(dest);
     }
     let part = dir.join(format!("{}.part", e.filename));
-    let have = std::fs::metadata(&part)
-        .map(|m| m.len())
-        .unwrap_or(0)
-        .min(e.size);
+    let have = std::fs::metadata(&part).map_or(0, |m| m.len()).min(e.size);
     let mut req = crate::http()?.get(url);
     if have > 0 {
         req = req.header("range", format!("bytes={have}-"));

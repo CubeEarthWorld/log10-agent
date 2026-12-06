@@ -99,6 +99,9 @@ pub fn parse_all(text: &str) -> Result<Vec<Entry>, String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
+    use super::*;
+    use serde_json::json;
+
     #[test]
     fn the_catalogue_offers_no_chat_model() {
         let e = |f: &str, dir: &str| item(f, &format!("Model/{dir}/{f}"), json!(1), json!(SHA));
@@ -117,9 +120,6 @@ mod tests {
         let chat_only = json!({"llm": [e("LFM3-1.7B-Q5_K_M.gguf", "LLM")]}).to_string();
         assert!(parse(&chat_only).is_err());
     }
-
-    use super::*;
-    use serde_json::json;
 
     const SHA: &str = "ea905fd08e8061db77a0031cbb5096d459d7cfd2bdd0ad2ba66e483f16719493";
 

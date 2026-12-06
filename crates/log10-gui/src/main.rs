@@ -1,4 +1,4 @@
-//! log10 desktop shell (ui.md §5, workplan G1): a window, a webview running the screen
+//! log10 desktop shell (ui.md §5): a window, a webview running the screen
 //! (`log10-ui`, Dioxus in WASM), the CSP, the pipe to the resident Host, the approval gate and
 //! gui-state. The shell holds no screen state and computes nothing for the screen.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -11,10 +11,6 @@ mod ext;
 mod files;
 mod gate;
 mod link;
-#[cfg_attr(
-    not(any(windows, target_os = "linux")),
-    allow(dead_code, reason = "used by window")
-)]
 mod models;
 mod shell;
 mod state;
@@ -115,22 +111,23 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run_web(home: Option<PathBuf>, port: u16) -> Result<(), String> {
+fn resolve_home(home: Option<PathBuf>) -> Result<(PathBuf, bool), String> {
     let explicit = home.is_some();
     let home = match home {
         Some(h) => h,
         None => default_home()?,
     };
+    Ok((home, explicit))
+}
+
+fn run_web(home: Option<PathBuf>, port: u16) -> Result<(), String> {
+    let (home, explicit) = resolve_home(home)?;
     web::run(home, explicit, port)
 }
 
 #[cfg(any(windows, target_os = "linux"))]
 fn run(home: Option<PathBuf>) -> Result<(), String> {
-    let explicit = home.is_some();
-    let home = match home {
-        Some(h) => h,
-        None => default_home()?,
-    };
+    let (home, explicit) = resolve_home(home)?;
     window::run(home, explicit)
 }
 

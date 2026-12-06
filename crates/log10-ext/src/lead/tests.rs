@@ -1,4 +1,4 @@
-//! E8 (and the lead side of E2): rounds from the brief, with a scripted model.
+//! Rounds from the brief, with a scripted model.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

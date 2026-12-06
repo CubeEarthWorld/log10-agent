@@ -145,8 +145,7 @@ impl Source {
 
 /// Untrusted text for a message: one line, at most 80 bytes.
 fn clean(s: &str) -> String {
-    let s: String = s.chars().filter(|c| !c.is_control()).take(80).collect();
-    s
+    s.chars().filter(|c| !c.is_control()).take(80).collect()
 }
 
 /// A path's key once case and Unicode normalization are folded: two paths with one key would
@@ -271,7 +270,7 @@ pub fn read_dir(dir: &Path) -> Result<Files, String> {
                 }
                 let b = std::fs::read(e.path()).map_err(fail)?;
                 *total = total.saturating_add(b.len() as u64);
-                if out.len() >= MAX_ENTRIES || *total > MAX_BYTES {
+                if *total > MAX_BYTES {
                     return Err("the folder is too large for a unit".into());
                 }
                 out.insert(r, b);
@@ -599,10 +598,7 @@ pub async fn update(
     if builtins.iter().any(|m| m.id == id) {
         return Err(format!("`{id}` is built in: it is updated with log10"));
     }
-    let st: ext::State = crate::tool::read_text(&ext::state_path(home))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    let st = ext::state(&crate::tool::FsHome(home.to_path_buf()));
     let row = st
         .get(id)
         .ok_or_else(|| format!("`{id}` is not installed"))?;
@@ -624,17 +620,18 @@ pub struct Hit {
 
 /// The installed units and the index, ranked for `query` by the tool search's function.
 pub fn search(home: &Path, builtins: &[Manifest], query: &str, limit: usize) -> Vec<Hit> {
+    let idx = index();
     let mut hits: Vec<Hit> = ext::units(home, builtins)
         .into_iter()
         .map(|u| Hit {
-            official: index().iter().any(|e| e.id == u.manifest.id),
+            official: idx.iter().any(|e| e.id == u.manifest.id),
             id: u.manifest.id,
             name: u.manifest.name,
             description: u.manifest.description,
             installed: true,
         })
         .collect();
-    for e in index() {
+    for e in idx {
         if !hits.iter().any(|h| h.id == e.id) {
             hits.push(Hit {
                 name: e.id.clone(),

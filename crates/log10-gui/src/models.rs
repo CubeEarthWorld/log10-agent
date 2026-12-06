@@ -129,7 +129,6 @@ pub(crate) fn to_ui_model(m: CatalogModel) -> DiscoveredModel {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use super::*;
 

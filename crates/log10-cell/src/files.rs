@@ -488,7 +488,7 @@ mod tests {
         assert!(o.ends_with("[first 200 of 205 entries]"), "{o}");
     }
 
-    /// Finding 1: a link planted at the old, predictable temp name must not redirect a write.
+    /// A link planted at the old, predictable temp name must not redirect a write.
     #[tokio::test]
     async fn write_does_not_follow_a_planted_temp_link() {
         let (d, t) = tools();

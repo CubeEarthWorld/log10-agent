@@ -1,4 +1,4 @@
-//! In-cell egress relay (design §3.4, verified by the M0 prototype): listens on 127.0.0.1
+//! In-cell egress relay (design §3.4): listens on 127.0.0.1
 //! and forwards each connection to the host's named pipe. Only processes of the same
 //! container can reach the listener, and the pipe admits only this container. Started by
 //! [`crate::exec::serve_stdio`] when `LOG10_PROXY_PIPE` is set; there is no other way out.

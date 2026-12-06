@@ -74,16 +74,11 @@ pub fn strictest(rules: &Rules, mandate: &[Rule]) -> Labels {
 /// The labels a result made from these traces carries (a recall, a dream cluster): every
 /// row's, and `strictest` when a row is strict.
 pub fn carried<'a>(rows: impl IntoIterator<Item = &'a Row>, strictest: &Labels) -> Labels {
-    let mut out = Labels::default();
-    let mut strict = false;
-    for r in rows {
-        out.0.extend(r.labels.0.iter().cloned());
-        strict |= r.strict;
+    let mut m = merge(rows);
+    if m.strict {
+        m.labels.0.extend(strictest.0.iter().cloned());
     }
-    if strict {
-        out.0.extend(strictest.0.iter().cloned());
-    }
-    out
+    m.labels
 }
 
 /// The row of a trace made from these traces (a dream gist).

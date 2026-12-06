@@ -2,6 +2,12 @@
 //! this function, so a person sees tools in the order the model would find them (ui.md §2).
 //! Pure, no dependencies: it runs in the Host and in the wasm screen alike.
 
+use std::collections::{BTreeMap, HashMap};
+
+const K1: f64 = 1.2;
+const B: f64 = 0.75;
+const NAME_W: f64 = 3.0;
+
 /// One searchable tool.
 #[derive(Debug, Clone, Copy)]
 pub struct Doc<'a> {
@@ -47,31 +53,9 @@ pub fn tokens(s: &str) -> Vec<String> {
     out
 }
 
-pub fn distance(a: &str, b: &str) -> usize {
-    if a.is_ascii() && b.is_ascii() {
-        let (ab, bb) = (a.as_bytes(), b.as_bytes());
-        let mut row: Vec<usize> = (0..=bb.len()).collect();
-        for (i, &ca) in ab.iter().enumerate() {
-            let mut prev = row.first().copied().unwrap_or(0);
-            if let Some(f) = row.first_mut() {
-                *f = i + 1;
-            }
-            for (j, &cb) in bb.iter().enumerate() {
-                let (Some(&up), Some(&left)) = (row.get(j + 1), row.get(j)) else {
-                    break;
-                };
-                let v = (prev + usize::from(ca != cb)).min(up + 1).min(left + 1);
-                prev = up;
-                if let Some(x) = row.get_mut(j + 1) {
-                    *x = v;
-                }
-            }
-        }
-        return row.last().copied().unwrap_or(0);
-    }
-    let b: Vec<char> = b.chars().collect();
+fn edit_distance<T: PartialEq>(a: impl Iterator<Item = T>, b: &[T]) -> usize {
     let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
+    for (i, ca) in a.enumerate() {
         let mut prev = row.first().copied().unwrap_or(0);
         if let Some(f) = row.first_mut() {
             *f = i + 1;
@@ -90,119 +74,36 @@ pub fn distance(a: &str, b: &str) -> usize {
     row.last().copied().unwrap_or(0)
 }
 
-/// BM25: name words weigh 3×, description words 1×; an exact (full or short) name ranks first;
-/// ties break by name. No hit → names within edit distance.
-pub fn rank(docs: &[Doc<'_>], query: &str, limit: usize) -> Ranked {
-    const K1: f64 = 1.2;
-    const B: f64 = 0.75;
-    const NAME_W: f64 = 3.0;
-    let q = query.trim();
-    let mut qt = tokens(q);
-    qt.sort();
-    qt.dedup();
-    let k = qt.len();
-    let m = docs.len();
-    let mut name_lens = vec![0usize; m];
-    let mut desc_lens = vec![0usize; m];
-    let mut tf_name = vec![0usize; m * k];
-    let mut tf_desc = vec![0usize; m * k];
-    let mut df_name = vec![0usize; k];
-    let mut df_desc = vec![0usize; k];
-    let mut buf = String::new();
-    let mut total_name = 0usize;
-    let mut total_desc = 0usize;
-    for (i, d) in docs.iter().enumerate() {
-        let base = i * k;
-        let mut nl = 0usize;
-        for_each_token(d.name, &mut buf, |w| {
-            nl += 1;
-            if let Some(t) = qt.iter().position(|q| q == w)
-                && let Some(c) = tf_name.get_mut(base + t)
-            {
-                if *c == 0
-                    && let Some(df) = df_name.get_mut(t)
-                {
-                    *df += 1;
-                }
-                *c += 1;
-            }
-        });
-        if let Some(slot) = name_lens.get_mut(i) {
-            *slot = nl;
-        }
-        total_name += nl;
-        let mut dl = 0usize;
-        for_each_token(d.description, &mut buf, |w| {
-            dl += 1;
-            if let Some(t) = qt.iter().position(|q| q == w)
-                && let Some(c) = tf_desc.get_mut(base + t)
-            {
-                if *c == 0
-                    && let Some(df) = df_desc.get_mut(t)
-                {
-                    *df += 1;
-                }
-                *c += 1;
-            }
-        });
-        if let Some(slot) = desc_lens.get_mut(i) {
-            *slot = dl;
-        }
-        total_desc += dl;
+pub fn distance(a: &str, b: &str) -> usize {
+    if a.is_ascii() && b.is_ascii() {
+        edit_distance(a.bytes(), b.as_bytes())
+    } else {
+        let b: Vec<char> = b.chars().collect();
+        edit_distance(a.chars(), &b)
     }
-    let n = m as f64;
-    let avg = |total: usize| (total as f64 / n.max(1.0)).max(1.0);
-    let avg_name = avg(total_name);
-    let avg_desc = avg(total_desc);
-    let bm25 = |tf: usize, field_len: usize, avg_len: f64, df: usize| {
-        if tf == 0 {
-            return 0.0;
-        }
-        let tf = tf as f64;
-        let idf = (1.0 + (n - df as f64 + 0.5) / (df as f64 + 0.5)).ln();
-        idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * field_len as f64 / avg_len))
-    };
-    let mut scored: Vec<(f64, usize)> = docs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| {
-            if d.name.eq_ignore_ascii_case(q) || d.short.eq_ignore_ascii_case(q) {
-                return (f64::INFINITY, i);
-            }
-            let base = i * k;
-            let nl = name_lens.get(i).copied().unwrap_or(0);
-            let dl = desc_lens.get(i).copied().unwrap_or(0);
-            let s = (0..k).fold(0.0, |acc, t| {
-                let tn = tf_name.get(base + t).copied().unwrap_or(0);
-                let td = tf_desc.get(base + t).copied().unwrap_or(0);
-                let dn = df_name.get(t).copied().unwrap_or(0);
-                let dd = df_desc.get(t).copied().unwrap_or(0);
-                acc + NAME_W * bm25(tn, nl, avg_name, dn) + bm25(td, dl, avg_desc, dd)
-            });
-            (s, i)
-        })
-        .filter(|(s, _)| *s > 0.0)
-        .collect();
-    let name = |i: usize| docs.get(i).map_or("", |d| d.name);
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| name(a.1).cmp(name(b.1))));
-    if !scored.is_empty() {
-        return Ranked {
-            hits: scored.into_iter().take(limit).map(|(_, i)| i).collect(),
-            suggested: false,
-            corrected: false,
-        };
+}
+
+fn bm25(n: f64, tf: usize, field_len: usize, avg_len: f64, df: usize) -> f64 {
+    if tf == 0 {
+        return 0.0;
     }
+    let tf = tf as f64;
+    let idf = (1.0 + (n - df as f64 + 0.5) / (df as f64 + 0.5)).ln();
+    idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * field_len as f64 / avg_len))
+}
+
+fn fuzzy<'a>(
+    q: &str,
+    limit: usize,
+    count: usize,
+    mut dist_of: impl FnMut(&str, usize) -> usize,
+    name: impl Fn(usize) -> &'a str,
+) -> Ranked {
     // shortcut: the query is capped at 64 chars so the distance stays cheap on huge inputs.
     let ql: String = q.to_lowercase().chars().take(64).collect();
     let max = (ql.chars().count() / 3).max(2);
-    let mut near: Vec<(usize, usize)> = docs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| {
-            let dist =
-                distance(&ql, &d.short.to_lowercase()).min(distance(&ql, &d.name.to_lowercase()));
-            (dist, i)
-        })
+    let mut near: Vec<(usize, usize)> = (0..count)
+        .map(|i| (dist_of(&ql, i), i))
         .filter(|(d, _)| *d <= max)
         .collect();
     near.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| name(a.1).cmp(name(b.1))));
@@ -222,6 +123,118 @@ pub fn rank(docs: &[Doc<'_>], query: &str, limit: usize) -> Ranked {
     }
 }
 
+/// BM25: name words weigh 3×, description words 1×; an exact (full or short) name ranks first;
+/// ties break by name. No hit → names within edit distance.
+pub fn rank(docs: &[Doc<'_>], query: &str, limit: usize) -> Ranked {
+    let q = query.trim();
+    let mut qt = tokens(q);
+    qt.sort();
+    qt.dedup();
+    let k = qt.len();
+    let m = docs.len();
+    let mut name_lens = vec![0usize; m];
+    let mut desc_lens = vec![0usize; m];
+    let mut tf_name = vec![0usize; m * k];
+    let mut tf_desc = vec![0usize; m * k];
+    let mut df_name = vec![0usize; k];
+    let mut df_desc = vec![0usize; k];
+    let mut buf = String::new();
+    let mut total_name = 0usize;
+    let mut total_desc = 0usize;
+    let mut count_field = |text: &str,
+                           tf: &mut [usize],
+                           df: &mut [usize],
+                           lens: &mut [usize],
+                           total: &mut usize,
+                           i: usize,
+                           base: usize| {
+        let mut len = 0usize;
+        for_each_token(text, &mut buf, |w| {
+            len += 1;
+            if let Some(t) = qt.iter().position(|q| q == w)
+                && let Some(c) = tf.get_mut(base + t)
+            {
+                if *c == 0
+                    && let Some(d) = df.get_mut(t)
+                {
+                    *d += 1;
+                }
+                *c += 1;
+            }
+        });
+        if let Some(slot) = lens.get_mut(i) {
+            *slot = len;
+        }
+        *total += len;
+    };
+    for (i, d) in docs.iter().enumerate() {
+        let base = i * k;
+        count_field(
+            d.name,
+            &mut tf_name,
+            &mut df_name,
+            &mut name_lens,
+            &mut total_name,
+            i,
+            base,
+        );
+        count_field(
+            d.description,
+            &mut tf_desc,
+            &mut df_desc,
+            &mut desc_lens,
+            &mut total_desc,
+            i,
+            base,
+        );
+    }
+    let n = m as f64;
+    let avg = |total: usize| (total as f64 / n.max(1.0)).max(1.0);
+    let avg_name = avg(total_name);
+    let avg_desc = avg(total_desc);
+    let mut scored: Vec<(f64, usize)> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            if d.name.eq_ignore_ascii_case(q) || d.short.eq_ignore_ascii_case(q) {
+                return (f64::INFINITY, i);
+            }
+            let base = i * k;
+            let nl = name_lens.get(i).copied().unwrap_or(0);
+            let dl = desc_lens.get(i).copied().unwrap_or(0);
+            let s = (0..k).fold(0.0, |acc, t| {
+                let tn = tf_name.get(base + t).copied().unwrap_or(0);
+                let td = tf_desc.get(base + t).copied().unwrap_or(0);
+                let dn = df_name.get(t).copied().unwrap_or(0);
+                let dd = df_desc.get(t).copied().unwrap_or(0);
+                acc + NAME_W * bm25(n, tn, nl, avg_name, dn) + bm25(n, td, dl, avg_desc, dd)
+            });
+            (s, i)
+        })
+        .filter(|(s, _)| *s > 0.0)
+        .collect();
+    let name = |i: usize| docs.get(i).map_or("", |d| d.name);
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| name(a.1).cmp(name(b.1))));
+    if !scored.is_empty() {
+        return Ranked {
+            hits: scored.into_iter().take(limit).map(|(_, i)| i).collect(),
+            suggested: false,
+            corrected: false,
+        };
+    }
+    fuzzy(
+        q,
+        limit,
+        docs.len(),
+        |ql, i| {
+            docs.get(i).map_or(usize::MAX, |d| {
+                distance(ql, &d.short.to_lowercase()).min(distance(ql, &d.name.to_lowercase()))
+            })
+        },
+        name,
+    )
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Postings {
     name: Vec<(usize, usize)>,
@@ -239,12 +252,11 @@ pub struct Index {
     desc_lens: Vec<usize>,
     avg_name: f64,
     avg_desc: f64,
-    postings: std::collections::BTreeMap<String, Postings>,
+    postings: BTreeMap<String, Postings>,
 }
 
 impl Index {
     pub fn new(docs: &[Doc<'_>]) -> Self {
-        use std::collections::BTreeMap;
         let m = docs.len();
         let mut names = Vec::with_capacity(m);
         let mut names_lower = Vec::with_capacity(m);
@@ -255,44 +267,35 @@ impl Index {
         let mut total_name = 0usize;
         let mut total_desc = 0usize;
         let mut buf = String::new();
+        let mut index_field =
+            |text: &str, i: usize, pick: fn(&mut Postings) -> &mut Vec<(usize, usize)>| -> usize {
+                let mut len = 0usize;
+                for_each_token(text, &mut buf, |w| {
+                    len += 1;
+                    let entry = if let Some(p) = postings.get_mut(w) {
+                        p
+                    } else {
+                        postings.entry(w.to_owned()).or_default()
+                    };
+                    let list = pick(entry);
+                    if let Some(last) = list.last_mut()
+                        && last.0 == i
+                    {
+                        last.1 += 1;
+                    } else {
+                        list.push((i, 1));
+                    }
+                });
+                len
+            };
         for (i, d) in docs.iter().enumerate() {
             names.push(d.name.to_owned());
             names_lower.push(d.name.to_lowercase());
             shorts_lower.push(d.short.to_lowercase());
-            let mut nl = 0usize;
-            for_each_token(d.name, &mut buf, |w| {
-                nl += 1;
-                let entry = if let Some(p) = postings.get_mut(w) {
-                    p
-                } else {
-                    postings.entry(w.to_owned()).or_default()
-                };
-                if let Some(last) = entry.name.last_mut()
-                    && last.0 == i
-                {
-                    last.1 += 1;
-                } else {
-                    entry.name.push((i, 1));
-                }
-            });
+            let nl = index_field(d.name, i, |p| &mut p.name);
             name_lens.push(nl);
             total_name += nl;
-            let mut dl = 0usize;
-            for_each_token(d.description, &mut buf, |w| {
-                dl += 1;
-                let entry = if let Some(p) = postings.get_mut(w) {
-                    p
-                } else {
-                    postings.entry(w.to_owned()).or_default()
-                };
-                if let Some(last) = entry.desc.last_mut()
-                    && last.0 == i
-                {
-                    last.1 += 1;
-                } else {
-                    entry.desc.push((i, 1));
-                }
-            });
+            let dl = index_field(d.description, i, |p| &mut p.desc);
             desc_lens.push(dl);
             total_desc += dl;
         }
@@ -311,25 +314,17 @@ impl Index {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Ranked {
-        const K1: f64 = 1.2;
-        const B: f64 = 0.75;
-        const NAME_W: f64 = 3.0;
         let q = query.trim();
         let n = self.names.len() as f64;
         let mut qt = tokens(q);
         qt.sort();
         qt.dedup();
-        let mut scores: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+        let mut scores: HashMap<usize, f64> = HashMap::new();
         for (i, (nl, sl)) in self.names_lower.iter().zip(&self.shorts_lower).enumerate() {
             if nl.eq_ignore_ascii_case(q) || sl.eq_ignore_ascii_case(q) {
                 scores.insert(i, f64::INFINITY);
             }
         }
-        let bm25 = |tf: usize, field_len: usize, avg_len: f64, df: usize| {
-            let tf = tf as f64;
-            let idf = (1.0 + (n - df as f64 + 0.5) / (df as f64 + 0.5)).ln();
-            idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * field_len as f64 / avg_len))
-        };
         for tok in &qt {
             let Some(p) = self.postings.get(tok.as_str()) else {
                 continue;
@@ -337,13 +332,13 @@ impl Index {
             let dn = p.name.len();
             for &(i, tf) in &p.name {
                 let nl = self.name_lens.get(i).copied().unwrap_or(0);
-                let s = NAME_W * bm25(tf, nl, self.avg_name, dn);
+                let s = NAME_W * bm25(n, tf, nl, self.avg_name, dn);
                 *scores.entry(i).or_insert(0.0) += s;
             }
             let dd = p.desc.len();
             for &(i, tf) in &p.desc {
                 let dl = self.desc_lens.get(i).copied().unwrap_or(0);
-                let s = bm25(tf, dl, self.avg_desc, dd);
+                let s = bm25(n, tf, dl, self.avg_desc, dd);
                 *scores.entry(i).or_insert(0.0) += s;
             }
         }
@@ -361,30 +356,16 @@ impl Index {
                 corrected: false,
             };
         }
-        let ql: String = q.to_lowercase().chars().take(64).collect();
-        let max = (ql.chars().count() / 3).max(2);
-        let mut near: Vec<(usize, usize)> = self
-            .names_lower
-            .iter()
-            .zip(&self.shorts_lower)
-            .enumerate()
-            .map(|(i, (nl, sl))| (distance(&ql, sl).min(distance(&ql, nl)), i))
-            .filter(|(d, _)| *d <= max)
-            .collect();
-        near.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| name(a.1).cmp(name(b.1))));
-        let clear = near.len() == 1 || near.first().is_some_and(|(x, _)| *x <= 1);
-        match near.first() {
-            Some((_, i)) if clear && limit > 0 => Ranked {
-                hits: vec![*i],
-                suggested: false,
-                corrected: true,
+        fuzzy(
+            q,
+            limit,
+            self.names.len(),
+            |ql, i| match (self.shorts_lower.get(i), self.names_lower.get(i)) {
+                (Some(sl), Some(nl)) => distance(ql, sl).min(distance(ql, nl)),
+                _ => usize::MAX,
             },
-            _ => Ranked {
-                hits: near.into_iter().take(limit).map(|(_, i)| i).collect(),
-                suggested: true,
-                corrected: false,
-            },
-        }
+            name,
+        )
     }
 }
 

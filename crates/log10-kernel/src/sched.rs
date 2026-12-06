@@ -208,16 +208,6 @@ impl State {
         }
         let base = self.tasks.len();
         let mut batch_index: HashMap<String, (usize, u32)> = HashMap::with_capacity(tasks.len());
-        let lookup = |name: &str,
-                      existing: &HashMap<String, usize>,
-                      slots: &[Slot],
-                      batch: &HashMap<String, (usize, u32)>| {
-            if let Some(&i) = existing.get(name) {
-                slots.get(i).map(|s| (i, s.phase))
-            } else {
-                batch.get(name).copied()
-            }
-        };
         let mut new = Vec::with_capacity(tasks.len());
         let mut rest = tasks;
         while !rest.is_empty() {
@@ -233,7 +223,11 @@ impl State {
                 let mut deps = Vec::with_capacity(task.after.len());
                 let mut phase = 0u32;
                 for a in &task.after {
-                    if let Some((i, p)) = lookup(a, &self.index, &self.tasks, &batch_index) {
+                    let found = match self.index.get(a) {
+                        Some(&i) => self.tasks.get(i).map(|s| (i, s.phase)),
+                        None => batch_index.get(a).copied(),
+                    };
+                    if let Some((i, p)) = found {
                         deps.push(i);
                         phase = phase.max(p.saturating_add(1));
                     }
@@ -282,8 +276,10 @@ impl State {
     }
 
     fn cancelled(&self) -> usize {
-        let c = self.tasks.iter().filter(|t| t.status == Status::Canceled);
-        c.count()
+        self.tasks
+            .iter()
+            .filter(|t| t.status == Status::Canceled)
+            .count()
     }
 }
 

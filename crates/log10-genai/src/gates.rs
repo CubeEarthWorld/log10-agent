@@ -330,10 +330,10 @@ fn strip(v: &mut Value) {
     }
 }
 
-/// Gate 1 on Chat and Responses: genai 0.7.6 cannot send the same body (P0a). These are the
+/// Gate 1 on Chat and Responses: genai 0.7.6 cannot send the same body. These are the
 /// differences that keep the own wire the default; a genai that removes one fails this test.
 #[tokio::test(flavor = "current_thread")]
-async fn chat_and_responses_still_differ_where_p0a_found() {
+async fn chat_and_responses_still_differ_from_own_wire() {
     let cases = [
         (
             Format::Chat,
@@ -444,12 +444,12 @@ async fn stream_scenes_against_the_own_decoder() {
     let set = settings(f, "low");
     // The reasoning item comes back without its id (gate 3 differs on Responses).
     let (_, _, a, g) = both(f, &req, &b, &set, "200 OK", &responses_stream(false)).await;
-    let rs = |v: &[Item]| {
+    fn rs(v: &[Item]) -> Option<&str> {
         v.iter().find_map(|i| match i {
-            Ok(Event::Reasoning(r)) => Some(r.clone()),
+            Ok(Event::Reasoning(r)) => Some(r.as_str()),
             _ => None,
         })
-    };
+    }
     assert!(rs(&a).unwrap().contains("rs_1") && !rs(&g).unwrap().contains("rs_1"));
     // A cut stream (#349) is an error on both, never a finished answer.
     let (_, _, a, g) = both(f, &req, &b, &set, "200 OK", &responses_stream(true)).await;
@@ -493,7 +493,7 @@ async fn stream_scenes_against_the_own_decoder() {
     assert_eq!(a, g);
 }
 
-/// genai reads `-low`, `-max`... off a model name when no effort is set (P0a). On Chat the name
+/// genai reads `-low`, `-max`... off a model name when no effort is set. On Chat the name
 /// and the fields are sent as the own wire sends them, effort or not.
 #[tokio::test(flavor = "current_thread")]
 async fn a_model_name_ending_in_an_effort_is_sent_as_it_is() {

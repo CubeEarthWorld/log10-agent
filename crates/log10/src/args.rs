@@ -259,12 +259,7 @@ fn trust(mut it: impl Iterator<Item = String>) -> Result<Cmd, String> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "tests"
-)]
+#[allow(clippy::panic, reason = "tests")]
 mod tests {
     use super::*;
 

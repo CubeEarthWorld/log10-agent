@@ -1669,7 +1669,7 @@ fn ops_host(w: &World, model: Rc<Scripted>) -> Host<FsStore, Scripted> {
     .unwrap()
 }
 
-/// E3: a bare `/name` is the person's own call: their answer stands for the confirmation (so a
+/// A bare `/name` is the person's own call: their answer stands for the confirmation (so a
 /// headless approver does not refuse it), a commit is still asked, the result is a Said the model
 /// sees, and no model round happens. The model calling the same tool is refused.
 #[tokio::test(flavor = "current_thread")]
@@ -1767,7 +1767,7 @@ async fn a_bare_slash_skill_runs_the_model_on_its_body() {
     assert!(texts.iter().any(|t| t == "lazy ran"), "{texts:?}");
 }
 
-/// E3: `/name` inside a sentence loads that deferred tool (logged), and goes to the model.
+/// `/name` inside a sentence loads that deferred tool (logged), and goes to the model.
 #[tokio::test(flavor = "current_thread")]
 async fn a_slash_name_in_a_sentence_loads_the_tool() {
     let w = World::new("inline");
@@ -1834,7 +1834,7 @@ async fn a_goal_is_shown_to_the_model_until_cleared() {
     assert_eq!(last_text(1), "again");
 }
 
-/// E3: a branch is a copy of the log up to where it forked, so it carries the labels of that
+/// A branch is a copy of the log up to where it forked, so it carries the labels of that
 /// point and none from later; a session answer does not come along.
 #[tokio::test(flavor = "current_thread")]
 async fn a_branch_inherits_the_labels_of_the_fork_point() {
@@ -1877,7 +1877,7 @@ async fn a_branch_inherits_the_labels_of_the_fork_point() {
     );
 }
 
-/// E3: a role is data: its default mode applies when the session names none.
+/// A role is data: its default mode applies when the session names none.
 #[tokio::test(flavor = "current_thread")]
 async fn a_roles_default_mode_applies_to_its_sessions() {
     let w = World::new("roledata");
@@ -1897,7 +1897,7 @@ async fn a_roles_default_mode_applies_to_its_sessions() {
     assert_eq!(h.view(&sid()).unwrap().config.unwrap().mode, Mode::ReadOnly);
 }
 
-/// E9: an attachment the model reads goes as it is; one it cannot read is a note, never a part
+/// An attachment the model reads goes as it is; one it cannot read is a note, never a part
 /// a wire format would refuse. Attachments are message parts, so the fixed prefix is the same.
 #[tokio::test(flavor = "current_thread")]
 async fn an_attachment_the_model_cannot_read_never_reaches_the_wire() {
@@ -2241,7 +2241,7 @@ impl Extension for Changed {
     }
 }
 
-/// The tools array is fixed per session (design §3.6, extensions P1): settings.json written
+/// The tools array is fixed per session (design §3.6): settings.json written
 /// between two turns, a registry whose tool changed, and a resume all send the same bytes; the
 /// changed tool is refused, not run under its new definition. A new session gets the new array.
 #[tokio::test(flavor = "current_thread")]
@@ -2353,7 +2353,7 @@ impl Extension for Ponies {
     }
 }
 
-/// extensions.md P2: an unapproved unit brings nothing; an approved one comes in through the
+/// An unapproved unit brings nothing; an approved one comes in through the
 /// role's `"*"` deferred, even though it declares itself direct; turned off, the next session
 /// has none of it while the running one keeps its array; a role without `"*"` never has it.
 #[tokio::test(flavor = "current_thread")]
@@ -2450,7 +2450,7 @@ impl Extension for Declared {
     }
 }
 
-/// extensions.md P3: a unit approved while the Host runs reaches the sessions opened after it,
+/// A unit approved while the Host runs reaches the sessions opened after it,
 /// with no restart; a session opened before keeps its generation.
 #[tokio::test(flavor = "current_thread")]
 async fn an_approved_unit_reaches_new_sessions_only_without_a_restart() {

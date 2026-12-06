@@ -649,7 +649,7 @@ mod tests {
         );
         g.restore(&wt, &stopped()).expect("restore");
         assert!(g.check(&wt).is_empty());
-        // H1: repoint `.git` at a victim directory full of files.
+        // Repoint `.git` at a victim directory full of files.
         let victim = d.path().join("victim");
         w(&victim.join("hooks/precious"), "keep");
         w(&victim.join("config"), "keep");

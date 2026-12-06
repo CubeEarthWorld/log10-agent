@@ -4,7 +4,7 @@
 
 use crate::util::{Args, run};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
 
@@ -52,7 +52,7 @@ fn peak(_: &Child) -> Option<u64> {
 }
 
 /// Runs `bin args` and returns its peak memory (largest value seen).
-pub fn measure(bin: &PathBuf, args: &[String], timeout: Duration) -> Result<u64, String> {
+pub fn measure(bin: &Path, args: &[String], timeout: Duration) -> Result<u64, String> {
     let mut best: Option<u64> = None;
     let mut c = Command::new(bin);
     c.args(args);
@@ -155,7 +155,7 @@ mod tests {
         } else {
             ("sh", vec!["-c".into(), "echo hi; sleep 0.2".into()])
         };
-        let b = measure(&bin.into(), &args, Duration::from_secs(20)).unwrap();
+        let b = measure(Path::new(bin), &args, Duration::from_secs(20)).unwrap();
         assert!(b > 100_000 && b < 500_000_000, "{b}");
     }
 }

@@ -1,4 +1,4 @@
-//! The log10 GUI screen (ui.md §5, workplan G2-G5). Written in Dioxus, compiled to wasm32 and run
+//! The log10 GUI screen (ui.md §5). Written in Dioxus, compiled to wasm32 and run
 //! inside the shell's webview (or a plain browser). It draws the Host's five topics from snapshots
 //! and deltas and computes no Host state. The shell uses only `msg` (feature `view` off).
 pub mod msg;

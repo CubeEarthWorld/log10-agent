@@ -112,7 +112,6 @@ pub enum Entry {
 }
 
 impl Entry {
-    /// Returns the inner `Admin` payload when this entry is `Entry::Admin`.
     pub fn admin(&self) -> Option<&Admin> {
         match self {
             Self::Admin(a) => Some(a),

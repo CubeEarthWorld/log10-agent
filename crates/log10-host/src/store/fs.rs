@@ -407,10 +407,7 @@ impl Store for FsStore {
 
     async fn read(&self, session: &SessionId, from: Seq) -> Result<Vec<Entry>, Error> {
         let path = self.path(session, "jsonl")?;
-        let existing = {
-            let w = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-            w.get(&session.0).cloned()
-        };
+        let existing = self.existing(session);
         // An append of ours never interleaves with this read.
         let _guard = match existing.as_ref() {
             Some(slot) => Some(slot.lock().await),
@@ -521,42 +518,6 @@ impl Store for FsStore {
         } else {
             Err(corrupt(format!("blob {h} does not match its hash")))
         }
-    }
-}
-
-#[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    reason = "tests"
-)]
-mod tmp_measure {
-    use super::*;
-    use crate::testutil::{said, tmp};
-    use log10_proto::SessionId;
-
-    fn sid() -> SessionId {
-        SessionId("s1".into())
-    }
-
-    /// Speed report: per-append latency without the per-entry fsync (one `sync` per turn now).
-    #[tokio::test(flavor = "current_thread")]
-    async fn append_latency_report() {
-        let d = tmp("measure");
-        let store = FsStore::open(&d).unwrap();
-        let n = 300;
-        let t0 = std::time::Instant::now();
-        for i in 0..n {
-            store.append(&sid(), &said(&format!("m{i}"))).await.unwrap();
-        }
-        let per = t0.elapsed().as_micros() as f64 / n as f64;
-        println!("append per-entry: {per:.0}us");
-        store.sync(&sid()).await.unwrap();
-        // The synced journal reads back complete after a drop of the writer.
-        drop(store);
-        let store = FsStore::open(&d).unwrap();
-        assert_eq!(store.read(&sid(), Seq(0)).await.unwrap().len(), n);
     }
 }
 

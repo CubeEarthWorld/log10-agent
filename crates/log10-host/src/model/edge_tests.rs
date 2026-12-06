@@ -92,8 +92,6 @@ fn tc(index: Option<u64>, id: &str, name: &str, args: &str) -> Value {
     delta(json!({"tool_calls": [t]}))
 }
 
-// ---- framing ----
-
 #[test]
 fn a_last_frame_without_a_trailing_newline_still_counts() {
     // Proxies that close the connection right after the last byte.
@@ -175,8 +173,6 @@ fn a_json_error_body_with_status_200_is_classified_not_a_cut_stream() {
         Err(ModelError::Retryable(_))
     ));
 }
-
-// ---- Chat Completions ----
 
 #[test]
 fn chat_usage_in_a_separate_final_chunk_is_counted() {
@@ -374,8 +370,6 @@ fn chat_mid_stream_error_object_is_classified() {
     ));
 }
 
-// ---- Anthropic ----
-
 #[test]
 fn anthropic_output_cut_at_the_context_window_is_a_cut() {
     let a = anth(&[
@@ -456,8 +450,6 @@ fn anthropic_ping_and_unknown_events_are_ignored_and_a_late_error_is_raised() {
     ));
 }
 
-// ---- Responses ----
-
 #[test]
 fn responses_reasoning_only_and_incomplete_answers() {
     let r = "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}}\n\n\
@@ -478,8 +470,6 @@ fn responses_failed_event_carries_the_provider_error() {
         Err(ModelError::Retryable(_))
     ));
 }
-
-// ---- HTTP status classification ----
 
 #[test]
 fn transient_gateway_statuses_are_retried() {
@@ -529,8 +519,6 @@ fn retry_after_with_an_http_date_waits_until_then() {
         );
     }
 }
-
-// ---- encoder: what a logged answer becomes on the next request ----
 
 fn settings() -> Settings {
     Settings {

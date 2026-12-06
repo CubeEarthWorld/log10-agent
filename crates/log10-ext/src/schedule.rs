@@ -292,11 +292,7 @@ impl<S: Store + 'static, M: Model + 'static> Schedules<S, M> {
         for e in &entries {
             match e {
                 Entry::Said { labels, .. } => {
-                    for l in &labels.0 {
-                        if !acc_labels.0.contains(l) {
-                            acc_labels.0.insert(l.clone());
-                        }
-                    }
+                    acc_labels.0.extend(labels.0.iter().cloned());
                 }
                 Entry::Turn { calls: cs, .. } => {
                     for c in cs.iter().filter(|c| c.tool == "schedule") {
@@ -329,11 +325,7 @@ impl<S: Store + 'static, M: Model + 'static> Schedules<S, M> {
                             Err(_) => {}
                         }
                     }
-                    for l in &labels.0 {
-                        if !acc_labels.0.contains(l) {
-                            acc_labels.0.insert(l.clone());
-                        }
-                    }
+                    acc_labels.0.extend(labels.0.iter().cloned());
                 }
                 _ => {}
             }

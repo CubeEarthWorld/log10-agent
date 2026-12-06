@@ -1,4 +1,4 @@
-//! `desktop` (design §3.12, workplan X3): one tool,
+//! `desktop` (design §3.12): one tool,
 //! `desktop {do: apps|see|click|type|key|scroll|shot, app, ...}`, and the helper process port
 //! (`log10 --role desktop`, outside the cell).
 //!
@@ -62,11 +62,11 @@ pub fn is_read_only_app(exe_or_name: &str) -> bool {
         .next()
         .unwrap_or(exe_or_name)
         .to_ascii_lowercase();
-    READ_ONLY_EXES.iter().any(|r| *r == base)
+    READ_ONLY_EXES.contains(&base.as_str())
 }
 
 pub fn is_blocked_key(combo: &str) -> bool {
-    let mut parts: Vec<String> = combo
+    let parts: Vec<String> = combo
         .split('+')
         .map(|p| match p.trim().to_ascii_lowercase().as_str() {
             "control" => "ctrl".to_owned(),
@@ -82,8 +82,6 @@ pub fn is_blocked_key(combo: &str) -> bool {
     {
         return true;
     }
-    parts.sort_unstable();
-    parts.dedup();
     let has = |k: &str| parts.iter().any(|p| p == k);
     (has("alt") && (has("tab") || has("f4")))
         || (has("ctrl") && has("alt") && has("del"))
@@ -213,16 +211,12 @@ impl Tool for DesktopTool {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("desktop");
-        if is_control(op) {
-            return vec![Touch {
-                target: Target(format!("host:desktop/{app}")),
-                class: Class::Commit,
-            }];
-        }
-        vec![Touch {
-            target: Target(format!("ui:{app}")),
-            class: Class::Read,
-        }]
+        let (target, class) = if is_control(op) {
+            (Target(format!("host:desktop/{app}")), Class::Commit)
+        } else {
+            (Target(format!("ui:{app}")), Class::Read)
+        };
+        vec![Touch { target, class }]
     }
 
     fn run<'a>(
@@ -232,28 +226,23 @@ impl Tool for DesktopTool {
         _cx: Cx<'a>,
     ) -> LocalBoxFuture<'a, Output> {
         Box::pin(async move {
-            if let Err(e) = check_policy(&args) {
-                return Output {
-                    labels: Labels::of(&[PRIVATE, EXTERNAL]),
-                    ..Output::error(e)
-                };
-            }
-            match self.helper.call(&args).await {
-                Ok(res) => {
-                    let text = res
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| res.to_string());
-                    Output {
-                        labels: Labels::of(&[PRIVATE, EXTERNAL]),
-                        ..Output::ok(text)
+            let out = match check_policy(&args) {
+                Err(e) => Output::error(e),
+                Ok(()) => match self.helper.call(&args).await {
+                    Ok(res) => {
+                        let text = res
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| res.to_string());
+                        Output::ok(text)
                     }
-                }
-                Err(e) => Output {
-                    labels: Labels::of(&[PRIVATE, EXTERNAL]),
-                    ..Output::error(e)
+                    Err(e) => Output::error(e),
                 },
+            };
+            Output {
+                labels: Labels::of(&[PRIVATE, EXTERNAL]),
+                ..out
             }
         })
     }

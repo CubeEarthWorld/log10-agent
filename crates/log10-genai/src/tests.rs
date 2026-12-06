@@ -484,7 +484,7 @@ mod local {
         assert!(entries.iter().any(|e| e.embed) && entries.iter().any(|e| !e.embed));
     }
 
-    /// P12's acceptance on real weights: in the read-only cell, over the pipe, the embedding model
+    /// Real weights in the read-only cell: over the pipe, the embedding model
     /// answers with the row's prefixes (query and document differ), cut and normalised, and the
     /// chat model streams an answer. Needs LOG10_MODELS_TEST (after the download) and
     /// LOG10_LOCAL_EXE.

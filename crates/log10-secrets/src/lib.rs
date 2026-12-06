@@ -1,5 +1,5 @@
 //! log10's default `Secrets` (extensions.md §5.1): the OS credential store through
-//! `keyring-core`, and the one-time move of `home/keys/<id>` into it (`migrate`, E5).
+//! `keyring-core`, and the one-time move of `home/keys/<id>` into it (`migrate`).
 //!
 //! Which store, in order: the OS store (Windows Credential Manager, checked to write `Local`;
 //! macOS Keychain; Linux Secret Service, `Tier::Kept` because it cannot show that it keeps keys
@@ -368,7 +368,7 @@ fn open_os(namespace: &str) -> Opened {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+#[allow(clippy::unwrap_used, reason = "tests")]
 pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;

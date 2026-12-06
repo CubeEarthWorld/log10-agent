@@ -21,6 +21,7 @@ use log10_kernel::key::Subject;
 use log10_proto::{Callers, Class, EXTERNAL, Exposure, Json, Labels, Target, ToolSpec, Touch};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 /// The most of a page that is read at all; the Host's one shaping function then cuts what the
@@ -249,7 +250,7 @@ impl Tool for WebTool {
             {
                 Err(e) => fail(e),
                 Ok(r) => Output {
-                    labels: external.clone(),
+                    labels: external,
                     ..report(&r, &url)
                 },
             }
@@ -406,12 +407,12 @@ fn html_text(h: &str, base: Option<&url::Url>) -> String {
                 .is_some_and(|c| c.is_ascii_alphabetic() || b"/!?".contains(c));
         if tag_start {
             let rest = lower.get(i..).unwrap_or_default();
-            let skip = ["script", "style"]
+            let skip = [("<script", "</script"), ("<style", "</style")]
                 .iter()
-                .find(|t| rest.starts_with(&format!("<{t}")));
+                .find(|(open, _)| rest.starts_with(open));
             let end = match skip {
-                Some(t) => rest
-                    .find(&format!("</{t}"))
+                Some((_, close)) => rest
+                    .find(close)
                     .and_then(|j| rest.get(j..)?.find('>').map(|k| j + k)),
                 None => rest.find('>'),
             };
@@ -425,7 +426,7 @@ fn html_text(h: &str, base: Option<&url::Url>) -> String {
                     } else if rest.starts_with("</a")
                         && let Some(u) = link.take()
                     {
-                        out.push_str(&format!(" ({u})"));
+                        write!(&mut out, " ({u})").ok();
                     }
                     i += e + 1;
                     out.push(' ');

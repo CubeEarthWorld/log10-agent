@@ -545,13 +545,10 @@ pub(crate) fn parse_reply_val(v: &mut Value) -> Option<(u64, Output)> {
     let Value::String(model) = v.get_mut("model")?.take() else {
         return None;
     };
-    let display = match v.get_mut("display") {
-        None => None,
-        Some(d) => match d.take() {
-            Value::Null => None,
-            Value::String(s) => Some(s),
-            _ => return None,
-        },
+    let display = match v.get_mut("display").map(Value::take) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s),
+        Some(_) => return None,
     };
     let exit = match v.get("exit") {
         None | Some(Value::Null) => None,
@@ -695,7 +692,7 @@ mod tests {
         assert!(c.is_broken());
     }
 
-    /// M7: an executor that swallows the cancel cannot hang the call: it fails and the client is broken.
+    /// An executor that swallows the cancel cannot hang the call: it fails and the client is broken.
     #[tokio::test]
     async fn a_silent_executor_cannot_hang_a_cancelled_call() {
         let (host_end, cell_end) = tokio::io::duplex(1 << 12);
@@ -718,7 +715,7 @@ mod tests {
         assert!(c.is_broken());
     }
 
-    /// M8: a dropped `run` future cancels the call in the executor, leaves no waiter behind, and
+    /// A dropped `run` future cancels the call in the executor, leaves no waiter behind, and
     /// its late reply is not a protocol violation.
     #[tokio::test]
     async fn dropping_a_call_cancels_it_and_keeps_the_client_healthy() {
@@ -753,7 +750,7 @@ mod tests {
         assert!(!c.is_broken());
     }
 
-    /// L7: a duplicate id in flight and too many calls are answered with errors, not run.
+    /// A duplicate id in flight and too many calls are answered with errors, not run.
     #[tokio::test]
     async fn serve_rejects_duplicate_ids_and_bounds_in_flight_calls() {
         let (_d, t) = tools();

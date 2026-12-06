@@ -33,6 +33,7 @@ use log10_proto::{
 use serde_json::Value;
 use std::cell::{Cell as Flag, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 use tokio::sync::{broadcast, oneshot, watch};
@@ -379,6 +380,17 @@ async fn non_cooperative_extension_calls_stop_and_time_out() {
     )
     .await;
     assert_eq!(fast.model, "done");
+}
+
+pub(super) struct AuthCall<'a> {
+    pub(super) paths: &'a [String],
+    pub(super) name: &'a str,
+    pub(super) touch: &'a Touch,
+    pub(super) args: &'a Value,
+    pub(super) args_json: &'a Json,
+    pub(super) labels: &'a Labels,
+    pub(super) by: Option<&'a Operator>,
+    pub(super) may_ask: bool,
 }
 
 struct Busy<'a>(&'a Flag<bool>);
@@ -1541,10 +1553,7 @@ impl<S: Store, M: Model> Host<S, M> {
         let entries = self.store.read(id, log10_proto::Seq(0)).await?;
         let c = session::config(entries.get(..at).unwrap_or(&entries))
             .ok_or_else(|| Error::NotFound("config".into()))?;
-        let bytes = blake3::Hash::from_hex(&c.digest)
-            .map_err(|_| Error::Corrupt("config digest".into()))?;
-        let body = self.store.get_blob(&Blob(*bytes.as_bytes())).await?;
-        Ok(serde_json::from_slice(&body)?)
+        self.pinned(&c.digest).await
     }
 
     pub fn is_live(&self, id: &SessionId) -> bool {
@@ -1600,12 +1609,7 @@ impl<S: Store, M: Model> Host<S, M> {
         let n = live.entries.borrow().len();
         if usize::try_from(seq.0).ok() == Some(n) {
             if let Entry::Said { labels, .. } | Entry::Result { labels, .. } = &e {
-                let mut cached = live.labels.borrow_mut();
-                for l in &labels.0 {
-                    if !cached.0.contains(l) {
-                        cached.0.insert(l.clone());
-                    }
-                }
+                live.labels.borrow_mut().0.extend(labels.0.iter().cloned());
             }
             live.header.borrow_mut().apply(&e);
             live.entries.borrow_mut().push(e);
@@ -1648,10 +1652,7 @@ impl<S: Store, M: Model> Host<S, M> {
         }
         self.denials.borrow_mut().remove(id);
         let end = self.turn(id, input).await;
-        let end = match self.check_git(id).await {
-            Ok(()) => end,
-            Err(e) => Err(e),
-        };
+        let end = self.check_git(id).await.and(end);
         self.after_turn(id, &end).await;
         end
     }
@@ -2359,10 +2360,12 @@ impl<S: Store, M: Model> Host<S, M> {
                     let (sent, left): (Vec<_>, Vec<_>) =
                         files.into_iter().partition(|(m, _)| accepted(&accepts, m));
                     for (m, b) in &left {
-                        out.model.push_str(&format!(
+                        write!(
+                            &mut out.model,
                             "\n[a {m} of {} bytes is not shown to you: the model does not read {m}]",
                             b.len()
-                        ));
+                        )
+                        .ok();
                     }
                     if !sent.is_empty() {
                         shown.push((c.id.clone(), out.labels.clone(), sent));
@@ -2429,16 +2432,18 @@ impl<S: Store, M: Model> Host<S, M> {
         let labels = live.labels();
         for t in touches {
             match self
-                .authorize_with(
+                .authorize(
                     live,
-                    &tool.spec().paths,
-                    name,
-                    t,
-                    args,
-                    None,
-                    true,
-                    &args_json,
-                    &labels,
+                    AuthCall {
+                        paths: &tool.spec().paths,
+                        name,
+                        touch: t,
+                        args,
+                        args_json: &args_json,
+                        labels: &labels,
+                        by: None,
+                        may_ask: true,
+                    },
                 )
                 .await
             {
@@ -2500,10 +2505,12 @@ impl<S: Store, M: Model> Host<S, M> {
                 })
                 .collect();
             // The audit trail: what the command called is in no other entry of the log.
-            out.model.push_str(&format!(
+            write!(
+                &mut out.model,
                 "\n[tools called from the command: {}]",
                 list.join(", ")
-            ));
+            )
+            .ok();
         }
         // Pure inside-cell non-command calls cannot trigger outside egress, so they must not steal
         // a concurrent call's relayed rule digests or EXTERNAL label.
@@ -2552,9 +2559,9 @@ impl<S: Store, M: Model> Host<S, M> {
                         live.cell.answer(k, e, true);
                         continue;
                     }
-                    let mut loaded = loaded.clone();
+                    let loaded = loaded.clone();
                     busy.push(async move {
-                        let o = self.nested_call(live, &tool, args, &mut loaded).await;
+                        let o = self.nested_call(live, &tool, args, loaded).await;
                         (k, tool, o)
                     });
                 }
@@ -2575,14 +2582,13 @@ impl<S: Store, M: Model> Host<S, M> {
         live: &Live,
         name: &str,
         args: Value,
-        loaded: &mut [String],
+        mut loaded: Vec<String>,
     ) -> Output {
         let c = Call {
             id: CallId(String::new()),
             tool: name.to_owned(),
             args: Json(args.to_string()),
         };
-        let mut loaded = loaded.to_vec();
         let (tool, name, args, touches) = match self.prepare(&c, live, &mut loaded) {
             Prep::Done(o) => return o,
             Prep::Run {
@@ -2611,16 +2617,18 @@ impl<S: Store, M: Model> Host<S, M> {
         let labels = live.labels();
         for t in &touches {
             match self
-                .authorize_with(
+                .authorize(
                     live,
-                    &tool.spec().paths,
-                    &name,
-                    t,
-                    &args,
-                    None,
-                    false,
-                    &args_json,
-                    &labels,
+                    AuthCall {
+                        paths: &tool.spec().paths,
+                        name: &name,
+                        touch: t,
+                        args: &args,
+                        args_json: &args_json,
+                        labels: &labels,
+                        by: None,
+                        may_ask: false,
+                    },
                 )
                 .await
             {
@@ -2679,8 +2687,11 @@ impl<S: Store, M: Model> Host<S, M> {
         }
         if !out.attachments.is_empty() {
             let n = out.attachments.len();
-            out.model
-                .push_str(&format!("\n[{n} attachment(s) not passed to the command]"));
+            write!(
+                &mut out.model,
+                "\n[{n} attachment(s) not passed to the command]"
+            )
+            .ok();
         }
         out
     }
@@ -2753,15 +2764,21 @@ impl<S: Store, M: Model> Host<S, M> {
             class: log10_proto::Class::Read,
         };
         let args = serde_json::json!({"host": host, "port": port});
+        let args_json = Json(args.to_string());
+        let labels = live.labels();
         let (g, used) = self
             .authorize(
                 &live,
-                &[],
-                crate::egress::RELAY,
-                &touch,
-                &args,
-                &Json(args.to_string()),
-                &live.labels(),
+                AuthCall {
+                    paths: &[],
+                    name: crate::egress::RELAY,
+                    touch: &touch,
+                    args: &args,
+                    args_json: &args_json,
+                    labels: &labels,
+                    by: None,
+                    may_ask: true,
+                },
             )
             .await?;
         live.relayed
@@ -2783,17 +2800,21 @@ impl<S: Store, M: Model> Host<S, M> {
     ) -> Result<Grant, String> {
         let live = self.get(id).map_err(|e| e.to_string())?;
         let may_ask = live.in_nested.get() == 0;
+        let args_json = Json(args.to_string());
+        let labels = live.labels();
         let (g, used) = self
-            .authorize_with(
+            .authorize(
                 &live,
-                &[],
-                tool,
-                touch,
-                args,
-                None,
-                may_ask,
-                &Json(args.to_string()),
-                &live.labels(),
+                AuthCall {
+                    paths: &[],
+                    name: tool,
+                    touch,
+                    args,
+                    args_json: &args_json,
+                    labels: &labels,
+                    by: None,
+                    may_ask,
+                },
             )
             .await?;
         live.relayed
@@ -2850,69 +2871,29 @@ impl<S: Store, M: Model> Host<S, M> {
         if undone.is_ok() {
             *live.git.borrow_mut() = log10_cell::snapshot(&live.workspace);
         }
-        let note = Entry::Said {
-            speaker: Speaker::System {
-                from: "host".into(),
-            },
-            parts: vec![Part::Text(text)],
-            labels: Labels::default(),
-        };
-        self.push(&live, note).await
+        self.say_host(&live, &text).await
     }
 
     /// The gate (§3.5): `decide` over the session's rules, labels and mandate; a Grant when it
-    /// allows, the approver when it asks, a reason when it refuses. `paths` are the argument
-    /// fields that hold cell paths.
-    #[allow(clippy::too_many_arguments, reason = "the gate's one extra switch")]
+    /// allows, the approver when it asks, a reason when it refuses. `req.paths` are the argument
+    /// fields that hold cell paths; `req.by` is the Operator who made the call themselves
+    /// (`/name`); with `req.may_ask` false a touch that would need a confirmation is refused
+    /// instead (no card is made).
     async fn authorize(
         &self,
         live: &Live,
-        paths: &[String],
-        name: &str,
-        touch: &Touch,
-        args: &Value,
-        args_json: &Json,
-        labels: &Labels,
+        req: AuthCall<'_>,
     ) -> Result<(Grant, Vec<String>), String> {
-        self.authorize_with(
-            live, paths, name, touch, args, None, true, args_json, labels,
-        )
-        .await
-    }
-
-    /// The gate; `by` is the Operator who made the call themselves (`/name`): a confirmation is
-    /// then answered by them, except for a commit, which is still asked.
-    #[allow(clippy::too_many_arguments, reason = "the gate's one extra switch")]
-    async fn authorize_by(
-        &self,
-        live: &Live,
-        paths: &[String],
-        name: &str,
-        touch: &Touch,
-        args: &Value,
-        by: Option<&Operator>,
-        args_json: &Json,
-        labels: &Labels,
-    ) -> Result<(Grant, Vec<String>), String> {
-        self.authorize_with(live, paths, name, touch, args, by, true, args_json, labels)
-            .await
-    }
-
-    /// [`Host::authorize_by`]; with `may_ask` false a touch that would need a confirmation is
-    /// refused instead (no card is made).
-    #[allow(clippy::too_many_arguments, reason = "the gate's one extra switch")]
-    async fn authorize_with(
-        &self,
-        live: &Live,
-        paths: &[String],
-        name: &str,
-        touch: &Touch,
-        args: &Value,
-        by: Option<&Operator>,
-        may_ask: bool,
-        args_json: &Json,
-        labels: &Labels,
-    ) -> Result<(Grant, Vec<String>), String> {
+        let AuthCall {
+            paths,
+            name,
+            touch,
+            args,
+            args_json,
+            labels,
+            by,
+            may_ask,
+        } = req;
         let subject = Subject::new(name, touch, args_json, paths, live.cell.root());
         // A child asks its root's approver under its own mandate; the run's answers are the
         // root's (§3.5: approvals never go up the owner chain).

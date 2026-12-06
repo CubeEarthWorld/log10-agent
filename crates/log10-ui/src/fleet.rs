@@ -50,7 +50,7 @@ pub(crate) fn stages(run: &Run, waiting: &[SessionId], per_row: usize) -> Vec<St
     }
     by.into_iter()
         .map(|(phase, mut dots)| {
-            dots.sort_by_key(|(d, t)| (*d, t.name.clone()));
+            dots.sort_by(|(d1, t1), (d2, t2)| d1.cmp(d2).then_with(|| t1.name.cmp(&t2.name)));
             let count = |k: Dot| dots.iter().filter(|(d, _)| *d == k).count();
             let mut s = Stage {
                 phase,

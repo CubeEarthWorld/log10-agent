@@ -1,4 +1,4 @@
-//! E6: one log10 asks another over loopback A2A.
+//! One log10 asks another over loopback A2A.
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 use super::*;

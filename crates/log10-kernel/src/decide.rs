@@ -2,7 +2,7 @@
 //! Total and monotone: more labels, tightening rules or a stricter mode never loosen a verdict.
 
 use crate::key::{Subject, canonical_pattern, covers, host_forms};
-use crate::log::canonical;
+use crate::log::canonical_digest;
 use crate::seal::AnswerRule;
 use log10_proto::{
     Class, Cond, Domain, JsonType, Labels, Mandate, Mode, Op, PRIVATE, Pattern, Permit, Restricted,
@@ -135,14 +135,7 @@ pub fn strictness(m: Mode) -> u8 {
 }
 
 pub fn digest(r: &Rule) -> String {
-    let mut h = blake3::Hasher::new();
-    if serde_json::to_value(r).is_ok_and(|v| canonical(&v, &mut h).is_ok()) {
-        h.finalize().to_hex().to_string()
-    } else {
-        blake3::hash(format!("{r:?}").as_bytes())
-            .to_hex()
-            .to_string()
-    }
+    canonical_digest(r)
 }
 
 fn name_matches(p: &Pattern, s: &str) -> bool {
@@ -548,6 +541,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::labels::labels as fold_labels;
     use crate::mandate::tests::mandate;
+    use Decision::{Allow, Ask, AskHuman, Deny};
     use log10_proto::{Entry, Json, Label, Part, Speaker};
     use proptest::prelude::*;
 
@@ -609,8 +603,6 @@ pub(crate) mod tests {
     fn ext() -> Labels {
         Labels::of(&["external"])
     }
-
-    use Decision::{Allow, Ask, AskHuman, Deny};
 
     /// The canonical-name memo is keyed by pattern text, so editing a rule set between two
     /// decisions is always seen.

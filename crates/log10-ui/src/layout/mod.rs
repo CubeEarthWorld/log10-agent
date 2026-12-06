@@ -1,10 +1,10 @@
-//! Layout engine (ui.md §5, ported unchanged from the v1 GUI). Pure data and functions: no Dioxus,
+//! Layout engine (ui.md §5). Pure data and functions: no Dioxus,
 //! no clock. `PaneId` is the depth-first index of a pane in the current tree and is valid only
 //! until the next operation; persisted ids are `ContribId` strings, never registry positions.
 #![allow(
     dead_code,
     unused_imports,
-    reason = "ported layout API; tab drag-and-dock is wired in G3"
+    reason = "layout engine API; tab drag-and-dock is not yet wired"
 )]
 use serde::Serialize;
 use std::rc::Rc;

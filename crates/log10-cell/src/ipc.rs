@@ -16,7 +16,7 @@ pub struct PeerInfo {
 #[cfg(windows)]
 pub(crate) use win::token_user;
 #[cfg(windows)]
-pub use win::{peer_process, pipe_server, pipe_server_with_descriptor};
+pub use win::{peer_process, pipe_server};
 
 #[cfg(unix)]
 pub use unix::{peer_process, unix_listener};
@@ -140,7 +140,7 @@ mod win {
     ///
     /// # Safety
     /// `descriptor` must point to a valid `SECURITY_DESCRIPTOR` that outlives this call.
-    pub unsafe fn pipe_server_with_descriptor(
+    unsafe fn pipe_server_with_descriptor(
         name: &str,
         descriptor: *mut c_void,
         first: bool,

@@ -774,7 +774,9 @@ fn Models() -> Element {
                         let is_local = default_env.is_empty();
                         let configured = existing.is_some();
                         let is_enabled = existing.as_ref().is_some_and(|x| x.enabled);
-                        let cur_url = existing.as_ref().map(|x| x.base_url.clone()).unwrap_or_else(|| (*default_url).to_owned());
+                        let cur_url = existing
+                            .as_ref()
+                            .map_or_else(|| (*default_url).to_owned(), |x| x.base_url.clone());
                         let id_s = (*id).to_owned();
                         rsx! {
                             li { key: "{id}", class: "setting",
@@ -877,7 +879,9 @@ fn Models() -> Element {
                                                         format: (*fmt).to_owned(),
                                                         base_url: e.value().trim().to_owned(),
                                                         api_key_env: (*default_env).to_owned(),
-                                                        key: existing.as_ref().map(|x| x.key.clone()).unwrap_or_default(),
+                                                        key: existing
+                                        .as_ref()
+                                        .map_or_else(String::new, |x| x.key.clone()),
                                                         enabled: true,
                                                     });
                                                 }

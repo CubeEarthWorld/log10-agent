@@ -1,4 +1,4 @@
-//! C4 acceptance: the in-cell relay (started by `exec::serve_stdio` from `LOG10_PROXY_PIPE`)
+//! Integration test: the in-cell relay (started by `exec::serve_stdio` from `LOG10_PROXY_PIPE`)
 //! carries `cargo fetch` and `git ls-remote` through the host's async egress pipe, from a
 //! real AppContainer, and that the cell's memory cap is enforced and reported. Run with
 //! LOG10_CELL_IT=1; needs network and the Rust toolchain.
@@ -46,16 +46,15 @@ impl Drop for Cleanup {
     }
 }
 
-/// Minimal host egress for the test: one CONNECT per pipe connection, no rules (C3 owns
-/// the real proxy). Reads the head, dials the target, then copies both ways.
+/// Minimal host egress for the test: one CONNECT per pipe connection, no rules.
+/// Reads the head, dials the target, then copies both ways.
 async fn proxy(mut server: NamedPipeServer, session: String) {
     loop {
         if server.connect().await.is_err() {
             return;
         }
-        let next = match egress_pipe(&session, false) {
-            Ok(n) => n,
-            Err(_) => return,
+        let Ok(next) = egress_pipe(&session, false) else {
+            return;
         };
         let mut c = std::mem::replace(&mut server, next);
         tokio::spawn(async move {

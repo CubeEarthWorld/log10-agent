@@ -242,7 +242,7 @@ impl<S: Store, M: Model> Host<S, M> {
     }
 
     /// Why `live` may not go on: its mandate's tokens are spent (a root has no limit). Cost is
-    /// shown (the `Stats` topic), never a limit (owner, 2026-11-24).
+    /// shown (the `Stats` topic), never a limit.
     pub(super) fn over_budget(&self, live: &Live) -> Result<Option<String>, Error> {
         let b = self.mandate_of(live)?.budget;
         let h = live.header.borrow();
@@ -380,7 +380,7 @@ impl<S: Store, M: Model> Host<S, M> {
     /// logged again. Nothing else can be written this way (an answer would be authority).
     pub async fn note_task(&self, id: &SessionId, a: Admin) -> Result<(), Error> {
         let live = self.get(id)?;
-        match &a {
+        let spawn = match &a {
             Admin::Spawn {
                 session, mandate, ..
             } => {
@@ -393,17 +393,14 @@ impl<S: Store, M: Model> Host<S, M> {
                 if spawned(&live, session).is_some() {
                     return Ok(());
                 }
+                Some(session.clone())
             }
-            Admin::End { .. } => {}
+            Admin::End { .. } => None,
             _ => {
                 return Err(Error::Refused(
                     "only a task and its end can be noted".into(),
                 ));
             }
-        }
-        let spawn = match &a {
-            Admin::Spawn { session, .. } => Some(session.clone()),
-            _ => None,
         };
         self.push(&live, Entry::Admin(Box::new(a))).await?;
         match spawn {

@@ -8,7 +8,13 @@ fn ps(t: &crate::Tools) -> bool {
     t.shell.name() == "powershell"
 }
 
-// ---- read ----
+fn tmp_count(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir)
+        .expect("rd")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("l10tmp"))
+        .count()
+}
 
 #[tokio::test]
 async fn read_strips_crlf_and_counts_a_last_line_without_newline() {
@@ -121,8 +127,6 @@ async fn absolute_path_with_other_case_is_inside_the_workspace() {
     assert_eq!(o, "hi");
 }
 
-// ---- edit ----
-
 async fn edit1(t: &crate::Tools, path: &str, old: &str, new: &str) -> crate::Output {
     call(
         t,
@@ -204,12 +208,7 @@ async fn edit_and_write_refuse_a_read_only_file() {
     let o = call(&t, "write", json!({"path": "ro.txt", "content": "lost"})).await;
     assert!(o.model.contains("read-only"), "{}", o.model);
     assert_eq!(fs::read_to_string(&f).expect("r"), "keep\n");
-    let left: Vec<_> = fs::read_dir(d.path())
-        .expect("rd")
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().contains("l10tmp"))
-        .collect();
-    assert!(left.is_empty(), "temp file left behind");
+    assert_eq!(tmp_count(d.path()), 0, "temp file left behind");
     let mut p = fs::metadata(&f).expect("m").permissions();
     #[allow(clippy::permissions_set_readonly_false, reason = "test cleanup")]
     p.set_readonly(false);
@@ -264,12 +263,7 @@ async fn edit_succeeds_while_another_program_holds_the_file_open() {
     assert_eq!(o.model, "wrote held.txt (1 bytes)");
     drop(held);
     assert_eq!(fs::read_to_string(&f).expect("r"), "x");
-    let n = fs::read_dir(d.path())
-        .expect("rd")
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().contains("l10tmp"))
-        .count();
-    assert_eq!(n, 0, "temp file left behind");
+    assert_eq!(tmp_count(d.path()), 0, "temp file left behind");
 }
 
 /// The executor sends each result as one JSONL line the host accepts (at most `MAX_LINE`); an
@@ -302,8 +296,6 @@ async fn edit_of_a_big_file_keeps_the_reply_under_the_line_cap() {
     assert!(crate::exec::reply(2, &huge).len() <= crate::exec::MAX_LINE);
 }
 
-// ---- write ----
-
 #[tokio::test]
 async fn write_onto_a_directory_fails_and_leaves_no_temp() {
     let (d, t) = tools();
@@ -311,12 +303,7 @@ async fn write_onto_a_directory_fails_and_leaves_no_temp() {
     let o = call(&t, "write", json!({"path": "sub", "content": "x"})).await;
     assert!(o.model.starts_with("error:"), "{}", o.model);
     assert!(d.path().join("sub").is_dir());
-    let n = fs::read_dir(d.path())
-        .expect("rd")
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().contains("l10tmp"))
-        .count();
-    assert_eq!(n, 0);
+    assert_eq!(tmp_count(d.path()), 0);
 }
 
 #[tokio::test]
@@ -335,8 +322,6 @@ async fn write_empty_content_and_unicode_names() {
     let o = call(&t, "write", json!({"path": ".", "content": "x"})).await;
     assert!(o.model.starts_with("error:"), "{}", o.model);
 }
-
-// ---- grep / glob ----
 
 #[tokio::test]
 async fn grep_anchors_work_on_crlf_files() {
@@ -416,8 +401,6 @@ async fn grep_reads_non_utf8_lines_and_skips_utf16() {
     assert!(o.starts_with("l.txt:1:caf"), "{o}");
     assert!(o.contains("[skipped 1 binary"), "{o}");
 }
-
-// ---- bash ----
 
 /// A heredoc of 60 KB is past the Windows command-line limit (32767) and half of Linux's
 /// per-argument limit; the command still runs.
@@ -581,8 +564,6 @@ async fn job_wait_returns_on_cancel() {
     call(&t, "bash", json!({"job": "j1", "stop": true})).await;
 }
 
-// ---- exec protocol ----
-
 async fn serve_lines(input: &str) -> Vec<serde_json::Value> {
     let (_d, t) = tools();
     let (mut w, r) = tokio::io::duplex(1 << 20);
@@ -657,8 +638,6 @@ async fn read_a_huge_file_without_newlines() {
         o.get(o.len() - 40..).unwrap_or("")
     );
 }
-
-// ---- gitguard ----
 
 fn repo(root: &std::path::Path) {
     for (p, s) in [

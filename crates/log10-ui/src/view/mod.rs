@@ -382,11 +382,10 @@ impl Ctx {
     pub fn open_view(self, view: ViewRef) {
         let res = {
             let cur = self.desk.peek();
-            match layout::open(&cur, view_decls(), &view) {
-                Ok(d) => Ok(d),
-                Err(layout::LayoutError::Present) => layout::focus(&cur, &view),
-                Err(e) => Err(e),
-            }
+            layout::open(&cur, view_decls(), &view).or_else(|e| match e {
+                layout::LayoutError::Present => layout::focus(&cur, &view),
+                other => Err(other),
+            })
         };
         match res {
             Ok(d) => self.set_desk(d),

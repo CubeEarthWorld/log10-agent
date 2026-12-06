@@ -774,8 +774,6 @@ impl App {
         }
     }
 
-    // --- host events ---
-
     pub fn on_host(&mut self, ev: Event, now: Instant) {
         match ev {
             Event::Reply { id, result } => self.reply(id, result),
@@ -1086,8 +1084,6 @@ impl App {
         self.dirty.mark(Dirty::Full);
     }
 
-    // --- cards ---
-
     /// The card waiting for this TUI's session; cards of other fronts are answered there.
     pub fn head_card(&self) -> Option<&CardView> {
         self.cards
@@ -1266,8 +1262,6 @@ impl App {
         let parts = vec![Part::Text(msg)];
         self.send(Command::Submit { session, parts }, Req::Other);
     }
-
-    // --- lists ---
 
     /// The word after `/` while the line is a command being typed.
     pub fn slash_query(&self) -> Option<String> {
@@ -1810,8 +1804,6 @@ impl App {
         ));
     }
 
-    // --- attachments ---
-
     /// A paste this large is attached as a text file instead of typed in.
     const PASTE_ATTACH: usize = 4 * 1024;
 
@@ -1825,8 +1817,6 @@ impl App {
         self.attached.push((name, media.into(), data));
         self.dirty.mark(Dirty::Full);
     }
-
-    // --- terminal events ---
 
     pub fn on_term(&mut self, ev: Term, now: Instant) {
         let rev = self.editor.rev;
@@ -2067,27 +2057,29 @@ impl App {
         let Some(p) = &mut self.picker else {
             return;
         };
-        let n = p.shown().len();
+        let (n, selected) = {
+            let shown = p.shown();
+            (shown.len(), shown.get(p.sel).map(|x| x.1.clone()))
+        };
         match k.code {
             KeyCode::Esc => self.picker = None,
             KeyCode::Up => p.sel = p.sel.saturating_sub(1),
             KeyCode::Down => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
             // The list stays open: Enter turns the unit on or off and the list shows it.
             KeyCode::Enter if p.kind == Pick::Ext => {
-                if let Some(v) = p.shown().get(p.sel).map(|x| x.1.clone()) {
+                if let Some(v) = selected {
                     self.pick(Pick::Ext, v);
                 }
             }
             KeyCode::Enter | KeyCode::Tab => {
                 let kind = p.kind;
-                let v = p.shown().get(p.sel).map(|x| x.1.clone());
                 self.picker = None;
-                if let Some(v) = v {
+                if let Some(v) = selected {
                     self.pick(kind, v);
                 }
             }
             KeyCode::Char('x') if p.kind == Pick::Agents => {
-                if let Some(v) = p.shown().get(p.sel).map(|x| x.1.clone())
+                if let Some(v) = selected
                     && !v.is_empty()
                 {
                     self.send(
@@ -2101,7 +2093,7 @@ impl App {
             KeyCode::Char(c @ ('m' | 's' | 'a' | 'd'))
                 if p.kind == Pick::Ext && k.modifiers.contains(KeyModifiers::ALT) =>
             {
-                if let Some(v) = p.shown().get(p.sel).map(|x| x.1.clone()) {
+                if let Some(v) = selected {
                     self.ext_key(c, v);
                 }
             }

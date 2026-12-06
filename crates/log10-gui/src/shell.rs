@@ -548,7 +548,7 @@ impl Shell {
         }
     }
 
-    pub(crate) fn host_event(&mut self, out: Out, now: Instant) {
+    pub(crate) fn host_event(&mut self, out: Out, _now: Instant) {
         match out {
             Out::Link(link) => {
                 if link != Link::Up {
@@ -578,7 +578,7 @@ impl Shell {
             }
             Out::Event(ev) => {
                 let n = &mut self.nonces;
-                let cards = self.gate.observe(&ev, now, &mut || {
+                let cards = self.gate.observe(&ev, &mut || {
                     *n += 1;
                     format!("c{n}")
                 });

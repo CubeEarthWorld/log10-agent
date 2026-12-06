@@ -85,6 +85,13 @@ impl Entry {
 }
 
 impl Tools {
+    fn lock_jobs(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
+        self.procs
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(super) async fn background(&self, cmd: &str) -> Res {
         self.real_inside(&self.spool_dir)?;
         let name = format!(
@@ -132,11 +139,7 @@ impl Tools {
             truncated,
         };
         // Cap check and insert in one critical section; a dropped job's spool file goes with it.
-        let mut jobs = self
-            .procs
-            .jobs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut jobs = self.lock_jobs();
         if jobs.len() >= MAX {
             let Some(i) = jobs.iter_mut().position(|j| j.status() != "running") else {
                 drop(jobs);
@@ -155,11 +158,7 @@ impl Tools {
     }
 
     pub(super) fn job_list(&self) -> String {
-        let mut jobs = self
-            .procs
-            .jobs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut jobs = self.lock_jobs();
         if jobs.is_empty() {
             return "no background jobs".into();
         }
@@ -184,42 +183,27 @@ impl Tools {
         let unknown = || format!("no job `{id}`; bash without arguments lists them");
         if stop {
             let (i, mut e) = {
-                let mut jobs = self
-                    .procs
-                    .jobs
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut jobs = self.lock_jobs();
                 let i = jobs.iter().position(|j| j.id == id).ok_or_else(unknown)?;
                 (i, jobs.remove(i))
             };
             let running = e.status() == "running";
             // The shell can exit while descendants remain in its Windows job.
-            #[cfg(windows)]
             e.guard.kill();
             if running {
-                #[cfg(not(windows))]
-                e.guard.kill();
                 kill_tree(e.pid).await;
                 e.child.start_kill().ok();
                 timeout(Duration::from_secs(5), e.child.wait()).await.ok();
                 e.done = Some("stopped".into());
             }
-            let mut jobs = self
-                .procs
-                .jobs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut jobs = self.lock_jobs();
             let at = i.min(jobs.len());
             jobs.insert(at, e);
         } else if wait_s > 0 {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_s);
             loop {
                 let running = {
-                    let mut jobs = self
-                        .procs
-                        .jobs
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut jobs = self.lock_jobs();
                     let e = jobs.iter_mut().find(|j| j.id == id).ok_or_else(unknown)?;
                     e.status() == "running"
                 };
@@ -233,11 +217,7 @@ impl Tools {
             }
         }
         let (state, file, cut) = {
-            let mut jobs = self
-                .procs
-                .jobs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut jobs = self.lock_jobs();
             let e = jobs.iter_mut().find(|j| j.id == id).ok_or_else(unknown)?;
             (
                 e.status(),
@@ -259,10 +239,7 @@ impl Tools {
             _ => Some(true),
         };
         let note = self
-            .procs
-            .jobs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .lock_jobs()
             .iter()
             .find(|j| j.id == id)
             .and_then(|e| e.guard.memory_note(&self.procs, failed, &b))

@@ -141,19 +141,20 @@ pub(crate) fn t(s: &str) -> String {
 
 /// `t`, then each `{}` replaced by the next argument.
 pub(crate) fn tf(s: &str, args: &[&dyn std::fmt::Display]) -> String {
-    let mut out = String::new();
-    let mut rest = t(s);
+    let template = t(s);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template.as_str();
     for a in args {
         match rest.split_once("{}") {
             Some((head, tail)) => {
                 out.push_str(head);
-                out.push_str(&a.to_string());
-                rest = tail.to_owned();
+                std::fmt::Write::write_fmt(&mut out, format_args!("{a}")).ok();
+                rest = tail;
             }
             None => break,
         }
     }
-    out.push_str(&rest);
+    out.push_str(rest);
     out
 }
 

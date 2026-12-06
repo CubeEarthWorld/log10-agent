@@ -594,13 +594,14 @@ pub(crate) async fn run(
         Some("add") => {
             let a = parse_add(args.get(1..).unwrap_or_default())?;
             // A unit: a folder, a zip, `github:OWNER/NAME[@REF]` or `official:ID`.
-            let source = match &a.bundle {
-                Some(dir) => Some(format!("dir:{}", dir.display())),
-                None if a.command.is_none() && a.url.is_none() && !a.name.is_empty() => {
-                    Some(a.name.clone())
-                }
-                None => None,
-            };
+            let source = a
+                .bundle
+                .as_ref()
+                .map(|dir| format!("dir:{}", dir.display()))
+                .or_else(|| {
+                    (a.command.is_none() && a.url.is_none() && !a.name.is_empty())
+                        .then(|| a.name.clone())
+                });
             if let Some(source) = source {
                 if !(cx.confirm)(&format!(
                     "install {source} as an extension (nothing of it is read until approved)? [y/N] "

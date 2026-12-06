@@ -24,6 +24,33 @@ pub struct Log {
     links: Vec<Link>,
 }
 
+fn write_entries<'a, W: std::io::Write>(
+    entries: impl IntoIterator<Item = (&'a String, &'a serde_json::Value)>,
+    out: &mut W,
+) -> serde_json::Result<()> {
+    for (i, (k, v)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",").map_err(serde_json::Error::io)?;
+        }
+        serde_json::to_writer(&mut *out, k)?;
+        out.write_all(b":").map_err(serde_json::Error::io)?;
+        canonical(v, out)?;
+    }
+    Ok(())
+}
+
+/// blake3 (hex) of the canonical JSON encoding, falling back to `Debug` if encoding fails.
+pub(crate) fn canonical_digest<T: serde::Serialize + std::fmt::Debug>(x: &T) -> String {
+    let mut h = blake3::Hasher::new();
+    if serde_json::to_value(x).is_ok_and(|v| canonical(&v, &mut h).is_ok()) {
+        h.finalize().to_hex().to_string()
+    } else {
+        blake3::hash(format!("{x:?}").as_bytes())
+            .to_hex()
+            .to_string()
+    }
+}
+
 /// Compact JSON with every object's keys sorted here: any crate in the build (genai does) can
 /// turn on serde_json's `preserve_order`, and the hashes must not depend on it.
 pub(crate) fn canonical<W: std::io::Write>(
@@ -44,25 +71,11 @@ pub(crate) fn canonical<W: std::io::Write>(
                 })
             };
             if sorted {
-                for (i, (k, v)) in m.iter().enumerate() {
-                    if i > 0 {
-                        write_byte(out, b',')?;
-                    }
-                    serde_json::to_writer(&mut *out, k)?;
-                    write_byte(out, b':')?;
-                    canonical(v, out)?;
-                }
+                write_entries(m.iter(), out)?;
             } else {
                 let mut pairs: Vec<_> = m.iter().collect();
                 pairs.sort_unstable_by_key(|(k, _)| *k);
-                for (i, (k, v)) in pairs.into_iter().enumerate() {
-                    if i > 0 {
-                        write_byte(out, b',')?;
-                    }
-                    serde_json::to_writer(&mut *out, k)?;
-                    write_byte(out, b':')?;
-                    canonical(v, out)?;
-                }
+                write_entries(pairs, out)?;
             }
             write_byte(out, b'}')?;
         }

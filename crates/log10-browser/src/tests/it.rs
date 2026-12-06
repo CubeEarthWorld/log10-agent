@@ -1,4 +1,4 @@
-//! The real engine (X1): Edge or Chrome in its own cell, through the egress, against a loopback
+//! The real engine: Edge or Chrome in its own cell, through the egress, against a loopback
 //! test site. Mutates ACLs and creates AppContainer profiles; everything is undone at the end.
 //! Run with `LOG10_CELL_IT=1 cargo test -p log10-browser -- --ignored --nocapture`.
 

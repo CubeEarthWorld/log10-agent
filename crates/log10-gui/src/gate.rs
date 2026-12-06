@@ -9,7 +9,6 @@ use log10_proto::{
 };
 use log10_ui::msg::ToPage;
 use std::collections::HashMap;
-use std::time::Instant;
 
 struct Pending {
     request: RequestId,
@@ -33,12 +32,7 @@ pub(crate) struct Gate {
 
 impl Gate {
     /// Follows the Attention topic the shell relays; returns the nonces the page needs now.
-    pub(crate) fn observe(
-        &mut self,
-        ev: &Event,
-        _now: Instant,
-        nonce: &mut dyn FnMut() -> String,
-    ) -> Vec<ToPage> {
+    pub(crate) fn observe(&mut self, ev: &Event, nonce: &mut dyn FnMut() -> String) -> Vec<ToPage> {
         let mut out = Vec::new();
         match ev {
             Event::Snapshot {
@@ -54,15 +48,7 @@ impl Gate {
                             .map(|(k, ..)| (c.request.clone(), k))
                     })
                     .collect();
-                let gone: Vec<_> = self
-                    .by_key
-                    .keys()
-                    .filter(|k| !live.contains(k))
-                    .cloned()
-                    .collect();
-                for k in gone {
-                    self.forget(&k);
-                }
+                self.forget_matching(|k| !live.contains(k));
                 for c in cards {
                     self.offer_card(c, nonce, &mut out);
                 }
@@ -74,27 +60,13 @@ impl Gate {
             } => match change.as_ref() {
                 Change::Card(c) => {
                     let ans = answerable(c);
-                    let gone: Vec<_> = self
-                        .by_key
-                        .keys()
-                        .filter(|(r, i)| *r == c.request && !ans.iter().any(|(k, ..)| k == i))
-                        .cloned()
-                        .collect();
-                    for k in gone {
-                        self.forget(&k);
-                    }
+                    self.forget_matching(|(r, i)| {
+                        *r == c.request && !ans.iter().any(|(k, ..)| k == i)
+                    });
                     self.offer_card(c, nonce, &mut out);
                 }
                 Change::Resolved(r) => {
-                    let gone: Vec<_> = self
-                        .by_key
-                        .keys()
-                        .filter(|(q, _)| q == r)
-                        .cloned()
-                        .collect();
-                    for k in gone {
-                        self.forget(&k);
-                    }
+                    self.forget_matching(|(q, _)| q == r);
                 }
                 _ => {}
             },
@@ -149,6 +121,18 @@ impl Gate {
         if let Some(n) = self.by_key.remove(key) {
             self.by_nonce.remove(&n);
         }
+    }
+
+    fn forget_matching(&mut self, mut pred: impl FnMut(&(RequestId, InstanceKey)) -> bool) {
+        let by_nonce = &mut self.by_nonce;
+        self.by_key.retain(|k, n| {
+            if pred(k) {
+                by_nonce.remove(n);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// What allowing this nonce's instance approves for good, if anything.
@@ -227,7 +211,6 @@ fn answerable(c: &CardView) -> Vec<(InstanceKey, Vec<Scope>, String)> {
 mod tests {
     use super::*;
     use log10_proto::{CardKind, Class, Labels, ScopeKey, Seq, SessionId, Target, Touch};
-    use std::time::Duration;
 
     fn card(details: &str) -> CardView {
         let target = Target("net:a".into());
@@ -286,8 +269,8 @@ mod tests {
 
     #[test]
     fn an_answer_is_used_once() {
-        let (mut g, mut n, t0) = (Gate::default(), counter(), Instant::now());
-        let nonce = nonce_of(&g.observe(&snap(vec![card("GET /")]), t0, &mut n));
+        let (mut g, mut n) = (Gate::default(), counter());
+        let nonce = nonce_of(&g.observe(&snap(vec![card("GET /")]), &mut n));
         assert!(
             g.answer(&nonce, Choice::Allow, Scope::Run).is_err(),
             "scope not offered"
@@ -313,22 +296,21 @@ mod tests {
 
     #[test]
     fn a_changed_card_gets_a_new_nonce_and_a_resolved_one_none() {
-        let (mut g, mut n, t0) = (Gate::default(), counter(), Instant::now());
-        let first = nonce_of(&g.observe(&snap(vec![card("GET /")]), t0, &mut n));
+        let (mut g, mut n) = (Gate::default(), counter());
+        let first = nonce_of(&g.observe(&snap(vec![card("GET /")]), &mut n));
         // The same content again (a resync) keeps the nonce.
-        assert!(g.observe(&snap(vec![card("GET /")]), t0, &mut n).is_empty());
-        let t1 = t0 + Duration::from_secs(2);
-        let second = nonce_of(&g.observe(&delta(Change::Card(card("GET /x"))), t1, &mut n));
+        assert!(g.observe(&snap(vec![card("GET /")]), &mut n).is_empty());
+        let second = nonce_of(&g.observe(&delta(Change::Card(card("GET /x"))), &mut n));
         assert_ne!(first, second);
         assert!(
             g.answer(&first, Choice::Allow, Scope::Once).is_err(),
             "old content"
         );
         assert_eq!(g.all().len(), 1);
-        g.observe(&delta(Change::Resolved(RequestId("r".into()))), t1, &mut n);
+        g.observe(&delta(Change::Resolved(RequestId("r".into()))), &mut n);
         assert!(g.all().is_empty());
-        g.observe(&snap(vec![card("GET /")]), t1, &mut n);
-        g.observe(&snap(vec![]), t1, &mut n);
+        g.observe(&snap(vec![card("GET /")]), &mut n);
+        g.observe(&snap(vec![]), &mut n);
         assert!(g.all().is_empty(), "a card missing from a snapshot is gone");
         // A question card has no instances: one nonce under the empty key dismisses it.
         let mut q = card("-");
@@ -341,7 +323,7 @@ mod tests {
                 multi: false,
             }],
         };
-        let n = nonce_of(&g.observe(&snap(vec![q]), t1, &mut n));
+        let n = nonce_of(&g.observe(&snap(vec![q]), &mut n));
         let cmd = g.answer(&n, Choice::Allow, Scope::Once);
         assert!(matches!(cmd, Ok(Command::Answer { instance, .. }) if instance.0.is_empty()));
     }

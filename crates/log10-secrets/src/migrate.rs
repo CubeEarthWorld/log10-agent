@@ -1,4 +1,4 @@
-//! E5 (extensions.md §11, prototypes/secrets.md §6): moves `home/keys/<id>` into the store.
+//! Moves `home/keys/<id>` into the store (extensions.md §11).
 //! A file is deleted only after its key was written to a store known to survive a reboot
 //! (`Tier::Durable`) and read back equal under every name that uses it, and only if the file did
 //! not change meanwhile. Into a `Tier::Kept` store (Linux Secret Service) the key is moved and
@@ -246,10 +246,7 @@ mod tests {
     use std::time::Duration;
 
     fn home(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("log10-secrets-{name}-{}", std::process::id()));
-        std::fs::remove_dir_all(&d).ok();
-        std::fs::create_dir_all(d.join("keys")).unwrap();
-        d
+        crate::tests::home(name).0
     }
 
     /// Writes connections as an old version did (`format`, and `key` as a key id).
@@ -276,7 +273,7 @@ key = \"{key}\"
     }
 
     fn name(home: &Path, id: &str, url: &str) -> SecretName {
-        let h = log10_host::secrets::HomeId::load(home).unwrap();
+        let h = HomeId::load(home).unwrap();
         SecretName::provider(&h, id, url).unwrap()
     }
 

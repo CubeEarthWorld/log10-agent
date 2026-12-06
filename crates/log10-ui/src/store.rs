@@ -1,7 +1,7 @@
 //! One slot per subscribed topic: the Host's snapshot with its deltas applied in order. This is a
 //! copy of the Host's topic, not a model of its own: nothing here decides anything. A gap in the
 //! delta numbers, or a Lagged notice, makes the slot wait for a fresh snapshot.
-use log10_proto::{Change, Entry, Event, Item, Seq, SessionId, State, Topic, TurnEnd};
+use log10_proto::{Change, Entry, Event, Item, Seq, State, Topic, TurnEnd};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Slot {
@@ -147,21 +147,13 @@ pub fn topic_of(ev: &Event) -> Option<Topic> {
     }
 }
 
-/// The session a topic shows, if it is a per-session topic.
-pub fn session_of(topic: &Topic) -> Option<&SessionId> {
-    match topic {
-        Topic::Session(s) | Topic::Tools(s) | Topic::Stats(s) => Some(s),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::panic, reason = "tests")]
 mod tests {
     use super::*;
     use log10_proto::{
-        CardView, Class, InstanceKey, InstanceView, Labels, RequestId, ScopeKey, Speaker, Target,
-        Touch,
+        CardView, Class, InstanceKey, InstanceView, Labels, RequestId, ScopeKey, SessionId,
+        Speaker, Target, Touch,
     };
 
     fn sid() -> SessionId {

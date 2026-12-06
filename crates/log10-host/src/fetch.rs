@@ -84,31 +84,20 @@ impl HttpFetch {
         })
     }
 
-    /// Redeems the grant for this call and fixes where it may connect.
-    async fn target(&self, grant: Grant, subject: &Subject, url: &str) -> Result<Target, String> {
-        grant
-            .redeem(subject)
-            .map_err(|_| refuse("the grant is for another call"))?;
-        let u = url::Url::parse(url).map_err(|e| refuse(format!("bad url: {e}")))?;
+    async fn resolve_url(
+        &self,
+        u: &url::Url,
+        check_host: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<Target, String> {
         let tls = match u.scheme() {
             "https" => true,
             "http" if self.lax => false,
             s => return Err(refuse(format!("only https is fetched, not {s}"))),
         };
         let host = u.host_str().ok_or_else(|| refuse("the url has no host"))?;
-        // What was approved is this host and no other.
-        let want = canonical_target(&format!("net:{host}"));
-        if want.as_deref() != Some(subject.touch().target.0.as_str()) {
-            return Err(refuse(
-                "the url is not at the host the call was approved for",
-            ));
-        }
+        check_host(host)?;
         let port = u.port_or_known_default().ok_or_else(|| refuse("no port"))?;
-        let lookup_name = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host);
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((lookup_name, port))
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((unbracket(host), port))
             .await
             .map_err(|e| format!("dns: {e}"))?
             .collect();
@@ -125,6 +114,25 @@ impl HttpFetch {
             path,
             addrs,
         })
+    }
+
+    /// Redeems the grant for this call and fixes where it may connect.
+    async fn target(&self, grant: Grant, subject: &Subject, url: &str) -> Result<Target, String> {
+        grant
+            .redeem(subject)
+            .map_err(|_| refuse("the grant is for another call"))?;
+        let u = url::Url::parse(url).map_err(|e| refuse(format!("bad url: {e}")))?;
+        self.resolve_url(&u, |host| {
+            // What was approved is this host and no other.
+            let want = canonical_target(&format!("net:{host}"));
+            if want.as_deref() != Some(subject.touch().target.0.as_str()) {
+                return Err(refuse(
+                    "the url is not at the host the call was approved for",
+                ));
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn once(
@@ -151,11 +159,7 @@ impl HttpFetch {
                 .map_err(|e| format!("connect: {e}"))?;
             if t.tls {
                 let tls = Arc::clone(self.tls_config()?);
-                let sni = t
-                    .host
-                    .strip_prefix('[')
-                    .and_then(|h| h.strip_suffix(']'))
-                    .unwrap_or(&t.host);
+                let sni = unbracket(&t.host);
                 let name = rustls::pki_types::ServerName::try_from(sni.to_owned())
                     .map_err(|_| refuse("invalid host name"))?;
                 let s = TlsConnector::from(tls)
@@ -184,33 +188,14 @@ impl HttpFetch {
     ) -> Result<Vec<u8>, String> {
         let mut u = url::Url::parse(url).map_err(|e| refuse(format!("bad url: {e}")))?;
         for _ in 0..=5 {
-            let tls = match u.scheme() {
-                "https" => true,
-                "http" if self.lax => false,
-                s => return Err(refuse(format!("only https is fetched, not {s}"))),
-            };
-            let host = u.host_str().ok_or_else(|| refuse("the url has no host"))?;
-            if !hosts.contains(&host) {
-                return Err(refuse(format!("{host} is not a host log10 downloads from")));
-            }
-            let port = u.port_or_known_default().ok_or_else(|| refuse("no port"))?;
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|e| format!("dns: {e}"))?
-                .collect();
-            if addrs.is_empty() || (!self.lax && addrs.iter().any(|a| internal(a.ip()))) {
-                return Err(refuse("the host resolves to an internal address"));
-            }
-            let path = match u.query() {
-                Some(q) => format!("{}?{q}", u.path()),
-                None => u.path().to_owned(),
-            };
-            let t = Target {
-                tls,
-                host: host.to_owned(),
-                path,
-                addrs,
-            };
+            let t = self
+                .resolve_url(&u, |host| {
+                    if !hosts.contains(&host) {
+                        return Err(refuse(format!("{host} is not a host log10 downloads from")));
+                    }
+                    Ok(())
+                })
+                .await?;
             // A whole archive may take longer than one page.
             let f = self
                 .once_within(&t, &[], Vec::new(), max, Duration::from_secs(300))
@@ -309,7 +294,13 @@ impl HttpFetch {
     }
 }
 
-/// Where artifact libraries come from (owner's decision, 2026-12-02).
+fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Where artifact libraries come from.
 pub const CDN_HOST: &str = "cdn.jsdelivr.net";
 /// The largest library file (Mermaid is about 5.8 MB).
 pub const LIB_LIMIT: usize = 8 * 1024 * 1024;

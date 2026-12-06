@@ -46,7 +46,7 @@ mod tests {
     }
 
     proptest! {
-        /// Lean 7: labels only grow, compaction included.
+        /// Labels only grow, compaction included.
         #[test]
         fn appending_never_removes_a_label(log in prop::collection::vec(arb_entry(), 0..20), e in arb_entry()) {
             let before = labels(&log);

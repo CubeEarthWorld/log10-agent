@@ -154,9 +154,7 @@ async fn accept_loop<S: Store + 'static, M: Model + 'static>(
 ) -> Result<(), Error> {
     loop {
         pipe.connect().await?;
-        let peer = log10_cell::ipc::peer_process(&pipe)
-            .map(|p| p.same_user)
-            .unwrap_or(false);
+        let peer = log10_cell::ipc::peer_process(&pipe).is_ok_and(|p| p.same_user);
         let connected = pipe;
         // The next instance of the same name takes the following client.
         pipe = log10_cell::ipc::pipe_server(name, PIPE_SDDL, false)?;
@@ -175,9 +173,7 @@ async fn accept_loop<S: Store + 'static, M: Model + 'static>(
 ) -> Result<(), Error> {
     loop {
         let (stream, _) = listener.accept().await?;
-        let peer = log10_cell::ipc::peer_process(&stream)
-            .map(|p| p.same_user)
-            .unwrap_or(false);
+        let peer = log10_cell::ipc::peer_process(&stream).is_ok_and(|p| p.same_user);
         let (h, t) = (Rc::clone(&host), token.to_owned());
         tokio::task::spawn_local(async move {
             connection(stream, h, t, peer).await;
@@ -311,6 +307,7 @@ async fn connection<S: Store + 'static, M: Model + 'static>(
     let mut bus = host.subscribe();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Event>();
     let mut subs = Subs::new();
+    let mut out_buf = Vec::new();
     loop {
         let mut send: Vec<Event> = Vec::new();
         tokio::select! {
@@ -348,22 +345,19 @@ async fn connection<S: Store + 'static, M: Model + 'static>(
                         _ => {}
                     }
                 }
-                Ok(Event::Partial { session, text }) => {
-                    if subs.contains_key(&Topic::Session(session.clone())) {
-                        send.push(Event::Partial { session, text });
+                Ok(ev) => {
+                    let session = match &ev {
+                        Event::Partial { session, .. }
+                        | Event::PartialReset { session }
+                        | Event::Groups { session, .. } => Some(session),
+                        _ => None,
+                    };
+                    if let Some(session) = session
+                        && subs.contains_key(&Topic::Session(session.clone()))
+                    {
+                        send.push(ev);
                     }
                 }
-                Ok(Event::PartialReset { session }) => {
-                    if subs.contains_key(&Topic::Session(session.clone())) {
-                        send.push(Event::PartialReset { session });
-                    }
-                }
-                Ok(Event::Groups { session, calls, groups }) => {
-                    if subs.contains_key(&Topic::Session(session.clone())) {
-                        send.push(Event::Groups { session, calls, groups });
-                    }
-                }
-                Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let topics: Vec<Topic> = subs.keys().cloned().collect();
                     for t in topics {
@@ -374,14 +368,13 @@ async fn connection<S: Store + 'static, M: Model + 'static>(
             },
             Some(ev) = out_rx.recv() => send.push(ev),
         }
-        let mut buf = Vec::new();
         for ev in &send {
-            buf.clear();
-            if serde_json::to_writer(&mut buf, ev).is_err() {
+            out_buf.clear();
+            if serde_json::to_writer(&mut out_buf, ev).is_err() {
                 return;
             }
-            buf.push(b'\n');
-            if rd.get_mut().write_all(&buf).await.is_err() {
+            out_buf.push(b'\n');
+            if rd.get_mut().write_all(&out_buf).await.is_err() {
                 return;
             }
         }
@@ -530,22 +523,9 @@ async fn dispatch<S: Store + 'static, M: Model + 'static>(
             Ok(Vec::new())
         }
         Command::Submit { session, parts } => {
-            let stop = host.cancel_marker(&session)?;
-            let (h, o, tx) = (Rc::clone(host), op.clone(), out.clone());
-            tokio::task::spawn_local(async move {
-                let outcome = if stop.has_changed().unwrap_or(false) && *stop.borrow() {
-                    TurnEnd::Cancelled
-                } else {
-                    match h.run(&session, Some(Input::Operator(&o, parts))).await {
-                        Ok(t) => t,
-                        Err(e) => TurnEnd::Failed {
-                            message: e.to_string(),
-                        },
-                    }
-                };
-                drop(tx.send(Event::TurnDone { session, outcome }));
-            });
-            Ok(Vec::new())
+            spawn_turn(host, op, out, session, |h, o, s| async move {
+                h.run(&s, Some(Input::Operator(&o, parts))).await
+            })
         }
         Command::Cancel { session } => host.cancel(&session).map(|()| Vec::new()),
         Command::Answer {
@@ -563,22 +543,9 @@ async fn dispatch<S: Store + 'static, M: Model + 'static>(
             args,
         } => {
             let args: serde_json::Value = serde_json::from_str(&args.0)?;
-            let stop = host.cancel_marker(&session)?;
-            let (h, o, tx) = (Rc::clone(host), op.clone(), out.clone());
-            tokio::task::spawn_local(async move {
-                let outcome = if stop.has_changed().unwrap_or(false) && *stop.borrow() {
-                    TurnEnd::Cancelled
-                } else {
-                    match h.operator_call(&o, &session, &tool, args).await {
-                        Ok(end) => end,
-                        Err(e) => TurnEnd::Failed {
-                            message: e.to_string(),
-                        },
-                    }
-                };
-                drop(tx.send(Event::TurnDone { session, outcome }));
-            });
-            Ok(Vec::new())
+            spawn_turn(host, op, out, session, |h, o, s| async move {
+                h.operator_call(&o, &s, &tool, args).await
+            })
         }
         Command::Put { data } => {
             if data.len() > PUT_MAX {
@@ -646,8 +613,41 @@ fn watch_os_cell<S: Store + 'static, M: Model + 'static>(
 /// Bytes one `Put` may store.
 pub const PUT_MAX: usize = 4 * 1024 * 1024;
 
+/// Runs a session turn in a local task and sends its `Event::TurnDone` on `out`.
+fn spawn_turn<S, M, F, Fut>(
+    host: &Rc<Host<S, M>>,
+    op: &log10_kernel::seal::Operator,
+    out: &mpsc::UnboundedSender<Event>,
+    session: log10_proto::SessionId,
+    run: F,
+) -> Result<Vec<Event>, Error>
+where
+    S: Store + 'static,
+    M: Model + 'static,
+    F: FnOnce(Rc<Host<S, M>>, log10_kernel::seal::Operator, log10_proto::SessionId) -> Fut
+        + 'static,
+    Fut: std::future::Future<Output = Result<TurnEnd, Error>> + 'static,
+{
+    let stop = host.cancel_marker(&session)?;
+    let (h, o, tx) = (Rc::clone(host), op.clone(), out.clone());
+    tokio::task::spawn_local(async move {
+        let outcome = if stop.has_changed().unwrap_or(false) && *stop.borrow() {
+            TurnEnd::Cancelled
+        } else {
+            match run(h, o, session.clone()).await {
+                Ok(t) => t,
+                Err(e) => TurnEnd::Failed {
+                    message: e.to_string(),
+                },
+            }
+        };
+        drop(tx.send(Event::TurnDone { session, outcome }));
+    });
+    Ok(Vec::new())
+}
+
 /// The cell executor as a child process, in the connecting side's directory with its chosen
-/// environment. The `--role cell-exec` entry is the CLI's (T1).
+/// environment. The `--role cell-exec` entry is the CLI's.
 fn launch_executor(
     workspace: &Path,
     env: &[(String, String)],

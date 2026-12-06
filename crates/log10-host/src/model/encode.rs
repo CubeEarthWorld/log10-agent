@@ -156,26 +156,23 @@ pub(super) fn write_sorted(out: &mut Vec<u8>, v: &Value) {
                     ok
                 })
             };
-            if sorted {
-                for (i, (k, x)) in m.iter().enumerate() {
-                    if i > 0 {
-                        out.push(b',');
+            let write_pairs =
+                |out: &mut Vec<u8>, pairs: &mut dyn Iterator<Item = (&String, &Value)>| {
+                    for (i, (k, x)) in pairs.enumerate() {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        serde_json::to_writer(&mut *out, k).ok();
+                        out.push(b':');
+                        write_sorted(out, x);
                     }
-                    serde_json::to_writer(&mut *out, k).ok();
-                    out.push(b':');
-                    write_sorted(out, x);
-                }
+                };
+            if sorted {
+                write_pairs(out, &mut m.iter());
             } else {
                 let mut pairs: Vec<_> = m.iter().collect();
                 pairs.sort_unstable_by_key(|(k, _)| *k);
-                for (i, (k, x)) in pairs.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    serde_json::to_writer(&mut *out, k).ok();
-                    out.push(b':');
-                    write_sorted(out, x);
-                }
+                write_pairs(out, &mut pairs.into_iter());
             }
             out.push(b'}');
         }
@@ -288,7 +285,7 @@ fn references(req: &Request, body: &str) -> Option<Value> {
     if refs.is_empty() {
         return None;
     }
-    // "no exact match; loaded the nearest name" stays with the references, as text (S4).
+    // "no exact match; loaded the nearest name" stays with the references, as text.
     if let Some(note) = catalog::note_of(body) {
         refs.push(json!({"type": "text", "text": note}));
     }
@@ -512,28 +509,7 @@ fn chat(
         }
         Think::Effort(e) => head.push(("reasoning_effort", json!(e))),
     }
-    if let Some(k) = super::http::session_key(p, settings.session.as_deref()) {
-        head.push(("prompt_cache_key", json!(k)));
-    } else if caps.prompt_cache_key {
-        head.push(("prompt_cache_key", json!(cache_key(req))));
-    }
-    if let Ok(prov) = std::env::var("LOG10_OPENROUTER_PROVIDER")
-        && !prov.trim().is_empty()
-    {
-        head.push((
-            "provider",
-            json!({"order": [prov.trim()], "allow_fallbacks": false}),
-        ));
-    }
-    if has_tools {
-        head.push(("tools", Value::Array(tools)));
-        if caps.parallel_param {
-            head.push(("parallel_tool_calls", json!(true)));
-        }
-        if let Some(c) = choice(p, caps) {
-            head.push(("tool_choice", choice_json(c, Format::Chat)));
-        }
-    }
+    push_openai_common(&mut head, req, settings, p, caps, tools, Format::Chat);
     let mut out = vec![json!({"role": "system", "content": req.system})];
     for m in req.messages.iter().map(view) {
         match m.role {
@@ -566,7 +542,7 @@ fn chat(
                     .filter_map(|x| match x {
                         Part::Call(c) => {
                             let mut tc = json!({"id": c.id, "type": "function",
-                                "function": {"name": c.tool, "arguments": c.args.0.clone()}});
+                                "function": {"name": c.tool, "arguments": c.args.0}});
                             if let Some(ec) = extras.get(&c.id.0)
                                 && let Some(obj) = tc.as_object_mut()
                             {
@@ -647,6 +623,39 @@ fn breakpoints(msgs: &mut [Value], n: usize) {
     }
 }
 
+fn push_openai_common(
+    head: &mut Vec<(&'static str, Value)>,
+    req: &Request,
+    settings: &Settings,
+    p: &Provider,
+    caps: &Caps,
+    tools: Vec<Value>,
+    fmt: Format,
+) {
+    if let Some(k) = super::http::session_key(p, settings.session.as_deref()) {
+        head.push(("prompt_cache_key", json!(k)));
+    } else if caps.prompt_cache_key {
+        head.push(("prompt_cache_key", json!(cache_key(req))));
+    }
+    if let Ok(prov) = std::env::var("LOG10_OPENROUTER_PROVIDER")
+        && !prov.trim().is_empty()
+    {
+        head.push((
+            "provider",
+            json!({"order": [prov.trim()], "allow_fallbacks": false}),
+        ));
+    }
+    if !tools.is_empty() {
+        head.push(("tools", Value::Array(tools)));
+        if caps.parallel_param {
+            head.push(("parallel_tool_calls", json!(true)));
+        }
+        if let Some(c) = choice(p, caps) {
+            head.push(("tool_choice", choice_json(c, fmt)));
+        }
+    }
+}
+
 fn responses(
     req: &Request,
     settings: &Settings,
@@ -662,7 +671,6 @@ fn responses(
                 "description": field(t, "description"), "parameters": schema(t)})
         })
         .collect();
-    let has_tools = !tools.is_empty();
     let mut head = vec![
         ("model", json!(settings.model)),
         ("stream", json!(true)),
@@ -677,28 +685,7 @@ fn responses(
         Think::Off => head.push(("reasoning", json!({"effort": "none"}))),
         Think::Effort(e) => head.push(("reasoning", json!({"effort": e}))),
     }
-    if let Some(k) = super::http::session_key(p, settings.session.as_deref()) {
-        head.push(("prompt_cache_key", json!(k)));
-    } else if caps.prompt_cache_key {
-        head.push(("prompt_cache_key", json!(cache_key(req))));
-    }
-    if let Ok(prov) = std::env::var("LOG10_OPENROUTER_PROVIDER")
-        && !prov.trim().is_empty()
-    {
-        head.push((
-            "provider",
-            json!({"order": [prov.trim()], "allow_fallbacks": false}),
-        ));
-    }
-    if has_tools {
-        head.push(("tools", Value::Array(tools)));
-        if caps.parallel_param {
-            head.push(("parallel_tool_calls", json!(true)));
-        }
-        if let Some(c) = choice(p, caps) {
-            head.push(("tool_choice", choice_json(c, Format::Responses)));
-        }
-    }
+    push_openai_common(&mut head, req, settings, p, caps, tools, Format::Responses);
     let mut out = Vec::new();
     for m in req.messages.iter().map(view) {
         match m.role {
@@ -736,7 +723,7 @@ fn responses(
                 for x in &m.parts {
                     if let Part::Call(c) = x {
                         out.push(json!({"type": "function_call", "call_id": c.id,
-                            "name": c.tool, "arguments": c.args.0.clone()}));
+                            "name": c.tool, "arguments": c.args.0}));
                     }
                 }
             }

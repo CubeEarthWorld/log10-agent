@@ -150,12 +150,12 @@ pub(super) async fn open(
 
 /// `host` is `domain` or a subdomain of it.
 fn on(host: &str, domain: &str) -> bool {
-    host == domain || host.ends_with(&format!(".{domain}"))
+    host == domain || host.strip_suffix(domain).is_some_and(|p| p.ends_with('.'))
 }
 
 /// The header a provider takes a per-conversation id in, by its host: it routes the request to
 /// the replica holding the conversation's prompt cache. OpenCode Go refuses a request without
-/// it; the others document it as optional (docs read 2026-11-18, not every one tried live).
+/// it; the others document it as optional.
 /// Providers that take the id in the request body are `session_key`.
 pub fn session_header(host: &str) -> Option<&'static str> {
     [

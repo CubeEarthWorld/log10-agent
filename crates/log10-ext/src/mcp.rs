@@ -24,6 +24,7 @@
 
 use crate::declared::{UnitHome, one_line};
 use futures_util::future::LocalBoxFuture;
+use log10_host::catalog::matches as glob;
 use log10_host::ext::Approved;
 use log10_host::fetch::{Fetched, HttpFetch, Next};
 use log10_host::tool::{Control, Cx, Extension, Home, Output, Tool};
@@ -146,8 +147,6 @@ struct File {
     #[serde(default)]
     servers: BTreeMap<String, ServerCfg>,
 }
-
-use log10_host::catalog::matches as glob;
 
 impl ServerCfg {
     /// Exposure and pin of one remote tool; later rules win.
@@ -627,94 +626,92 @@ pub async fn load(
     http: Option<Rc<dyn Http>>,
 ) -> Result<Rc<Mcp>, String> {
     let mut servers = Vec::new();
-    {
-        let mut cfgs: Vec<(String, ServerCfg)> = Vec::new();
-        if let Some(text) = home.read(CONFIG) {
-            let f: File = toml::from_str(&text)
-                .map_err(|e| format!("{CONFIG}: invalid ({})", e.message()))?;
-            cfgs.extend(f.servers);
-        }
-        let home_ok = log10_host::ext::mcp_approved(home.as_ref());
-        let ctx =
-            |s: &Server, program: &str| new_ctx(&s.name, &s.cfg, program, &s.hash, None, &platform);
-        // Approved stdio servers to start, by index in `servers`.
-        let mut starting = Vec::new();
-        for (name, cfg) in cfgs {
-            let mut s = Server {
-                name: name.clone(),
-                program: String::new(),
-                hash: String::new(),
-                tools: Vec::new(),
-                state: State::Idle(String::new()),
-                ctx: None,
-                cfg,
-            };
-            let not_approved = || State::Idle("not approved".into());
-            let state: Result<State, String> = if !name_ok(&name) {
-                Err(format!(
-                    "{CONFIG}: server name `{name}` must be [A-Za-z0-9-]"
-                ))
-            } else {
-                match (s.cfg.url.clone(), s.cfg.command.clone()) {
-                    (Some(_), Some(_)) => Err(format!(
-                        "{CONFIG}: server `{name}` has both url and command"
-                    )),
-                    (None, None) => Err(format!("{CONFIG}: server `{name}` has no command or url")),
-                    (Some(url), None) => {
-                        if https(&url) {
-                            s.hash = hash(&name, &s.cfg, &url, "");
-                            s.program = url.clone();
-                            Ok(if http.is_none() {
-                                State::Idle("this build has no network port for it".into())
-                            } else if home_ok.contains(&s.hash) {
-                                s.ctx = Some(ctx(&s, &url));
-                                State::Ready
-                            } else {
-                                not_approved()
-                            })
+    let mut cfgs: Vec<(String, ServerCfg)> = Vec::new();
+    if let Some(text) = home.read(CONFIG) {
+        let f: File =
+            toml::from_str(&text).map_err(|e| format!("{CONFIG}: invalid ({})", e.message()))?;
+        cfgs.extend(f.servers);
+    }
+    let home_ok = log10_host::ext::mcp_approved(home.as_ref());
+    let ctx =
+        |s: &Server, program: &str| new_ctx(&s.name, &s.cfg, program, &s.hash, None, &platform);
+    // Approved stdio servers to start, by index in `servers`.
+    let mut starting = Vec::new();
+    for (name, cfg) in cfgs {
+        let mut s = Server {
+            name: name.clone(),
+            program: String::new(),
+            hash: String::new(),
+            tools: Vec::new(),
+            state: State::Idle(String::new()),
+            ctx: None,
+            cfg,
+        };
+        let not_approved = || State::Idle("not approved".into());
+        let state: Result<State, String> = if !name_ok(&name) {
+            Err(format!(
+                "{CONFIG}: server name `{name}` must be [A-Za-z0-9-]"
+            ))
+        } else {
+            match (s.cfg.url.clone(), s.cfg.command.clone()) {
+                (Some(_), Some(_)) => Err(format!(
+                    "{CONFIG}: server `{name}` has both url and command"
+                )),
+                (None, None) => Err(format!("{CONFIG}: server `{name}` has no command or url")),
+                (Some(url), None) => {
+                    if https(&url) {
+                        s.hash = hash(&name, &s.cfg, &url, "");
+                        s.program = url.clone();
+                        Ok(if http.is_none() {
+                            State::Idle("this build has no network port for it".into())
+                        } else if home_ok.contains(&s.hash) {
+                            s.ctx = Some(ctx(&s, &url));
+                            State::Ready
                         } else {
-                            Err(format!("{CONFIG}: server `{name}` needs an https url"))
+                            not_approved()
+                        })
+                    } else {
+                        Err(format!("{CONFIG}: server `{name}` needs an https url"))
+                    }
+                }
+                (None, Some(cmd)) => Ok(match platform.resolve(&cmd) {
+                    None => State::Idle(format!("`{cmd}` was not found")),
+                    Some((program, ph)) => {
+                        s.hash = hash(&name, &s.cfg, &program, &ph);
+                        s.program = program.clone();
+                        if home_ok.contains(&s.hash) {
+                            starting.push(servers.len());
+                            State::Ready
+                        } else {
+                            not_approved()
                         }
                     }
-                    (None, Some(cmd)) => Ok(match platform.resolve(&cmd) {
-                        None => State::Idle(format!("`{cmd}` was not found")),
-                        Some((program, ph)) => {
-                            s.hash = hash(&name, &s.cfg, &program, &ph);
-                            s.program = program.clone();
-                            if home_ok.contains(&s.hash) {
-                                starting.push(servers.len());
-                                State::Ready
-                            } else {
-                                not_approved()
-                            }
-                        }
-                    }),
-                }
-            };
-            s.state = state?;
-            servers.push(s);
-        }
-        // All at once: a server that is slow to start (up to `LIMIT`) does not delay the others.
-        let started = futures_util::future::join_all(starting.iter().filter_map(|&i| {
-            let s = servers.get(i)?;
-            Some(start(platform.as_ref(), "", &s.program, &s.cfg))
-        }))
-        .await;
-        for (&i, r) in starting.iter().zip(started) {
-            let Some(s) = servers.get_mut(i) else {
-                continue;
-            };
-            s.state = match r {
-                Ok((run, tools)) => {
-                    s.tools = tools;
-                    let c = ctx(s, &s.program);
-                    *c.spare.borrow_mut() = Some(run);
-                    s.ctx = Some(c);
-                    State::Ready
-                }
-                Err(e) => State::Idle(format!("did not start: {e}")),
-            };
-        }
+                }),
+            }
+        };
+        s.state = state?;
+        servers.push(s);
+    }
+    // All at once: a server that is slow to start (up to `LIMIT`) does not delay the others.
+    let started = futures_util::future::join_all(starting.iter().filter_map(|&i| {
+        let s = servers.get(i)?;
+        Some(start(platform.as_ref(), "", &s.program, &s.cfg))
+    }))
+    .await;
+    for (&i, r) in starting.iter().zip(started) {
+        let Some(s) = servers.get_mut(i) else {
+            continue;
+        };
+        s.state = match r {
+            Ok((run, tools)) => {
+                s.tools = tools;
+                let c = ctx(s, &s.program);
+                *c.spare.borrow_mut() = Some(run);
+                s.ctx = Some(c);
+                State::Ready
+            }
+            Err(e) => State::Idle(format!("did not start: {e}")),
+        };
     }
     Ok(Rc::new(Mcp {
         servers,
@@ -1027,12 +1024,10 @@ struct McpTool {
 }
 
 fn waited(run: &Running) -> String {
-    {
-        if run.bad.load(Ordering::Relaxed) {
-            "error: the server sent invalid JSON-RPC".into()
-        } else {
-            format!("error: timed out after {}s", LIMIT.as_secs())
-        }
+    if run.bad.load(Ordering::Relaxed) {
+        "error: the server sent invalid JSON-RPC".into()
+    } else {
+        format!("error: timed out after {}s", LIMIT.as_secs())
     }
 }
 
@@ -1111,8 +1106,6 @@ impl Tool for McpTool {
     }
 }
 
-// ---- Servers listed at their first call ----
-//
 // A server at an https url is reached through the Host's egress, one granted call at a time:
 // a call is one `net:<host>` Read through the gate, whose grant covers the handshake and the
 // request that follow it (`initialize`, `notifications/initialized`, then the call itself).
@@ -1436,7 +1429,7 @@ fn render(kind: HttpKind, tool: &str, r: &Value) -> Output {
             let tools = r
                 .get("tools")
                 .and_then(Value::as_array)
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
             Output::ok(
                 tools
@@ -1464,7 +1457,7 @@ fn render(kind: HttpKind, tool: &str, r: &Value) -> Output {
             let parts = r
                 .get("content")
                 .and_then(Value::as_array)
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
             let mut body: Vec<String> = parts
                 .iter()
@@ -1873,14 +1866,11 @@ mod tests {
         assert!(get.spec().retryable);
         assert_eq!(secret.exposure(), Exposure::Hidden);
         // The same names after an edit of the config are another hash: the old approval is void.
-        let mut cfg = CFG.to_owned();
-        cfg.push_str("[servers.fake.x]\n");
         let edited = CFG.replace("A fake server", "Edited");
         home.0.borrow_mut().insert(CONFIG.into(), edited);
         let again = load(home.clone(), p.clone(), None).await.unwrap();
         assert_eq!(p.spawned.get(), 1, "a changed config was not started");
         assert_eq!(again.tools().len(), 1);
-        let _ = cfg;
         home.0.borrow_mut().insert(CONFIG.into(), CFG.into());
         // One server per root session: a child shares its root's, another root gets its own,
         // and what one root told it never comes back out to the other. Each call's labels are the
@@ -2214,7 +2204,7 @@ mod tests {
 
     const UNIT_CFG: &str = "[servers.u]\ncommand = \"u\"\n";
 
-    /// M1: an approved unit that is turned off starts no server; none starts before a call.
+    /// An approved unit that is turned off starts no server; none starts before a call.
     #[tokio::test(flavor = "current_thread")]
     async fn a_unit_server_starts_only_on_a_call() {
         let p = scripted_platform(Mode::Slow(0));
@@ -2230,7 +2220,7 @@ mod tests {
         std::fs::remove_dir_all(&home).ok();
     }
 
-    /// M2: a unit approved after log10 started has its server in the next generation, and a
+    /// A unit approved after log10 started has its server in the next generation, and a
     /// removed unit's server stops at once.
     #[tokio::test(flavor = "current_thread")]
     async fn a_generation_adds_a_units_server_and_a_removal_stops_it() {
@@ -2264,7 +2254,7 @@ mod tests {
         std::fs::remove_dir_all(&home).ok();
     }
 
-    /// M3: a unit's relative command is its own file, never one found from the process's
+    /// A unit's relative command is its own file, never one found from the process's
     /// directory or outside the unit.
     #[test]
     fn a_units_relative_command_is_inside_the_unit() {
@@ -2281,7 +2271,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// M4: a crashed server of a unit whose files changed since approval is not started again,
+    /// A crashed server of a unit whose files changed since approval is not started again,
     /// and the version is recorded as changed.
     #[tokio::test(flavor = "current_thread")]
     async fn a_changed_unit_is_not_restarted() {

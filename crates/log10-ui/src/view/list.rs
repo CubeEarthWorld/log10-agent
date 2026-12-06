@@ -1,5 +1,5 @@
 //! A virtual list of fixed-height rows: only the rows in view (plus a margin) exist in the DOM
-//! (ui.md §5 "軽さ"; G0 measured 1,000 rows under a 20 rows/s stream). Row positions are style
+//! (ui.md §5 "軽さ"). Row positions are style
 //! properties, not a `style` attribute, so the page's CSP needs no 'unsafe-inline'.
 use dioxus::prelude::*;
 

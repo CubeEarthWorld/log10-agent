@@ -79,7 +79,7 @@ pub fn run(o: &Exec, seal: &'static Seal, out: &mut impl Write) -> Result<i32, S
 use log10_host::cell::{Launch, launch_os};
 
 /// The addresses the egress refuses. A debug build lets `LOG10_EGRESS_TEST_LOOPBACK=1` reach
-/// loopback, for the M1 end-to-end test's local server; release builds always refuse it.
+/// loopback, for the end-to-end test's local server; release builds always refuse it.
 #[cfg(windows)]
 fn refused() -> fn(std::net::IpAddr) -> bool {
     if cfg!(debug_assertions) && std::env::var("LOG10_EGRESS_TEST_LOOPBACK").as_deref() == Ok("1") {
@@ -657,12 +657,7 @@ async fn dump(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    reason = "tests"
-)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
     use super::*;
     use futures_util::future::LocalBoxFuture;

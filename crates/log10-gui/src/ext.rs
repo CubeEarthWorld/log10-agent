@@ -119,11 +119,13 @@ fn card(home: &Path, r: &ExtRow, hash: &str) -> Result<String, String> {
     let (m, files) = ext::version(home, &r.id, hash)?;
     let brings = ext::brings(&files);
     let dir = log10_host::tool::FsHome(home.join(ext::version_dir(&r.id, hash)));
+    use std::fmt::Write as _;
     let mut runs = String::new();
     for (name, program, _) in
         log10_ext::mcp::unit_servers(&dir, Some(&dir.0), None, &Default::default())?
     {
-        runs.push_str(&format!(
+        write!(
+            &mut runs,
             "\nMCP サーバー {}: {}{}",
             ext::clean(&name, 60),
             ext::clean(&program, 300),
@@ -132,7 +134,8 @@ fn card(home: &Path, r: &ExtRow, hash: &str) -> Result<String, String> {
             } else {
                 ""
             }
-        ));
+        )
+        .ok();
     }
     Ok(format!(
         "拡張「{}」{} を承認しますか？\n\nハッシュ: {hash}{}\n出どころ: {}\n持ち込むもの: {}{runs}\n\n承認すると、その文章・道具・役が新しいセッションで使われます。",

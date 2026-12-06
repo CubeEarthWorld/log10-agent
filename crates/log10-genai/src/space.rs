@@ -109,7 +109,7 @@ mod tests {
         }
     }
 
-    /// P8's acceptance: every field of the space changes the digest; the URL's path does not.
+    /// Every field of the space changes the digest; the URL's path does not.
     #[test]
     fn every_field_changes_the_digest() {
         let base = space().digest();

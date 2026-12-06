@@ -1,4 +1,4 @@
-//! Windows cell launch (design §3.4, C4).
+//! Windows cell launch (design §3.4).
 //!
 //! Trust is per folder and one-time ([`trust`]): the folder's capability SID (derived from
 //! the path hash) gets Modify on the tree, attribute-read on the user-owned ancestors, a
@@ -46,7 +46,7 @@ pub use trust::{
     trusted_folders,
 };
 
-use acl::wide;
+use acl::{check, wide};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, File};
@@ -269,9 +269,10 @@ fn check_session(s: &str) -> io::Result<()> {
     let ok = (1..=40).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    match ok {
-        true => Ok(()),
-        false => Err(io::Error::other(format!("bad session id {s:?}"))),
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("bad session id {s:?}")))
     }
 }
 
@@ -309,9 +310,10 @@ impl CellSpec {
 
 /// The capability SID if `install` recorded any grant.
 fn toolchain_capability(home: &Path) -> io::Result<Option<Sid>> {
-    match acl::read_manifest(&acl::install_manifest(home))?.is_empty() {
-        true => Ok(None),
-        false => capability_sid(TOOLCHAIN_CAPABILITY).map(Some),
+    if acl::read_manifest(&acl::install_manifest(home))?.is_empty() {
+        Ok(None)
+    } else {
+        capability_sid(TOOLCHAIN_CAPABILITY).map(Some)
     }
 }
 
@@ -326,9 +328,10 @@ pub fn enter(spec: &CellSpec) -> io::Result<(Child, CellReport)> {
             "workspace is not a directory (or is a link)",
         ));
     }
-    let trusted = match spec.read_only {
-        true => is_trusted_read(&spec.home, ws)?,
-        false => is_trusted(&spec.home, ws)?,
+    let trusted = if spec.read_only {
+        is_trusted_read(&spec.home, ws)?
+    } else {
+        is_trusted(&spec.home, ws)?
     };
     if !trusted {
         return Err(io::Error::other(format!(
@@ -336,7 +339,7 @@ pub fn enter(spec: &CellSpec) -> io::Result<(Child, CellReport)> {
             ws.display()
         )));
     }
-    // PATH folders closed to the cell but copyable are replaced by their copies (S9).
+    // PATH folders closed to the cell but copyable are replaced by their copies.
     let mut spec = spec.clone();
     let mut toolchains = Vec::new();
     if let Some((_, path)) = spec
@@ -437,9 +440,10 @@ fn cell_env(
         ("APPDATA", own("APPDATA")),
         ("LOCALAPPDATA", own("LOCALAPPDATA")),
     ];
-    let vars: Vec<(&str, PathBuf)> = match spec.read_only {
-        true => read_only.into(),
-        false => in_workspace.into(),
+    let vars: Vec<(&str, PathBuf)> = if spec.read_only {
+        read_only.into()
+    } else {
+        in_workspace.into()
     };
     for (k, v) in vars {
         put(k.as_ref(), v.into());
@@ -450,9 +454,10 @@ fn cell_env(
     let ceiling = spec.workspace.parent().unwrap_or(&spec.workspace);
     put("GIT_CEILING_DIRECTORIES".as_ref(), ceiling.into());
     put("GIT_CONFIG_NOSYSTEM".as_ref(), "1".into());
-    match spec.proxy {
-        true => put(PROXY_ENV.as_ref(), pipe_name(&spec.session).into()),
-        false => drop(env.remove(PROXY_ENV)),
+    if spec.proxy {
+        put(PROXY_ENV.as_ref(), pipe_name(&spec.session).into());
+    } else {
+        env.remove(PROXY_ENV);
     }
     Ok(env.into_values().collect())
 }
@@ -522,17 +527,11 @@ fn quote(a: &str) -> String {
 }
 
 fn owned(h: HANDLE) -> io::Result<OwnedHandle> {
-    match h.is_null() || h == INVALID_HANDLE_VALUE {
-        true => Err(io::Error::last_os_error()),
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        Err(io::Error::last_os_error())
+    } else {
         // SAFETY: `h` is a fresh handle that nothing else owns.
-        false => Ok(unsafe { OwnedHandle::from_raw_handle(h) }),
-    }
-}
-
-fn check(ok: i32) -> io::Result<()> {
-    match ok {
-        0 => Err(io::Error::last_os_error()),
-        _ => Ok(()),
+        Ok(unsafe { OwnedHandle::from_raw_handle(h) })
     }
 }
 

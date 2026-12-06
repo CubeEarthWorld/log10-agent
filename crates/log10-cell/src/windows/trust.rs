@@ -1,4 +1,4 @@
-//! Per-folder trust (design §3.4, C4): the one-time ACL work, recorded so `doctor` can
+//! Per-folder trust (design §3.4): the one-time ACL work, recorded so `doctor` can
 //! revoke exactly what was added. Sessions do no ACL walk: `enter` only re-counts the
 //! secret-looking files and hides any new ones.
 
@@ -52,13 +52,12 @@ pub fn trust(home: &Path, folder: &Path) -> io::Result<TrustReport> {
     let m = trust_manifest(home, folder);
     let have = read_manifest(&m)?;
     let ws = Entry::new(Scope::Tree, &sid, folder.into());
-    let granted = match have.contains(&ws) {
-        true => None, // already trusted: no walk
-        false => {
-            let t = Instant::now();
-            grant(&m, &ws, &cap, MODIFY, GRANT_ACCESS)?;
-            Some(t.elapsed())
-        }
+    let granted = if have.contains(&ws) {
+        None // already trusted: no walk
+    } else {
+        let t = Instant::now();
+        grant(&m, &ws, &cap, MODIFY, GRANT_ACCESS)?;
+        Some(t.elapsed())
     };
     let mut ancestors = Vec::new();
     for a in folder.ancestors().skip(1).filter(|d| d.parent().is_some()) {

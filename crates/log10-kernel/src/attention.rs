@@ -78,7 +78,7 @@ struct Instance {
 }
 
 impl Instance {
-    fn new(mut p: Pending) -> Self {
+    fn new(p: Pending) -> Self {
         let mut i = Self {
             details: Vec::new(),
             used: 0,
@@ -87,7 +87,7 @@ impl Instance {
             subject: p.subject,
             verdict: p.verdict,
         };
-        i.add_detail(std::mem::take(&mut p.detail));
+        i.add_detail(p.detail);
         i
     }
 
@@ -261,7 +261,7 @@ impl Attention {
     }
 
     /// Spends the answer on one instance: grants go to that instance's waiters only, and a scoped
-    /// answer adds a rule for exactly the card's scope key under the card's labels (Lean 11).
+    /// answer adds a rule for exactly the card's scope key under the card's labels.
     pub fn answer(&mut self, a: Answer) -> Result<Resolved, AnswerError> {
         let (ci, ii) = self
             .cards
@@ -569,7 +569,7 @@ mod tests {
     }
 
     proptest! {
-        /// Lean 11: an answer gives grants only for its own instance key and a rule only for its
+        /// An answer gives grants only for its own instance key and a rule only for its
         /// own scope key; every other request keeps waiting.
         #[test]
         fn an_answer_reaches_only_its_instance(

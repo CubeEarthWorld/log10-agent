@@ -2,35 +2,20 @@
 use dioxus::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "ported v1 icon set shared across views")]
 pub(crate) enum IconName {
     Close,
     Send,
     Stop,
-    Steer,
     Settings,
     Folder,
     Plus,
-    Menu,
-    Fit,
-    ZoomIn,
-    ZoomOut,
-    Eye,
     Check,
-    Question,
-    Pencil,
-    Archive,
-    Restore,
-    Trash,
-    More,
     Lock,
-    Slash,
     ChevronDown,
     PanelLeft,
     Search,
     Terminal,
     Sparkles,
-    Paperclip,
 }
 
 impl IconName {
@@ -39,30 +24,16 @@ impl IconName {
             Self::Close => "close",
             Self::Send => "send",
             Self::Stop => "stop",
-            Self::Steer => "steer",
             Self::Settings => "settings",
             Self::Folder => "folder",
             Self::Plus => "plus",
-            Self::Menu => "menu",
-            Self::Fit => "fit",
-            Self::ZoomIn => "zoom-in",
-            Self::ZoomOut => "zoom-out",
-            Self::Eye => "eye",
             Self::Check => "check",
-            Self::Question => "question",
-            Self::Pencil => "pencil",
-            Self::Archive => "archive",
-            Self::Restore => "restore",
-            Self::Trash => "trash",
-            Self::More => "more",
             Self::Lock => "lock",
-            Self::Slash => "slash",
             Self::ChevronDown => "chevron-down",
             Self::PanelLeft => "panel-left",
             Self::Search => "search",
             Self::Terminal => "terminal",
             Self::Sparkles => "sparkles",
-            Self::Paperclip => "paperclip",
         }
     }
 }
@@ -72,32 +43,13 @@ fn shape(name: IconName) -> &'static str {
         IconName::Close => "M6 6l12 12M18 6L6 18",
         IconName::Send => "M4 12l16-8-6 16-3-7-7-1z",
         IconName::Stop => "M7 7h10v10H7z",
-        IconName::Steer => "M5 12h11M12 6l6 6-6 6",
         IconName::Settings => {
             "M12 9a3 3 0 100 6 3 3 0 000-6zM4 12h2M18 12h2M12 4v2M12 18v2M6.3 6.3l1.4 1.4M16.3 16.3l1.4 1.4M6.3 17.7l1.4-1.4M16.3 7.7l1.4-1.4"
         }
         IconName::Folder => "M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z",
         IconName::Plus => "M12 5v14M5 12h14",
-        IconName::Menu => "M5 7h14M5 12h14M5 17h14",
-        IconName::Fit => "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
-        IconName::ZoomIn => {
-            "M10.5 4a6.5 6.5 0 100 13 6.5 6.5 0 000-13zM15.5 15.5L20 20M8 10.5h5M10.5 8v5"
-        }
-        IconName::ZoomOut => "M10.5 4a6.5 6.5 0 100 13 6.5 6.5 0 000-13zM15.5 15.5L20 20M8 10.5h5",
-        IconName::Eye => {
-            "M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12zM12 9a3 3 0 100 6 3 3 0 000-6z"
-        }
         IconName::Check => "M5 12.5l4.5 4.5L19 7",
-        IconName::Question => {
-            "M12 3a9 9 0 100 18 9 9 0 000-18zM9.5 9.5a2.5 2.5 0 115 0c0 1.5-2.5 2-2.5 3.5M12 17h.01"
-        }
-        IconName::Pencil => "M4 20l1-4L16 5l3 3L8 19zM14 7l3 3",
-        IconName::Archive => "M4 5h16v4H4zM5 9v10h14V9M10 13h4",
-        IconName::Restore => "M4 12a8 8 0 108-8M4 4v5h5",
-        IconName::Trash => "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M10 11v6M14 11v6",
-        IconName::More => "M6 12h.01M12 12h.01M18 12h.01",
         IconName::Lock => "M7 11V7a5 5 0 0110 0v4M5 11h14v10H5zM12 15v3",
-        IconName::Slash => "M15.5 4L8.5 20",
         IconName::ChevronDown => "M6 9l6 6 6-6",
         IconName::PanelLeft => {
             "M4 5a2 2 0 012-2h12a2 2 0 012 2v14a2 2 0 01-2 2H6a2 2 0 01-2-2V5zM9 3v18"
@@ -106,9 +58,6 @@ fn shape(name: IconName) -> &'static str {
         IconName::Terminal => "M4 17l6-5-6-5M12 19h8",
         IconName::Sparkles => {
             "M12 3l1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8L12 3zM19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"
-        }
-        IconName::Paperclip => {
-            "M21.44 11.05l-8.49 8.49a5.5 5.5 0 01-7.78-7.78l9.19-9.19a3.5 3.5 0 014.95 4.95l-8.49 8.48a1.5 1.5 0 01-2.12-2.12l7.78-7.78"
         }
     }
 }
@@ -127,7 +76,6 @@ pub(crate) fn Icon(name: IconName) -> Element {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[allow(dead_code, reason = "Lumen Blocks button variants")]
 pub(crate) enum ButtonVariant {
     #[default]
     Secondary,
@@ -136,19 +84,9 @@ pub(crate) enum ButtonVariant {
     Destructive,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[allow(dead_code, reason = "Lumen Blocks button sizes")]
-pub(crate) enum ButtonSize {
-    #[default]
-    Md,
-    Sm,
-}
-
 #[component]
-#[allow(dead_code, reason = "shared Lumen Blocks Button component")]
 pub(crate) fn Button(
     #[props(default)] variant: ButtonVariant,
-    #[props(default)] size: ButtonSize,
     #[props(default)] disabled: bool,
     #[props(default)] busy: bool,
     #[props(default)] title: Option<String>,
@@ -168,10 +106,6 @@ pub(crate) fn Button(
         ButtonVariant::Ghost => "ghost",
         ButtonVariant::Destructive => "destructive",
     };
-    let size_attr = match size {
-        ButtonSize::Md => "md",
-        ButtonSize::Sm => "sm",
-    };
     let cls = if class.is_empty() {
         "btn".to_owned()
     } else {
@@ -184,7 +118,7 @@ pub(crate) fn Button(
             "data-slot": "button",
             "data-variant": variant_attr,
             "data-kind": kind,
-            "data-size": size_attr,
+            "data-size": "md",
             aria_busy: busy.then_some("true"),
             title: title.as_deref(),
             disabled: disabled || busy,
@@ -223,7 +157,6 @@ pub(crate) fn IconButton(
 }
 
 #[component]
-#[allow(dead_code, reason = "shared Lumen Blocks Input component")]
 pub(crate) fn Input(
     value: String,
     aria_label: String,
@@ -280,10 +213,6 @@ pub(crate) fn Input(
 }
 
 #[component]
-#[allow(
-    dead_code,
-    reason = "shared custom Select component (reliable in WebView2 and browsers)"
-)]
 pub(crate) fn Select(
     aria_label: String,
     value: String,
@@ -345,7 +274,6 @@ pub(crate) fn Select(
 }
 
 #[component]
-#[allow(dead_code, reason = "shared Lumen Blocks Switch component")]
 pub(crate) fn Switch(
     checked: bool,
     aria_label: String,
@@ -367,18 +295,15 @@ pub(crate) fn Switch(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[allow(dead_code, reason = "Lumen Blocks badge tones")]
 pub(crate) enum BadgeTone {
     #[default]
     Neutral,
     Accent,
     Warn,
     Ok,
-    Done,
 }
 
 #[component]
-#[allow(dead_code, reason = "shared Lumen Blocks Badge component")]
 pub(crate) fn Badge(
     #[props(default)] tone: BadgeTone,
     #[props(default)] class: &'static str,
@@ -389,7 +314,6 @@ pub(crate) fn Badge(
         BadgeTone::Accent => Some("accent"),
         BadgeTone::Warn => Some("warn"),
         BadgeTone::Ok => Some("ok"),
-        BadgeTone::Done => Some("done"),
     };
     let cls = if class.is_empty() {
         "badge".to_owned()
@@ -407,7 +331,6 @@ pub(crate) fn Badge(
 }
 
 #[component]
-#[allow(dead_code, reason = "shared Lumen Blocks Tabs container")]
 pub(crate) fn Tabs(
     #[props(default = "segmented-tabs")] class: &'static str,
     #[props(default)] vertical: bool,
@@ -425,7 +348,6 @@ pub(crate) fn Tabs(
 }
 
 #[component]
-#[allow(dead_code, reason = "shared Lumen Blocks TabTrigger")]
 pub(crate) fn TabTrigger(
     selected: bool,
     #[props(default = "segmented-tab")] class: &'static str,
@@ -446,7 +368,6 @@ pub(crate) fn TabTrigger(
 }
 
 #[component]
-#[allow(dead_code, reason = "shared Lumen Blocks Popover overlay")]
 pub(crate) fn Popover(
     #[props(default = "composer-picker")] panel_class: &'static str,
     #[props(default = "dialog")] role: &'static str,
@@ -493,7 +414,6 @@ pub(crate) fn Popover(
 }
 
 #[component]
-#[allow(dead_code, reason = "shared Lumen Blocks Card container")]
 pub(crate) fn Card(#[props(default = "card")] class: &'static str, children: Element) -> Element {
     rsx! {
         div { class: "{class}", "data-slot": "card", {children} }
@@ -501,7 +421,6 @@ pub(crate) fn Card(#[props(default = "card")] class: &'static str, children: Ele
 }
 
 #[component]
-#[allow(dead_code, reason = "shared Lumen Blocks Collapsible")]
 pub(crate) fn Collapsible(
     title: String,
     #[props(default = "more")] class: &'static str,

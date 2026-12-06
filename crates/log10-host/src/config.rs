@@ -79,7 +79,7 @@ pub fn save(home: &Path, cfg: &FileConfig) -> Result<(), String> {
     std::fs::rename(&tmp, home.join("config.json")).map_err(fail)
 }
 
-/// Every (key id, secret name) a connection reads its key under. The E5 migration moves
+/// Every (key id, secret name) a connection reads its key under. Migration moves
 /// `home/keys/<id>` to each name of its id: each `providers.toml` connection with a stored key
 /// (its id is its name), and `config.json`'s `key` with its URL. Unusable URLs are skipped.
 pub fn key_refs(home: &Path) -> Result<Vec<(String, SecretName)>, String> {
@@ -96,7 +96,7 @@ pub fn key_refs(home: &Path) -> Result<Vec<(String, SecretName)>, String> {
         }
     }
     let file = load(home)?;
-    if let Some(k) = &file.key {
+    if let Some(k) = file.key {
         // The same choice as `log10`'s provider_in: env, then the file, then the kind's default.
         let kind_default = match file.provider.as_deref() {
             Some("anthropic") => "https://api.anthropic.com/v1",
@@ -105,9 +105,9 @@ pub fn key_refs(home: &Path) -> Result<Vec<(String, SecretName)>, String> {
         let url = std::env::var("LOG10_BASE_URL")
             .ok()
             .filter(|v| !v.is_empty())
-            .or(file.base_url.clone())
+            .or(file.base_url)
             .unwrap_or_else(|| kind_default.into());
-        add(k, &url);
+        add(&k, &url);
     }
     out.sort();
     out.dedup();
@@ -322,7 +322,7 @@ pub fn convert_legacy(home: &Path) -> Result<Vec<(String, String, String)>, Stri
         let key = match id {
             Some(id) => {
                 if id != name {
-                    // A shared key file is copied, so the E5 migration moves it for this name too.
+                    // A shared key file is copied so key migration moves it for this name too.
                     let (from, to) = (home.join("keys").join(&id), home.join("keys").join(&name));
                     if from.is_file() && !to.exists() {
                         std::fs::copy(&from, &to)
@@ -477,6 +477,34 @@ impl ConfiguredModel {
         let built = client_config()?;
         Ok(self.tls.get_or_init(|| built).clone())
     }
+
+    fn refresh_named(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (Option<std::time::SystemTime>, NamedMap)> {
+        let mut guard = self
+            .named
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(h) = self.home.as_deref() {
+            let stamp = table_mtime(h);
+            if stamp != guard.0
+                && let Ok(entries) = load_provider_entries(h)
+            {
+                guard.0 = stamp;
+                let mut next = BTreeMap::new();
+                for (k, (c, s)) in entries {
+                    let conn = guard
+                        .1
+                        .get(&k)
+                        .map(|(_, _, conn)| conn.clone())
+                        .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+                    next.insert(k, (c, s, conn));
+                }
+                guard.1 = next;
+            }
+        }
+        guard
+    }
 }
 
 impl ProviderConfig {
@@ -500,28 +528,7 @@ impl Model for ConfiguredModel {
         let (c, source, conn) = match &settings.provider {
             None => (self.cfg.clone(), self.source.clone(), self.conn.clone()),
             Some(n) => {
-                let mut guard = self
-                    .named
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(h) = self.home.as_deref() {
-                    let stamp = table_mtime(h);
-                    if stamp != guard.0
-                        && let Ok(entries) = load_provider_entries(h)
-                    {
-                        guard.0 = stamp;
-                        let mut next = BTreeMap::new();
-                        for (k, (c, s)) in entries {
-                            let conn = guard
-                                .1
-                                .get(&k)
-                                .map(|(_, _, conn)| conn.clone())
-                                .unwrap_or_else(|| Arc::new(Mutex::new(None)));
-                            next.insert(k, (c, s, conn));
-                        }
-                        guard.1 = next;
-                    }
-                }
+                let guard = self.refresh_named();
                 if let Some((c, s, conn)) = guard.1.get(n) {
                     (c.clone(), s.clone(), conn.clone())
                 } else {
@@ -558,35 +565,13 @@ impl Model for ConfiguredModel {
         let provider =
             Provider::new(c.format()?, &c.base_url, &key, &c.model).with_table(self.table.clone());
         HttpModel::with_tls(provider, self.tls()?)
-            .with_conn(conn.clone())
+            .with_conn(conn)
             .send(req, settings, resolve)
             .await
     }
 
     fn providers(&self) -> Vec<String> {
-        let mut guard = self
-            .named
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(h) = self.home.as_deref() {
-            let stamp = table_mtime(h);
-            if stamp != guard.0
-                && let Ok(entries) = load_provider_entries(h)
-            {
-                guard.0 = stamp;
-                let mut next = BTreeMap::new();
-                for (k, (c, s)) in entries {
-                    let conn = guard
-                        .1
-                        .get(&k)
-                        .map(|(_, _, conn)| conn.clone())
-                        .unwrap_or_else(|| Arc::new(Mutex::new(None)));
-                    next.insert(k, (c, s, conn));
-                }
-                guard.1 = next;
-            }
-        }
-        guard.1.keys().cloned().collect()
+        self.refresh_named().1.keys().cloned().collect()
     }
 }
 

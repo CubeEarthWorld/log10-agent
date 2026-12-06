@@ -95,7 +95,10 @@ pub fn origin_form(head: &str) -> Option<(String, String)> {
     let mut out = format!("{method} {path} {version}\r\n");
     for l in lines.filter(|l| !l.is_empty()) {
         let name = l.split(':').next().unwrap_or_default().to_ascii_lowercase();
-        if name != "proxy-connection" && name != "connection" && name != "keep-alive" {
+        if !matches!(
+            name.as_str(),
+            "proxy-connection" | "connection" | "keep-alive"
+        ) {
             out.push_str(l);
             out.push_str("\r\n");
         }

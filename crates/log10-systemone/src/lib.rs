@@ -170,7 +170,11 @@ fn request(
     if questions.is_empty() {
         return Err("System One needs at least one question".into());
     }
-    if images.is_empty() && questions.values().any(|q| kind(q) == "box") {
+    if images.is_empty()
+        && questions
+            .values()
+            .any(|q| matches!(q, Question::Box { .. }))
+    {
         return Err("a box question needs an image to look in".into());
     }
     let named = json!([state, questions]);
@@ -366,7 +370,6 @@ pub fn extension(key: Option<String>, egress: Rc<dyn Egress>) -> Rc<dyn Extensio
 }
 
 fn spec() -> ToolSpec {
-    let text = json!({"description": "a string, an object or an array"});
     ToolSpec {
         name: "decide".into(),
         summary: "Typed judgments with probabilities from System One: {state, questions, images}. \
@@ -389,7 +392,7 @@ fn spec() -> ToolSpec {
                             "type": "object",
                             "properties": {
                                 "type": {"enum": ["noul", "choice", "score", "box"]},
-                                "instructions": text,
+                                "instructions": {"description": "a string, an object or an array"},
                                 "criteria": {}
                             },
                             "required": ["type"]
@@ -515,7 +518,7 @@ impl Decide {
         match judge.decide(&a.state, &a.questions, &images).await {
             Err(e) => fail(e.to_string()),
             Ok(d) => Output {
-                labels: external.clone(),
+                labels: external,
                 // shortcut: usage is shown, not yet charged to Stats; needs a Host seam (P2).
                 display: Some(format!(
                     "System One {}: {} input tokens",

@@ -82,14 +82,14 @@ fn cut(s: &str, n: usize) -> String {
 /// viewer shows it, pretty-printed on open), so a session view never pays for formatting.
 /// `v` is the already-parsed arguments.
 fn call_view_of(c: &log10_proto::Call, v: &Value) -> CallView {
-    let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let field = |k: &str| v.get(k).and_then(Value::as_str);
     let what = field("path")
         .or_else(|| field("command"))
-        .unwrap_or_else(|| cut(&c.args.0, 80));
+        .unwrap_or(&c.args.0);
     CallView {
         id: c.id.clone(),
         tool: c.tool.clone(),
-        what: cut(&what, 80),
+        what: cut(what, 80),
         args: c.args.0.clone(),
         status: None,
     }
@@ -158,21 +158,17 @@ pub(crate) fn rows(items: &[Item], done: bool) -> Vec<Row> {
                 if !calls.is_empty() {
                     // One parse of each call's arguments serves both views and the change.
                     let mut views = Vec::new();
-                    let mut files = Vec::new();
                     for c in calls {
                         let v = serde_json::from_str::<Value>(&c.args.0).unwrap_or(Value::Null);
                         views.push(call_view_of(c, &v));
                         if let Some(f) = change_of(&v, c) {
-                            files.push(f);
+                            merge(&mut changes, f);
                         }
                     }
                     out.push(Row::Tools {
                         seq: it.seq,
                         calls: views,
                     });
-                    for f in files {
-                        merge(&mut changes, f);
-                    }
                 }
             }
             // A result folds into its call's line.

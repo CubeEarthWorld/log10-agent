@@ -460,8 +460,6 @@ async fn cancel_mid_stream_logs_nothing_and_the_session_goes_on() {
     assert_eq!(turns(&h, &sid()), ["fine"]);
 }
 
-// ---- the Stats topic ----
-
 fn priced_home(root: &std::path::Path) {
     std::fs::create_dir_all(root.join("home")).unwrap();
     std::fs::write(

@@ -13,11 +13,11 @@
 //! - Consolidation (`/memory-dream`) runs in the session: the model reads each cluster and gives
 //!   its verdict with the `memory` tool, so every verdict is a logged call through the gate.
 
+use futures_util::future::LocalBoxFuture;
 use llm_one_memory::{
     Config, DreamAction, DreamDecision, MemoryKind, MemoryStore, ObserveOutcome, Perspective,
     Trace, system_now,
 };
-use futures_util::future::LocalBoxFuture;
 use log10_host::embed::{Embed, EmbedInfo, EmbedKind};
 use log10_host::tool::{Control, Cx, Extension, Output, Tool};
 use log10_kernel::grant::Grant;
@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -70,6 +71,7 @@ struct Dream {
     shown: Vec<u64>,
 }
 
+#[derive(Clone)]
 pub struct Memory {
     home: PathBuf,
     embed: Rc<dyn Embed>,
@@ -83,8 +85,6 @@ pub fn extension(home: PathBuf, embed: Rc<dyn Embed>) -> Rc<Memory> {
         seen: Rc::default(),
     })
 }
-
-// ---------------------------------------------------------------- files
 
 /// `memory/<role>-<hash>`: the readable part drops what a file name cannot hold; the hash of the
 /// exact name keeps two roles apart that differ only there or in case (Windows folds case).
@@ -171,7 +171,16 @@ impl Open {
     }
 
     fn rows(&self, ids: &[String]) -> Result<Vec<Row>, String> {
-        ids.iter().map(|id| self.row(id)).collect()
+        let tx = self.table.begin_read().map_err(err)?;
+        let t = tx.open_table(ROWS).map_err(err)?;
+        ids.iter()
+            .map(|id| {
+                Ok(match t.get(id.as_str()).map_err(err)? {
+                    Some(v) => serde_json::from_str(v.value()).unwrap_or(Row::MISSING),
+                    None => Row::MISSING,
+                })
+            })
+            .collect()
     }
 
     fn set_rows(&self, rows: &[(&str, Option<&Row>)]) -> Result<(), String> {
@@ -284,8 +293,6 @@ impl Open {
         }
     }
 }
-
-// ---------------------------------------------------------------- the extension
 
 impl Memory {
     fn sess<R>(&self, s: &SessionId, f: impl FnOnce(&mut Sess) -> R) -> R {
@@ -505,13 +512,10 @@ impl Memory {
                 Ok(Some((prompt, ids, labels)))
             })
             .await?;
-        let Some((prompt, ids, labels)) = found else {
-            self.sess(s, |x| x.dream = None);
-            return Ok(Output::ok(
-                "no cluster is left to consolidate: the dream is over",
-            ));
-        };
-        let Some(&seed) = ids.first() else {
+        let Some((prompt, ids, labels, seed)) = found.and_then(|(p, ids, labels)| {
+            let seed = *ids.first()?;
+            Some((p, ids, labels, seed))
+        }) else {
             self.sess(s, |x| x.dream = None);
             return Ok(Output::ok(
                 "no cluster is left to consolidate: the dream is over",
@@ -557,7 +561,6 @@ impl Memory {
             .await?;
 
         let mut gist_vecs: Vec<Vec<f32>> = Vec::new();
-        let mut refused: Vec<String> = Vec::new();
         if !decision.is_keep() {
             match self
                 .embed
@@ -583,10 +586,9 @@ impl Memory {
                 }
                 Ok(_) => return Err("the embedding model returned the wrong count".into()),
                 Err(e) => {
-                    refused.push(e.to_string());
                     return Ok(Output::ok(with_refusals(
                         "replace: skipped (embedding refused)".into(),
-                        &refused,
+                        &[e.to_string()],
                     )));
                 }
             }
@@ -629,7 +631,7 @@ impl Memory {
                 d.shown.clear();
             }
         });
-        let mut out = Output::ok(with_refusals(said, &refused));
+        let mut out = Output::ok(said);
         out.labels = out_labels;
         Ok(out)
     }
@@ -814,15 +816,17 @@ impl Memory {
 
         let mut msg = format!("reindexed {n}");
         if skipped > 0 {
-            msg.push_str(&format!(
+            write!(
+                &mut msg,
                 "; {skipped} not sent to this model (their labels)"
-            ));
+            )
+            .ok();
         }
         if left > 0 {
-            msg.push_str(&format!("; {left} left for the next /memory reindex"));
+            write!(&mut msg, "; {left} left for the next /memory reindex").ok();
         }
         if !why.is_empty() {
-            msg.push_str(&format!(": {}", why.join("; ")));
+            write!(&mut msg, ": {}", why.join("; ")).ok();
         }
         Ok(msg)
     }
@@ -878,7 +882,7 @@ impl Extension for Memory {
             retryable: false,
             paths: Vec::new(),
         };
-        let me = self.me();
+        let me = Rc::new(self.clone());
         vec![
             Rc::new(MemoryTool {
                 spec: spec(
@@ -941,16 +945,6 @@ impl Extension for Memory {
         if let Some(Admin::End { .. }) = entry.admin() {
             self.seen.borrow_mut().remove(session);
         }
-    }
-}
-
-impl Memory {
-    fn me(&self) -> Rc<Memory> {
-        Rc::new(Memory {
-            home: self.home.clone(),
-            embed: Rc::clone(&self.embed),
-            seen: Rc::clone(&self.seen),
-        })
     }
 }
 

@@ -1,6 +1,5 @@
-//! CSS owns colour values (the v1 colour tests, kept for G2). These tests inspect the stylesheets
-//! themselves: contrast, theme consistency and use of tokens by components. The v1 test that every
-//! class selector is emitted returns with the G3 screens that emit them.
+//! CSS owns colour values. These tests inspect the stylesheets themselves: contrast, theme
+//! consistency and use of tokens by components.
 #![allow(
     clippy::string_slice,
     reason = "test-only scanning of the stylesheets; slices are at ASCII delimiters"

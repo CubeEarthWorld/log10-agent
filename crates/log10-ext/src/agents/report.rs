@@ -36,7 +36,7 @@ pub fn status(s: &TaskState) -> Status {
     }
 }
 
-fn texts(parts: &[APart]) -> String {
+pub(crate) fn texts(parts: &[APart]) -> String {
     parts
         .iter()
         .filter_map(|p| match &p.content {
@@ -96,19 +96,7 @@ impl Report {
         m.message_id = format!("{}-report", f.session);
         m.context_id = Some(f.context.to_owned());
         m.task_id = Some(f.session.to_owned());
-        let artifacts: Vec<Artifact> = f
-            .artifacts
-            .into_iter()
-            .enumerate()
-            .map(|(i, a)| Artifact {
-                artifact_id: format!("{}-{i}", f.session),
-                name: None,
-                description: None,
-                parts: vec![APart::text(a)],
-                metadata: None,
-                extensions: None,
-            })
-            .collect();
+        let artifacts = build_artifacts(f.session, f.artifacts);
         let mut meta = HashMap::from([
             ("name".to_owned(), Value::from(f.name)),
             ("verified".to_owned(), Value::from(f.verified)),
@@ -124,7 +112,7 @@ impl Report {
                 message: Some(m),
                 timestamp: None,
             },
-            artifacts: (!artifacts.is_empty()).then_some(artifacts),
+            artifacts,
             history: None,
             metadata: Some(meta),
         };
@@ -169,26 +157,29 @@ impl Report {
     }
 
     pub fn set_artifacts(&mut self, a: Vec<String>) {
-        let id = self.task.id.clone();
-        let list: Vec<Artifact> = a
-            .into_iter()
-            .enumerate()
-            .map(|(i, a)| Artifact {
-                artifact_id: format!("{id}-{i}"),
-                name: None,
-                description: None,
-                parts: vec![APart::text(a)],
-                metadata: None,
-                extensions: None,
-            })
-            .collect();
-        self.task.artifacts = (!list.is_empty()).then_some(list);
+        self.task.artifacts = build_artifacts(&self.task.id, a);
     }
 
     /// The report as the parent model reads it: the A2A Task's JSON.
     pub fn json(&self) -> String {
         serde_json::to_string(&self.task).unwrap_or_default()
     }
+}
+
+fn build_artifacts(session: &str, items: Vec<String>) -> Option<Vec<Artifact>> {
+    let list: Vec<Artifact> = items
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| Artifact {
+            artifact_id: format!("{session}-{i}"),
+            name: None,
+            description: None,
+            parts: vec![APart::text(a)],
+            metadata: None,
+            extensions: None,
+        })
+        .collect();
+    (!list.is_empty()).then_some(list)
 }
 
 #[cfg(test)]

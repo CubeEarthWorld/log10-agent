@@ -12,7 +12,7 @@
 //!   reports to the host, starts the proxy forwarder and the payload, and reaps.
 //! - Any failure before the report fails the launch: nothing ever runs on the host.
 //!
-//! Proxy contract (W9b): the host's egress proxy listens on the Unix socket
+//! Proxy contract: the host's egress proxy listens on the Unix socket
 //! `CellSpec::proxy`; the cell sees it at `plan::PROXY_SOCKET` and forwards
 //! `127.0.0.1:PROXY_PORT` to it; `HTTP(S)_PROXY` point there. The socket is the
 //! cell's only way out of its empty network namespace.
@@ -41,8 +41,6 @@ fn err(context: &str, e: impl std::fmt::Display) -> String {
     format!("{context}: {e}")
 }
 
-// ------------------------------------------------------------------ host side
-
 /// Device and inode of `workspace/.git`, without following a link.
 pub fn git_id(workspace: &Path) -> Option<(u64, u64)> {
     std::fs::symlink_metadata(workspace.join(".git"))
@@ -50,15 +48,9 @@ pub fn git_id(workspace: &Path) -> Option<(u64, u64)> {
         .map(|m| (m.dev(), m.ino()))
 }
 
-/// Call after the cell (the child `enter` returned) has exited and before the host runs git:
-/// errors if `.git` is no longer the directory recorded at start.
-pub fn verify_git(spec: &CellSpec, report: &CellReport) -> Result<(), String> {
-    plan::git_unchanged(report.git, git_id(&spec.workspace))
-}
-
 /// Starts a cell and waits for its PID 1 to report. The returned child is H:
 /// its exit status is the payload's, and killing it ends the whole cell.
-/// The report carries `.git`'s identity at start; check it with [`verify_git`] at exit.
+/// The report carries `.git`'s identity at start; check it with [`plan::git_unchanged`] at exit.
 pub fn enter(spec: &CellSpec) -> io::Result<(Child, CellReport)> {
     spec.validate().map_err(io::Error::other)?;
     let git = git_id(&spec.workspace);
@@ -96,8 +88,6 @@ pub fn enter(spec: &CellSpec) -> io::Result<(Child, CellReport)> {
         }
     }
 }
-
-// ------------------------------------------------------------------ helper side
 
 /// Entry of the helper process; `args` are the arguments after `plan::HELPER_ARG`.
 /// Call it before any thread starts; the caller exits with the returned code.

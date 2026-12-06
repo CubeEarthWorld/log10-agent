@@ -162,8 +162,6 @@ fn a_read_only_workspace_is_left_untouched() {
     assert!(!is_trusted_read(&s.home, d.path()).expect("query"));
 }
 
-// ---------------------------------------------------------------- integration (mutates ACLs)
-
 const SESSION: &str = "it1";
 
 /// Undoes every trust and profile the test created, even when an assertion fails.
@@ -231,7 +229,7 @@ fn label_aces(s: &str) -> String {
     out
 }
 
-/// S9: Node's MSI folder is closed to AppContainers; the cell runs `node` from log10's copy,
+/// Node's MSI folder is closed to AppContainers; the cell runs `node` from log10's copy,
 /// without an administrator. It changes ACLs only inside its temporary folder: the workspace is
 /// granted by hand (no `trust`, which would add an ACE to each user-owned ancestor), and the
 /// session's profile is deleted afterwards.
@@ -500,7 +498,7 @@ fn cell_end_to_end() {
     );
 
     // Measurement for the design: does a read-deny ACE alone stop the cell? (The hide
-    // mechanism replaces the DACL regardless; W10b found deny does not stop writes.)
+    // mechanism replaces the DACL regardless; deny does not stop writes.)
     let probe = a.join("probe.txt");
     fs::write(&probe, "probe").expect("write");
     let cap = capability_sid(&folder_capability(&a)).expect("cap");

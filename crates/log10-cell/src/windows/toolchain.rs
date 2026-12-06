@@ -16,7 +16,7 @@
 //! Limit: only the folder on PATH is copied. A program that loads files from beside that
 //! folder (a JDK's `bin` needs `..\lib`) does not work from the copy.
 
-use super::acl::{self, Entry, Scope, Sid};
+use super::acl::{self, Entry, Scope, Sid, fnv};
 use super::{TOOLCHAIN_CAPABILITY, capability_sid};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -74,12 +74,6 @@ pub struct ToolDir {
 
 pub(crate) fn copies_root(home: &Path) -> PathBuf {
     home.join("cell").join("copies")
-}
-
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-    })
 }
 
 /// What changes when a folder is updated: file count, total size, newest mtime.
@@ -268,9 +262,10 @@ fn make_copy(src: &Path, dest: &Path) -> io::Result<()> {
         .and_then(|()| {
             let mut now = Print::default();
             fingerprint(src, &mut now)?;
-            match copy_name(src, &now) == name {
-                true => Ok(()),
-                false => Err(io::Error::other("the folder changed while it was copied")),
+            if copy_name(src, &now) == name {
+                Ok(())
+            } else {
+                Err(io::Error::other("the folder changed while it was copied"))
             }
         })
         .and_then(|()| fs::rename(&tmp, dest));

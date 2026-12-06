@@ -294,7 +294,7 @@ mod tests {
     }
 
     proptest! {
-        /// Lean 4: except at a Fold, the projection only grows at its end.
+        /// Except at a Fold, the projection only grows at its end.
         #[test]
         fn appending_only_extends(
             mut log in prop::collection::vec(prop_oneof![arb_entry(), Just(fold("s"))], 0..25),

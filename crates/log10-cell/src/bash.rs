@@ -2,7 +2,7 @@
 
 use crate::CUT;
 use crate::files::write_atomic;
-use crate::{Output, Res, Tools, opt_s, opt_u};
+use crate::{Output, Res, Tools, opt_s};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -118,7 +118,7 @@ impl Shell {
     /// Windows `cmd.exe /C`. Inside an AppContainer whose workspace is under `C:\Users`,
     /// PowerShell 5.1 cannot initialize its FileSystem drives (it validates every drive
     /// root, and `C:\` admits no container ACE without admin), so every location-dependent
-    /// command fails; cmd has no such init. The long-term in-cell shell is brush (C5).
+    /// command fails; cmd has no such init. The long-term in-cell shell is brush.
     pub fn cmd() -> Self {
         Self {
             program: "cmd.exe".into(),
@@ -395,9 +395,9 @@ fn no_window_flag() -> u32 {
 }
 
 fn timeout_secs(a: &Value) -> u64 {
-    opt_u(a, "timeout_s").map_or(DEFAULT_TIMEOUT_S, |n| {
-        u64::try_from(n).unwrap_or(u64::MAX).clamp(1, MAX_TIMEOUT_S)
-    })
+    a.get("timeout_s")
+        .and_then(Value::as_u64)
+        .map_or(DEFAULT_TIMEOUT_S, |n| n.clamp(1, MAX_TIMEOUT_S))
 }
 
 /// Every process the `Tools` (and its clones) started. A command may leave a background
@@ -807,8 +807,10 @@ impl Tools {
     pub(crate) async fn bash(&self, a: &Value, cancel: watch::Receiver<bool>) -> Res {
         if let Some(id) = opt_s(a, "job") {
             let stop = a.get("stop").and_then(Value::as_bool).unwrap_or(false);
-            let wait_s = u64::try_from(opt_u(a, "wait_s").unwrap_or(0))
-                .unwrap_or(u64::MAX)
+            let wait_s = a
+                .get("wait_s")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
                 .min(MAX_TIMEOUT_S);
             return self.job(id, stop, wait_s, cancel).await;
         }
@@ -945,9 +947,8 @@ impl Tools {
         };
         Ok(Output {
             model,
-            display: None,
             exit,
-            attachments: Vec::new(),
+            ..Output::default()
         })
     }
 
@@ -1169,7 +1170,7 @@ mod tests {
             .expect("path")
             .to_owned();
         assert!(path.starts_with(".log10/out/bash-"), "{path}");
-        // Finding 7: the note says how to search the file instead of paging through it.
+        // The note says how to search the file instead of paging through it.
         let hint = if ps(&t) { "-Tail 200" } else { "tail -n 200" };
         assert!(
             tail.contains(hint) && tail.contains("offset/limit"),
@@ -1201,7 +1202,7 @@ mod tests {
         assert_eq!(o.matches("abcdefghi").count(), 1200);
     }
 
-    /// Q4: `.log10/tmp` exists for read, write and bash, and git does not see it.
+    /// `.log10/tmp` exists for read, write and bash, and git does not see it.
     #[tokio::test]
     async fn scratch_dir_is_usable_and_invisible_to_git() {
         let (d, t) = tools();
@@ -1241,7 +1242,7 @@ mod tests {
         assert!(st.trim().is_empty(), "git sees: {st}");
     }
 
-    /// L3: output past the in-memory share streams to the spool file, all of it, in order.
+    /// Output past the in-memory share streams to the spool file, all of it, in order.
     #[tokio::test]
     async fn bash_huge_output_goes_whole_to_the_spool_file() {
         let (d, t) = tools();
@@ -1278,7 +1279,7 @@ mod tests {
         assert_eq!(left.count(), 1);
     }
 
-    /// Finding 4: a link at the spool dir must not carry spooled output out of the workspace.
+    /// A link at the spool dir must not carry spooled output out of the workspace.
     #[tokio::test]
     async fn spool_dir_link_is_refused() {
         let (d, t) = tools();
@@ -1305,7 +1306,24 @@ mod tests {
         ok()
     }
 
-    /// Finding 5: a background process may outlive its call, but not the `Tools`.
+    /// Polls `bash` with `args` every 50 ms (up to 60 s) until `ok` holds on the model output.
+    async fn poll_bash(
+        t: &Tools,
+        args: serde_json::Value,
+        mut ok: impl FnMut(&str) -> bool,
+    ) -> String {
+        let mut last = String::new();
+        for _ in 0..1200 {
+            last = call(t, "bash", args.clone()).await.model;
+            if ok(&last) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        last
+    }
+
+    /// A background process may outlive its call, but not the `Tools`.
     #[tokio::test]
     async fn background_process_survives_the_call_but_not_the_session() {
         let (d, t) = tools();
@@ -1416,17 +1434,11 @@ mod tests {
         assert!(o.model.starts_with("started job j1;"), "{}", o.model);
         assert!(t0.elapsed() < Duration::from_secs(30));
         let seen = |s: &str| s.contains("hello") && s.contains("oops");
-        let mut last = String::new();
-        let mut ok = false;
-        for _ in 0..1200 {
-            last = call(&t, "bash", json!({"job": "j1"})).await.model;
-            if seen(&last) {
-                ok = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(ok && last.starts_with("[job j1 running;"), "{last}");
+        let last = poll_bash(&t, json!({"job": "j1"}), seen).await;
+        assert!(
+            seen(&last) && last.starts_with("[job j1 running;"),
+            "{last}"
+        );
         let list = call(&t, "bash", json!({})).await.model;
         assert!(list.starts_with("j1 [running] "), "{list}");
         let o = call(&t, "bash", json!({"job": "j1", "stop": true}))
@@ -1471,14 +1483,7 @@ mod tests {
             until(Duration::from_secs(15), || ready.exists()).await,
             "child did not start"
         );
-        let mut state = String::new();
-        for _ in 0..200 {
-            state = call(&t, "bash", json!({"job": "j1"})).await.model;
-            if state.contains("exit 0") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let state = poll_bash(&t, json!({"job": "j1"}), |s| s.contains("exit 0")).await;
         assert!(state.contains("exit 0"), "{state}");
         call(&t, "bash", json!({"job": "j1", "stop": true})).await;
         tokio::time::sleep(Duration::from_secs(6)).await;
@@ -1494,14 +1499,7 @@ mod tests {
             "echo done; exit 7"
         };
         call(&t, "bash", json!({"command": cmd, "background": true})).await;
-        let mut last = String::new();
-        for _ in 0..1200 {
-            last = call(&t, "bash", json!({"job": "j1"})).await.model;
-            if last.contains("exit 7") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let last = poll_bash(&t, json!({"job": "j1"}), |s| s.contains("exit 7")).await;
         assert!(
             last.starts_with("[job j1 exit 7;") && last.contains("done"),
             "{last}"
@@ -1560,14 +1558,10 @@ mod tests {
         assert!(((1 << 20)..(1 << 20) + 100).contains(&n), "{n}");
         // Background: the job finishes (the pipe was drained) and says so.
         call(&t, "bash", json!({"command": cmd, "background": true})).await;
-        let mut last = String::new();
-        for _ in 0..1200 {
-            last = call(&t, "bash", json!({"job": "j1"})).await.model;
-            if last.starts_with("[job j1 exit 0") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let last = poll_bash(&t, json!({"job": "j1"}), |s| {
+            s.starts_with("[job j1 exit 0")
+        })
+        .await;
         assert!(last.starts_with("[job j1 exit 0;"), "{last}");
         assert!(last.contains("[output truncated at 1 MiB]"), "{last}");
         let sizes: Vec<u64> = std::fs::read_dir(&out)
@@ -1590,14 +1584,7 @@ mod tests {
         let o = call(&t, "bash", json!({"command": cmd})).await.model;
         assert!(o.contains("[granted][]"), "{o}");
         call(&t, "bash", json!({"command": cmd, "background": true})).await;
-        let mut last = String::new();
-        for _ in 0..1200 {
-            last = call(&t, "bash", json!({"job": "j1"})).await.model;
-            if last.contains("exit 0") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let last = poll_bash(&t, json!({"job": "j1"}), |s| s.contains("exit 0")).await;
         assert!(last.contains("[granted][]"), "{last}");
     }
 
@@ -1629,7 +1616,7 @@ mod tests {
         }
     }
 
-    /// L8: the job table is capped; finished jobs make room and their spool files are deleted.
+    /// The job table is capped; finished jobs make room and their spool files are deleted.
     #[tokio::test]
     async fn job_cap_drops_finished_jobs_and_their_files() {
         let (d, t) = tools();
@@ -1638,14 +1625,7 @@ mod tests {
             let o = call(&t, "bash", json!({"command": cmd, "background": true})).await;
             assert!(o.model.starts_with("started job"), "{}", o.model);
         }
-        let mut list = String::new();
-        for _ in 0..1200 {
-            list = call(&t, "bash", json!({})).await.model;
-            if list.lines().all(|l| l.contains("[exit 0]")) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let list = poll_bash(&t, json!({}), |s| s.lines().all(|l| l.contains("[exit 0]"))).await;
         assert_eq!(list.lines().count(), 16, "{list}");
         let o = call(&t, "bash", json!({"command": cmd, "background": true})).await;
         assert!(o.model.starts_with("started job j17"), "{}", o.model);
@@ -1658,7 +1638,7 @@ mod tests {
         assert_eq!(files, 16);
     }
 
-    /// L9: no proxy variable (they can carry credentials) is in the toolchain set.
+    /// No proxy variable (they can carry credentials) is in the toolchain set.
     #[test]
     fn toolchain_env_forwards_no_proxy_settings() {
         assert!(
@@ -1703,7 +1683,7 @@ mod tests {
         assert!(shaped.contains("findstr"), "{shaped}");
     }
 
-    /// The shipped shell (C5): brush with uutils under their own names, as built in M0
+    /// The shipped shell: brush with uutils under their own names
     /// (`m0/tools/bin`; skipped where it is absent). Pipes, `$TEMP` and Windows paths work.
     #[cfg(windows)]
     #[tokio::test]

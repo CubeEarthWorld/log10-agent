@@ -151,8 +151,8 @@ pub(crate) fn run(home: PathBuf, explicit_home: bool) -> Result<(), String> {
                 res = res.header("Content-Type", assets::mime(path));
             }
             let body = body.unwrap_or(Cow::Borrowed(b"Not found"));
-            res.body(body.clone())
-                .unwrap_or_else(|_| Response::new(body))
+            res.body(body)
+                .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"Internal error".as_slice())))
         })
         .with_custom_protocol(crate::artifacts::SCHEME.into(), move |_, req| {
             artifacts.serve(&req)

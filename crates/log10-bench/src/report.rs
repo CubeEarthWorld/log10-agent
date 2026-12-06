@@ -102,10 +102,7 @@ pub fn summary(rows: &[Row]) -> String {
         let sum = |f: &dyn Fn(&Row) -> f64| rs.iter().map(|r| f(r)).sum::<f64>();
         let solved = rs.iter().filter(|r| r.solved).count();
         let stable = rs.iter().all(|r| r.tools_stable);
-        let tier = rs
-            .first()
-            .map(|r| r.index_tier.as_str())
-            .unwrap_or_default();
+        let tier = rs.first().map_or("", |r| r.index_tier.as_str());
         writeln!(
             s,
             "{:<10} {:>5} {:<9} {:<6} {:>3} {:>5.0}% {:>5.2} {:>6.2} {:>8.0} {:>8.0} {:>6.0} {:>8.4} {:>8.1} {:>7.1} {:>6}",
@@ -116,7 +113,7 @@ pub fn summary(rows: &[Row]) -> String {
             n,
             100.0 * solved as f64 / n as f64,
             avg(sum(&|r| r.wrong_calls as f64), n),
-            avg(sum(&|r| (r.rounds) as f64), n),
+            avg(sum(&|r| r.rounds as f64), n),
             avg(sum(&|r| r.input_uncached as f64), n),
             avg(sum(&|r| r.input_cached as f64), n),
             avg(sum(&|r| r.output as f64), n),

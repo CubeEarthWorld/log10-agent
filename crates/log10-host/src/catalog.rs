@@ -7,6 +7,7 @@ use log10_proto::rank::{self, Doc, distance};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 /// Defined in `log10_proto` (fronts name it in commands); re-exported for the catalog's users.
 pub use log10_proto::Exposure;
@@ -14,7 +15,7 @@ pub use log10_proto::Exposure;
 pub type Rule = log10_proto::ExposureRule;
 
 /// When every non-hidden definition fits in this many bytes (about 6k tokens), sending them whole
-/// costs less than the search rounds (W18: deferral lost on 30 tools in both solve rate and cost).
+/// costs less than the search rounds.
 pub const DIRECT_BUDGET: usize = 24 * 1_024;
 /// Default byte budget of the index in `<env>`.
 pub const INDEX_BUDGET: usize = 2_000;
@@ -402,11 +403,13 @@ pub fn index(c: &Catalog, budget: usize, bridge: bool) -> String {
     for (g, ts) in &by_group {
         full.push_str(&head(g));
         for t in ts {
-            full.push_str(&format!(
-                " {} - {}\n",
+            writeln!(
+                &mut full,
+                " {} - {}",
                 short(t),
                 line(&t.description, DESC_LINE)
-            ));
+            )
+            .ok();
         }
     }
     if full.len() <= budget {
@@ -473,7 +476,7 @@ fn near_d<'a>(c: &'a Catalog, q: &str) -> Vec<(usize, &'a Tool)> {
 }
 
 /// Hits a word search returns (and loads). Off Anthropic each carries its full schema, so any
-/// of them can be called correctly at once (S4).
+/// of them can be called correctly at once.
 pub const SEARCH_LIMIT: usize = 5;
 /// Bytes of one page of a group listing.
 pub const PAGE_BUDGET: usize = 2_000;

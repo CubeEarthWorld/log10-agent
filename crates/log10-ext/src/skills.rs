@@ -17,6 +17,7 @@ use log10_host::tool::{Cx, Extension, Home, Output, SessionCx, Tool};
 use log10_kernel::grant::Grant;
 use log10_proto::{Callers, Exposure, Json, Part, ToolSpec, Touch};
 use serde_json::Value;
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 /// The index in `<env>`, in bytes.
@@ -83,19 +84,8 @@ fn found_in(
             if !name_ok(&name) || list.iter().any(|s| s.spec.name == name) {
                 continue;
             }
-            let summary = match head.description {
-                Some(d) => bounded(&d, DESCRIPTION_MAX),
-                None => one_line(body, DESCRIPTION),
-            };
             list.push(Rc::new(Skill {
-                spec: ToolSpec {
-                    name,
-                    summary,
-                    schema: Json(r#"{"type":"object","properties":{}}"#.into()),
-                    callers: Callers::Both,
-                    retryable: true,
-                    paths: Vec::new(),
-                },
+                spec: skill_spec(name, head.description, body),
                 path,
                 home: Rc::clone(&home),
                 builtin: None,
@@ -113,17 +103,7 @@ fn found_in(
             continue;
         }
         list.push(Rc::new(Skill {
-            spec: ToolSpec {
-                name,
-                summary: head.description.map_or_else(
-                    || one_line(body, DESCRIPTION),
-                    |d| bounded(&d, DESCRIPTION_MAX),
-                ),
-                schema: Json(r#"{"type":"object","properties":{}}"#.into()),
-                callers: Callers::Both,
-                retryable: true,
-                paths: Vec::new(),
-            },
+            spec: skill_spec(name, head.description, body),
             path: String::new(),
             home: Rc::clone(&home),
             builtin: Some(text),
@@ -132,6 +112,21 @@ fn found_in(
         }));
     }
     Rc::new(Skills { list })
+}
+
+fn skill_spec(name: String, description: Option<String>, body: &str) -> ToolSpec {
+    let summary = description.map_or_else(
+        || one_line(body, DESCRIPTION),
+        |d| bounded(&d, DESCRIPTION_MAX),
+    );
+    ToolSpec {
+        name,
+        summary,
+        schema: Json(r#"{"type":"object","properties":{}}"#.into()),
+        callers: Callers::Both,
+        retryable: true,
+        paths: Vec::new(),
+    }
 }
 
 #[derive(Default)]
@@ -246,10 +241,12 @@ fn index(list: &[Rc<Skill>]) -> Option<String> {
         shown += 1;
     }
     if shown < list.len() {
-        out.push_str(&format!(
-            "(+{} more: tool_search finds them)\n",
+        writeln!(
+            &mut out,
+            "(+{} more: tool_search finds them)",
             list.len() - shown
-        ));
+        )
+        .ok();
     }
     out.push_str(CLOSE);
     Some(out)
@@ -332,10 +329,12 @@ impl Skill {
             put.join(", ")
         );
         if left_out + files.len() > put.len() {
-            n.push_str(&format!(
+            write!(
+                &mut n,
                 "\n[{} file(s) not copied: not text, too many or too large]",
                 left_out + files.len() - put.len()
-            ));
+            )
+            .ok();
         }
         Some(n)
     }

@@ -1,4 +1,4 @@
-//! `log10-bench coding`: the W8 log10-vs-pi coding comparison. Each fixture is copied fresh, one
+//! `log10-bench coding`: log10-vs-pi coding comparison. Each fixture is copied fresh, one
 //! harness (`log10 exec --json` or `pi -p --mode json`) is launched as a subprocess, then the
 //! fixture's check command decides `solved`. Requests and tokens come from log10's JSON event
 //! stream and from pi's session files. The API key only ever lives in the environment variable
@@ -21,7 +21,7 @@ use std::time::Duration;
 pub const HELP: &str = "log10-bench coding --out DIR [--log10 PATH] [--pi PATH] [--harness log10,pi] [--tasks all|t1,t3] \\\n  [--runs N] [--model ID] [--price IN,CACHE_READ,CACHE_WRITE,OUT] [--budget USD] [--timeout SECS] [--calls]\n\n\
 Needs LOG10_PROVIDER / LOG10_BASE_URL / LOG10_MODEL / LOG10_API_KEY_ENV (the key is read from that\nvariable by the harnesses; this tool never reads, prints or writes it), plus python and node on PATH.\n";
 
-/// USD per million tokens, W8's formula: `(in*i + cr*cache_read + cw*cache_write + out*o) / 1e6`.
+/// USD per million tokens: `(in*i + cr*cache_read + cw*cache_write + out*o) / 1e6`.
 #[derive(Debug, Clone, Copy)]
 pub struct Price(pub [f64; 4]);
 
