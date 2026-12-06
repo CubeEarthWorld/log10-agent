@@ -113,7 +113,7 @@ async fn connect(home: &Path) -> Result<BufReader<Box<dyn Io>>, Missing> {
     // A busy pipe is a live Host taking another client: retry, never start a second Host.
     let io = open(&d.name).map_err(|e| {
         if e.raw_os_error() == Some(231) && cfg!(windows) {
-            Missing::Refused("Host が混んでいます".into())
+            Missing::Refused("Host がビジー状態です".into())
         } else {
             if std::fs::read(&path).ok().as_deref() == Some(bytes.as_slice()) {
                 std::fs::remove_file(&path).ok();
@@ -123,7 +123,7 @@ async fn connect(home: &Path) -> Result<BufReader<Box<dyn Io>>, Missing> {
     })?;
     if d.version != VERSION {
         return Err(Missing::Refused(format!(
-            "Host のバージョン {} がこの画面 {VERSION} と違います",
+            "Host (v{}) と画面 (v{VERSION}) のバージョンが一致しません",
             d.version
         )));
     }
@@ -142,7 +142,7 @@ async fn connect(home: &Path) -> Result<BufReader<Box<dyn Io>>, Missing> {
         loop {
             buf.clear();
             if io.read_until(b'\n', &mut buf).await? == 0 {
-                return Ok::<_, std::io::Error>(Err("Host が接続を閉じました".to_owned()));
+                return Ok::<_, std::io::Error>(Err("Host との接続が切断されました".to_owned()));
             }
             if let Ok(Event::Reply { id: 0, result }) = serde_json::from_slice(&buf) {
                 return Ok(result);
@@ -151,9 +151,9 @@ async fn connect(home: &Path) -> Result<BufReader<Box<dyn Io>>, Missing> {
     };
     match tokio::time::timeout(HELLO_TIMEOUT, reply).await {
         Ok(Ok(Ok(()))) => Ok(io),
-        Ok(Ok(Err(e))) => Err(Missing::Refused(format!("Host が拒否しました: {e}"))),
+        Ok(Ok(Err(e))) => Err(Missing::Refused(format!("Host に拒否されました: {e}"))),
         Ok(Err(e)) => Err(Missing::Refused(e.to_string())),
-        Err(_) => Err(Missing::Refused("Host が応えません".into())),
+        Err(_) => Err(Missing::Refused("Host が応答しません".into())),
     }
 }
 
@@ -189,11 +189,11 @@ async fn pump(
     loop {
         tokio::select! {
             r = io.read_until(b'\n', &mut buf) => match r {
-                Ok(0) => return "Host が接続を閉じました".into(),
+                Ok(0) => return "Host との接続が切断されました".into(),
                 Err(e) => return e.to_string(),
                 Ok(_) if buf.ends_with(b"\n") || buf.len() > MESSAGE_LIMIT => {
                     if buf.len() > MESSAGE_LIMIT {
-                        return "Host の行が上限を超えました".into();
+                        return "Host からのメッセージが上限を超えました".into();
                     }
                     if let Ok(ev) = serde_json::from_slice::<Event>(&buf) {
                         sink(Out::Event(Box::new(ev)));

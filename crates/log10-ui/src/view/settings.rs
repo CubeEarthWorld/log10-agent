@@ -150,14 +150,14 @@ fn FileEditor(file: FileRef, #[props(default)] hint: String) -> Element {
                             ctx.propose(f2.clone(), d);
                         }
                     },
-                    {t("変更を確かめる")}
+                    {t("確認して保存")}
                 }
                 if !def.is_empty() && shown.is_empty() {
                     button {
                         class: "btn",
                         "data-kind": "quiet",
                         onclick: move |_| draft.set(Some(def.to_owned())),
-                        {t("既定値を読み込んで編集")}
+                        {t("既定値を読み込む")}
                     }
                 }
                 if has_saved || draft().is_some_and(|d| !d.is_empty()) {
@@ -180,7 +180,7 @@ fn FileEditor(file: FileRef, #[props(default)] hint: String) -> Element {
                         draft.set(None);
                         ctx.read(f3.clone());
                     },
-                    {t("ファイルから読み直す")}
+                    {t("読み直す")}
                 }
                 if view.written {
                     span { class: "meta", {t("保存しました")} }
@@ -543,7 +543,7 @@ fn ProviderModels(provider_id: String) -> Element {
             input {
                 class: "field-input",
                 aria_label: t("モデル ID"),
-                placeholder: t("モデルを絞り込む、または手動追加して Enter"),
+                placeholder: t("モデル検索 / ID 入力で追加"),
                 value: "{query}",
                 oninput: move |e| query.set(e.value()),
                 onkeydown: move |e: KeyboardEvent| {
@@ -654,7 +654,7 @@ fn ApiKeyInput(has_key: bool, placeholder: String, onsave: EventHandler<String>)
         None => String::new(),
     };
     let hint = if has_key {
-        t("設定済み（新しいキーで上書き）")
+        t("設定済み（上書き可）")
     } else {
         placeholder
     };
@@ -753,7 +753,6 @@ fn Models() -> Element {
     rsx! {
         section { class: "settings-section",
             h3 { class: "group-title", {t("プロバイダ")} }
-            p { class: "hint", {t("プロバイダを押して開くと、API キーやモデルをすぐ設定できます（入力と同時に自動保存されます）。")} }
             input {
                 class: "search-input",
                 aria_label: t("プロバイダを絞り込む"),
@@ -822,7 +821,7 @@ fn Models() -> Element {
                                         if !is_local {
                                             ApiKeyInput {
                                                 has_key: existing.as_ref().is_some_and(|x| !x.key.is_empty()),
-                                                placeholder: t("API キーを入力（即時保存）"),
+                                                placeholder: t("API キー"),
                                                 onsave: {
                                                     let id_s = id_s.clone();
                                                     let cur_url = cur_url.clone();
@@ -997,7 +996,7 @@ fn Models() -> Element {
                                         div { class: "actions",
                                             ApiKeyInput {
                                                 has_key: !custom.key.is_empty(),
-                                                placeholder: t("API キー（OS の保管庫に保存）"),
+                                                placeholder: t("API キー"),
                                                 onsave: {
                                                     let mut entry = custom.clone();
                                                     move |val: String| {
@@ -1072,15 +1071,15 @@ fn Models() -> Element {
                         });
                         expanded.set(Some(name));
                     },
-                    {t("＋ カスタムプロバイダを追加")}
+                    {t("＋ カスタムを追加")}
                 }
             }
         }
         section { class: "settings-section",
             details { class: "more",
-                summary { {t("詳細設定（設定ファイルを直接編集）")} }
-                p { class: "hint", {t("段（lead・work・scout・審査役）への割り当ては、役のファイル（roles/*.toml）の models です。")} }
-                FileEditor { file: home("providers.toml"), hint: t("名前つきプロバイダの表") }
+                summary { {t("詳細設定")} }
+                p { class: "hint", {t("役割ごとのモデルは roles/*.toml で指定します。")} }
+                FileEditor { file: home("providers.toml") }
                 FileEditor { file: home("config.json") }
                 FileEditor { file: home("models.toml"), hint: t("モデルごとの制約の表") }
                 for r in ["general", "code", "lead"] {
@@ -1159,7 +1158,7 @@ fn Permissions() -> Element {
             h3 { class: "group-title", {t("exec のモード")} }
             div { class: "settings-fields",
                 div { class: "field",
-                    label { {t("exec が頼めるモードの上限")} }
+                    label { {t("exec モード上限")} }
                     crate::ui::Select {
                         aria_label: t("exec のモード"),
                         value: cur("mode").to_owned(),
@@ -1185,8 +1184,8 @@ fn Permissions() -> Element {
             }
         }
         section { class: "settings-section",
-            crate::ui::Collapsible { title: t("詳細設定（設定ファイルを直接編集）"),
-                FileEditor { file: home("settings.json"), hint: t("規則・制限ラベル・見せ方・exec の上限。この場のファイルは締めることしかできません。") }
+            crate::ui::Collapsible { title: t("詳細設定"),
+                FileEditor { file: home("settings.json"), hint: t("プロジェクトの .log10/settings.json は制限を強める設定のみ有効です。") }
                 if !ws.is_empty() {
                     FileEditor { file: FileRef::Place { workspace: ws, path: ".log10/settings.json".into() } }
                 }
@@ -1339,7 +1338,7 @@ fn Extensions() -> Element {
                             tone: if m.approved == Some(true) { crate::ui::BadgeTone::Ok } else { crate::ui::BadgeTone::Warn },
                             {match m.approved {
                                 Some(true) => t("承認済み"),
-                                Some(false) => tf("未承認（セッションで /mcp-approve {}）", &[&m.name]),
+                                Some(false) => tf("未承認（/mcp-approve {}）", &[&m.name]),
                                 None => t("確かめられません"),
                             }}
                         }
@@ -1391,7 +1390,7 @@ fn ExtUnit(row: crate::msg::ExtRow, open: bool, ontoggle: EventHandler<String>) 
     let state = if r.tampered {
         Some(t("書き換えられました"))
     } else if r.enabled && !r.active && (r.builtin || r.approved.is_some()) {
-        Some(t("止まっている（必要な拡張が無効）"))
+        Some(t("停止中（依存拡張が無効）"))
     } else {
         None
     };
@@ -1448,7 +1447,7 @@ fn ExtUnit(row: crate::msg::ExtRow, open: bool, ontoggle: EventHandler<String>) 
             }
             if let Some(hash) = r.pending.clone() {
                 div { class: "ext-detail", role: "alert",
-                    p { {tf("{} のバージョンが承認を待っています。持ち込むもの: {}", &[&r.name, &brings_shown])} }
+                    p { {tf("承認待ち · 内容: {}", &[&brings_shown])} }
                     p { class: "meta", code { "{hash}" } " · {r.source}" }
                     crate::ui::Button {
                         variant: crate::ui::ButtonVariant::Primary,
@@ -1463,7 +1462,7 @@ fn ExtUnit(row: crate::msg::ExtRow, open: bool, ontoggle: EventHandler<String>) 
             if open {
                 div { class: "ext-detail",
                     p { class: "meta",
-                        {tf("バージョン {} · 出どころ {} · 持ち込むもの {}", &[&ver, &source, &brings_shown])}
+                        {tf("v{} · {} · {}", &[&ver, &source, &brings_shown])}
                     }
                     if let Some(h) = r.approved.clone() {
                         p { class: "meta", code { "{h}" } }
@@ -1479,7 +1478,7 @@ fn ExtUnit(row: crate::msg::ExtRow, open: bool, ontoggle: EventHandler<String>) 
                                     let id = r.id.clone();
                                     move |_| ext(ExtOp::Update { id: id.clone() })
                                 },
-                                {t("更新を確かめる…")}
+                                {t("更新を確認")}
                             }
                             crate::ui::Button {
                                 variant: crate::ui::ButtonVariant::Destructive,
@@ -1541,7 +1540,7 @@ fn ExtSettingField(id: String, setting: crate::msg::ExtSetting) -> Element {
                 "secret" => rsx! {
                     ApiKeyInput {
                         has_key: false,
-                        placeholder: t("値を入れると保管庫に保存します"),
+                        placeholder: t("シークレットを入力"),
                         onsave: move |v: String| send(Value::String(v)),
                     }
                 },
@@ -1594,7 +1593,7 @@ fn ToolExposure() -> Element {
         propose_json(ctx, home("settings.json"), &v);
     };
     rsx! {
-        p { class: "hint", {t("道具・技能・MCP・エージェントを1つの一覧で。行ごとに見せ方を選ぶと settings.json の exposure に書かれます。")} }
+        p { class: "hint", {t("モデルへの見せ方を項目ごとに設定します。")} }
         if tools.is_empty() {
             p { class: "hint", {t("セッションを1つ開くと一覧が出ます。")} }
         }
@@ -1638,17 +1637,16 @@ fn Instructions() -> Element {
             }
             match tab() {
                 0 => rsx! {
-                    FileEditor { key: "{tab()}", file: home("SYSTEM.md"), hint: t("システムプロンプト（未設定時は既定のシステム文が使われます）") }
-                    FileEditor { file: home("roles/lead/SYSTEM.md"), hint: t("指揮（lead）専用のシステムプロンプト（未設定時は既定が使われます）") }
+                    FileEditor { key: "{tab()}", file: home("SYSTEM.md"), hint: t("共通のシステムプロンプト") }
+                    FileEditor { file: home("roles/lead/SYSTEM.md"), hint: t("リーダー専用のシステムプロンプト") }
                 },
                 1 => rsx! { FileEditor { key: "{tab()}", file: home("AGENTS.md"), hint: t("すべての役が読む指示") } },
                 2 => rsx! { FileEditor { key: "{tab()}", file: home("roles/lead/AGENTS.md"), hint: t("リーダー（指揮）だけが読む指示") } },
-                _ if ws.is_empty() => rsx! { p { class: "hint", {t("場を選ぶと、その場の AGENTS.md を直せます。")} } },
+                _ if ws.is_empty() => rsx! { p { class: "hint", {t("プロジェクトを選ぶと AGENTS.md を編集できます。")} } },
                 _ => rsx! { FileEditor { key: "{tab()}", file: FileRef::Place { workspace: ws.clone(), path: "AGENTS.md".into() } } },
             }
             // shortcut: the Host has no topic for the lead's proposed additions yet; they appear here
             // for approval when it does.
-            p { class: "hint", {t("指揮からの追加の提案は、Host が出せるようになってからここに並びます。")} }
         }
     }
 }
@@ -1712,7 +1710,7 @@ fn Appearance() -> Element {
                     }
                 }
             }
-            p { class: "hint", {t("ja と en は組み込み。ほかの言語は home/lang/<コード>.json（日本語の文 → 訳）を置きます。")} }
+            p { class: "hint", {t("ja / en 組み込み。他言語は home/lang/<code>.json に配置。")} }
         }
         section { class: "settings-section",
             h3 { class: "group-title", {t("キー割り当て")} }
@@ -1758,7 +1756,7 @@ fn Appearance() -> Element {
                             p.layouts.insert(n.clone(), root.clone());
                         });
                     },
-                    {t("いまの配置を保存")}
+                    {t("保存")}
                 }
             }
             for (n , l) in p.layouts.clone() {
@@ -1783,15 +1781,15 @@ fn Appearance() -> Element {
                                 p.layouts.remove(&n);
                             })
                         },
-                        {t("消す")}
+                        {t("削除")}
                     }
                 }
             }
         }
         section { class: "settings-section",
             details { class: "more",
-                summary { {t("詳細設定（設定ファイルを直接編集）")} }
-                p { class: "hint", {t("ここの設定は home/gui.json にあり、直接直しても同じです。色は home/theme.css（トークンの上書き）で足せます。")} }
+                summary { {t("詳細設定")} }
+                p { class: "hint", {t("設定は home/gui.json、色の上書きは home/theme.css。")} }
                 FileEditor { file: home("theme.css") }
             }
         }

@@ -59,7 +59,7 @@ pub(super) fn Search() -> Element {
             && !hits.iter().any(|(h, _)| *h == s.id)
         {
             let sub = if s.workspace.is_empty() {
-                t("保存されたセッション")
+                t("プロジェクトなし")
             } else {
                 s.workspace
                     .rsplit(['/', '\\'])
@@ -88,7 +88,7 @@ pub(super) fn Search() -> Element {
                 crate::ui::Input {
                     value: q(),
                     aria_label: t("検索"),
-                    placeholder: t("全セッションの名前と、開いているセッションの中身を探す"),
+                    placeholder: t("セッションを検索…"),
                     autofocus: true,
                     oninput: move |e: FormEvent| {
                         q.set(e.value());

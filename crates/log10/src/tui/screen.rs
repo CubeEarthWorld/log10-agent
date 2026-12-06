@@ -225,7 +225,7 @@ pub fn page_from(all: &[Vec<Cell>], h: usize, top: usize) -> (Vec<Vec<Cell>>, us
     let top = top.min(max_top);
     let mut rows: Vec<Vec<Cell>> = all.iter().skip(top).take(body).cloned().collect();
     let keys = format!(
-        "↑↓ PgUp PgDn Home End · q か Esc で閉じる   {}/{}",
+        "↑↓ PgUp/Dn Home/End · q/Esc 閉じる   {}/{}",
         top + 1,
         max_top + 1
     );

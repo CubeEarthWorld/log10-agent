@@ -226,7 +226,7 @@ pub(crate) struct Artifacts {
 impl Artifacts {
     /// The browser-served shell cannot choose the browser's arguments.
     pub(crate) fn source_only(home: PathBuf) -> Self {
-        let why = "ブラウザで開いた画面では、アーティファクトを動かさず、ソースだけを見せます";
+        let why = "ブラウザ版ではソースのみ表示します";
         Self::new(home, Err(why.into()))
     }
 
@@ -235,13 +235,10 @@ impl Artifacts {
     pub(crate) fn desktop(home: PathBuf, host: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
         let extra = std::env::var(EXTRA_ARGS).unwrap_or_default();
         let run = if !cfg!(windows) {
-            Err(
-                "この OS の殻では、アーティファクトはまだ試していないので、ソースだけを見せます"
-                    .into(),
-            )
+            Err("この OS ではソースのみ表示します".into())
         } else if !extra_args_ok(&extra) {
             Err(format!(
-                "{EXTRA_ARGS} が囲いの引数を変えうるので、ソースだけを見せます"
+                "{EXTRA_ARGS} が設定されているためソースのみ表示します"
             ))
         } else {
             Ok(())
@@ -259,13 +256,10 @@ impl Artifacts {
             };
             let sent = serde_json::to_string(&log10_proto::Envelope { id, cmd })
                 .map_err(|e| e.to_string())
-                .and_then(|s| {
-                    host.send(s)
-                        .map_err(|_| "Host に接続していません".to_owned())
-                });
+                .and_then(|s| host.send(s).map_err(|_| "Host 未接続".to_owned()));
             let r = sent.and_then(|()| {
                 rx.recv_timeout(std::time::Duration::from_secs(120))
-                    .unwrap_or_else(|_| Err("Host から返事がありません".into()))
+                    .unwrap_or_else(|_| Err("Host からの応答がタイムアウトしました".into()))
             });
             w.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             r
@@ -323,7 +317,7 @@ impl Artifacts {
                     .name("log10-artifact-libs".into())
                     .spawn(move || sink(me.finish(&ws, &p)));
                 match started {
-                    Ok(_) => reply.source(text, Some("ライブラリを用意しています…".into())),
+                    Ok(_) => reply.source(text, Some("ライブラリを準備中…".into())),
                     Err(e) => reply.source(text, Some(e.to_string())),
                 }
             }
@@ -344,7 +338,7 @@ impl Artifacts {
             .into_iter()
             .try_for_each(|f| self.ensure(f).map(drop));
         if let Err(why) = libs {
-            let note = format!("ライブラリを用意できないので、ソースを見せます（{why}）");
+            let note = format!("ライブラリの準備に失敗したためソースを表示します（{why}）");
             return reply.source(text, Some(note));
         }
         let id = match token() {
@@ -371,7 +365,7 @@ impl Artifacts {
             .libs
             .iter()
             .find(|l| l.file == file)
-            .ok_or_else(|| format!("{file} は使えるライブラリの表にありません"))?;
+            .ok_or_else(|| format!("未登録のライブラリ: {file}"))?;
         if let Some((_, b)) = self
             .checked
             .lock()
@@ -397,7 +391,7 @@ impl Artifacts {
                     report(&format!("artifact runtime: {}: {e}", lib.npm));
                     format!("{}: {e}", lib.npm)
                 })?;
-                cached().ok_or_else(|| format!("{} が固定したハッシュと合いません", lib.npm))?
+                cached().ok_or_else(|| format!("{} のハッシュが一致しません", lib.npm))?
             }
         };
         let bytes = Arc::new(bytes);
@@ -612,7 +606,7 @@ fn with_import_map(html: &str, head: &str) -> String {
 /// The file of `path` (relative to the workspace or absolute), if it lies in the workspace's
 /// `.log10/artifacts/` after every link is followed.
 fn resolve(workspace: &str, path: &str) -> Result<PathBuf, String> {
-    let refused = || "アーティファクトの場所（.log10/artifacts/）の外は開けません".to_owned();
+    let refused = || ".log10/artifacts/ 外のファイルは開けません".to_owned();
     let ws = Path::new(workspace);
     if !ws.is_absolute() {
         return Err(refused());
@@ -630,10 +624,10 @@ fn resolve(workspace: &str, path: &str) -> Result<PathBuf, String> {
 fn read_text(file: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(file).map_err(|e| e.to_string())?;
     if meta.len() > FILE_LIMIT as u64 {
-        return Err("大きすぎるので開けません".into());
+        return Err("ファイルサイズが上限を超えています".into());
     }
     let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
-    String::from_utf8(bytes).map_err(|_| "文字のファイルではありません".into())
+    String::from_utf8(bytes).map_err(|_| "テキストファイルではありません".into())
 }
 
 /// 128 random bits as hex: a frame's path and a document's nonce.

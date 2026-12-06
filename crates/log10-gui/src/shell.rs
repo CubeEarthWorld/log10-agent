@@ -21,7 +21,7 @@ const BATCH: usize = 256;
 /// Ids of the commands the shell sends itself (gated answers), apart from the page's.
 const SHELL_IDS: u64 = 1 << 62;
 
-const NO_DIALOG: &str = "この操作はデスクトップのアプリか CLI で行ってください";
+const NO_DIALOG: &str = "デスクトップアプリまたは CLI から実行してください";
 
 pub(crate) struct Shell {
     pub(crate) queue: VecDeque<ToPage>,
@@ -162,7 +162,7 @@ impl Shell {
         {
             let id = id.to_owned();
             let key = crate::models::KeyText(text);
-            let question = format!("接続「{id}」の API キーを保存しますか？");
+            let question = format!("プロバイダ「{id}」の API キーを保存しますか？");
             return self.confirmed(question, move || {
                 send(crate::models::commands(&home, crate::models::FetchReq::SetKey { id, key }).0);
                 Some(ToPage::Written { file })
@@ -187,7 +187,7 @@ impl Shell {
             _ if path.extension().is_some_and(|e| e == "json") => {
                 serde_json::from_str::<serde_json::Value>(&text)
                     .map(drop)
-                    .map_err(|_| "JSON として読めません".to_owned())
+                    .map_err(|_| "JSON の構文が不正です".to_owned())
             }
             _ => Ok(()),
         };
@@ -320,7 +320,7 @@ impl Shell {
                 // A key reaches the Host only after the person's yes (`Propose` of `keys/…`).
                 Command::Hello { .. } | Command::Answer { .. } | Command::SetSecret { .. } => {
                     self.push(ToPage::Refused {
-                        reason: "この操作は画面から送れません".into(),
+                        reason: "この操作は画面から実行できません".into(),
                     });
                 }
                 // The page names the session; where it runs is the shell's to say.
@@ -469,7 +469,7 @@ impl Shell {
                 let file = FileRef::Home(GUI_FILE.into());
                 if serde_json::from_str::<serde_json::Value>(&text).is_err() {
                     self.push(ToPage::Refused {
-                        reason: "JSON として読めません".into(),
+                        reason: "JSON の構文が不正です".into(),
                     });
                 } else {
                     match crate::db::set_setting(&self.home, "gui", &text) {

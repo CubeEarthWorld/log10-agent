@@ -90,7 +90,7 @@ fn Link(url: String, label: Element) -> Element {
                             {t("ブラウザで開く")}
                         }
                     } else {
-                        {t("（開けない種類のリンクです）")}
+                        {t("（開けないリンク）")}
                     }
                 }
             }

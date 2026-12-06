@@ -138,7 +138,7 @@ fn card(home: &Path, r: &ExtRow, hash: &str) -> Result<String, String> {
         .ok();
     }
     Ok(format!(
-        "拡張「{}」{} を承認しますか？\n\nハッシュ: {hash}{}\n出どころ: {}\n持ち込むもの: {}{runs}\n\n承認すると、その文章・道具・役が新しいセッションで使われます。",
+        "拡張「{}」{} を承認しますか？\n\nハッシュ: {hash}{}\n取得元: {}\n内容: {}{runs}\n\n承認後、新しいセッションから有効になります。",
         m.name,
         m.version,
         if log10_host::install::official(&r.id, hash) {
@@ -169,13 +169,13 @@ pub(crate) fn question(home: &Path, op: &ExtOp) -> Result<Option<String>, String
             person.then(|| {
                 if *on {
                     format!(
-                        "拡張「{}」を有効にしますか？\n動くもの（{}）を持ち込みます。",
+                        "拡張「{}」を有効にしますか？\n実行要素を含みます: {}",
                         r.name,
                         r.brings.join("、")
                     )
                 } else {
                     format!(
-                        "拡張「{}」を無効にしますか？\n無効にすると、この拡張が締めていた確認が外れます。",
+                        "拡張「{}」を無効にしますか？\nこの拡張による確認制限も解除されます。",
                         r.name
                     )
                 }
@@ -184,11 +184,11 @@ pub(crate) fn question(home: &Path, op: &ExtOp) -> Result<Option<String>, String
         ExtOp::Approve { id, hash } => Some(card(home, row(&list(home)?, id)?, hash)?),
         // The page's text as the install will read it, cleaned: the dialog shows what is done.
         ExtOp::Add { source } => Some(format!(
-            "{} を拡張として入れますか？\n承認するまで、その中身は何も読まれません。",
+            "拡張 {} を追加しますか？\n承認するまで読み込まれません。",
             ext::clean(&log10_host::install::Source::parse(source)?.text(), 300)
         )),
         ExtOp::Update { id } => Some(format!(
-            "拡張「{}」を出どころから取り直しますか？\n新しいバージョンは承認を待ちます。",
+            "拡張「{}」を更新しますか？\n更新後は再承認が必要です。",
             row(&list(home)?, id)?.id
         )),
         // Picking the folder or the zip in the OS dialog is the person's act.
@@ -279,7 +279,7 @@ pub(crate) fn run(home: &Path, op: &ExtOp, person: bool) -> ToPage {
                 .map(drop)
             }
             ExtOp::Approve { .. } | ExtOp::Add { .. } | ExtOp::Update { .. } => {
-                Err("この操作はデスクトップのアプリか CLI で行ってください".into())
+                Err("デスクトップアプリまたは CLI から実行してください".into())
             }
             ExtOp::AddFolder => match pick_folder(None) {
                 Some(dir) => install(home, &list(home)?, &format!("dir:{dir}")),

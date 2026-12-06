@@ -264,7 +264,7 @@ async fn session(home: PathBuf, ws: PathBuf, seal: &'static Seal) -> Result<i32,
     }
     app.start();
     if needs_setup {
-        app.note("プロバイダが未設定です。/provider で設定してください。");
+        app.note("プロバイダ未設定（/provider で設定）");
     }
     let mut screen = Screen::new(inline, Palette::load(&home));
     let guard = if inline {
@@ -320,9 +320,9 @@ async fn session(home: PathBuf, ws: PathBuf, seal: &'static Seal) -> Result<i32,
                 if head.is_some() && head != shown_card {
                     app.commit.extend(view::card_lines(&app));
                     let hint = if app.question().is_some() {
-                        "  1 行で 1 問に答える（番号か文）"
+                        "  1行1問で回答（番号/文）"
                     } else {
-                        "  y で許可（1回だけ） · n で拒否"
+                        "  y 許可(1回) · n 拒否"
                     };
                     app.commit
                         .push(md::Line::new().push(hint, md::ink(md::Ink::Orange)));
@@ -493,14 +493,10 @@ async fn effect(
             let s = log10_secrets::OsSecrets::open("log10");
             for n in &names {
                 if let Err(e) = s.set(n, &key.0).await {
-                    return app
-                        .say_hint(&format!("API キーを保存できません（{}）: {e}", s.store()));
+                    return app.say_hint(&format!("APIキー保存失敗（{}）: {e}", s.store()));
                 }
             }
-            app.note(&format!(
-                "API キー（••••••••）を {} に保存しました。",
-                s.store()
-            ));
+            app.note(&format!("APIキーを {} に保存", s.store()));
         }
         Effect::Attach(rel) => {
             let path = ws.join(&rel);

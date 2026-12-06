@@ -169,19 +169,19 @@ impl Gate {
         let p = self
             .by_nonce
             .get(nonce)
-            .ok_or("この札には、もう答えられません")?;
+            .ok_or("この承認リクエストは期限切れです")?;
         let allowed = match choice {
             Choice::Deny => scope == Scope::Once,
             Choice::Allow if p.scopes.is_empty() => scope == Scope::Once,
             Choice::Allow => p.scopes.contains(&scope),
         };
         if !allowed {
-            return Err("この札には、その範囲で答えられません".into());
+            return Err("許可されていないスコープです".into());
         }
         let p = self
             .by_nonce
             .remove(nonce)
-            .ok_or("この札には、もう答えられません")?;
+            .ok_or("この承認リクエストは期限切れです")?;
         self.by_key.remove(&(p.request.clone(), p.instance.clone()));
         Ok(Command::Answer {
             request: p.request,

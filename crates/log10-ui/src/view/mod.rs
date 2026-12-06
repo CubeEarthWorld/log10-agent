@@ -292,7 +292,7 @@ impl Ctx {
         };
         if again {
             // Cancel already went out; sending it again would stop the next queued message.
-            self.say(t("Host が止まらないため、この画面では回を終えました"));
+            self.say(t("応答を強制終了しました"));
             if let Some(mut slot) = self.slot(&Topic::Session(session.clone())) {
                 slot.write().partial.clear();
             }
@@ -1113,14 +1113,14 @@ fn App() -> Element {
                 Link::Connecting => rsx! {
                     header { class: "topbar",
                         div { class: "host-state", role: "status",
-                            span { class: "fact", {t("Host に接続しています…")} }
+                            span { class: "fact", {t("接続中…")} }
                         }
                     }
                 },
                 Link::Down { reason } => rsx! {
                     header { class: "topbar",
                         div { class: "host-state", role: "status",
-                            span { class: "fact waiting", {prefs::tf("再接続中（下書きは残ります）: {}", &[&reason])} }
+                            span { class: "fact waiting", {prefs::tf("再接続中: {}", &[&reason])} }
                         }
                     }
                 },

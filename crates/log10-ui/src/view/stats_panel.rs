@@ -89,7 +89,7 @@ pub(super) fn StatsBody(session: String) -> Element {
     use crate::stats::{money, tokens};
     let ctx = use_context::<Ctx>();
     let Some(st) = stats_of(&ctx, &session) else {
-        return rsx! { p { class: "hint", {t("このセッションを開くと表示されます。")} } };
+        return rsx! { p { class: "hint", {t("セッションを開くと表示されます。")} } };
     };
     rsx! {
         div { class: "stats-body",
@@ -113,7 +113,7 @@ pub(super) fn StatsBody(session: String) -> Element {
                 {list(&st.total)}
             }
             if st.total.cost_micros.is_none() {
-                p { class: "hint", {t("価格の分からないモデルがあるため、費用は「—」です（models.toml に価格を書けます）。")} }
+                p { class: "hint", {t("価格未登録のモデルがあるため費用は未計算です（models.toml で設定可）。")} }
             }
         }
     }

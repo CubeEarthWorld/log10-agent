@@ -140,7 +140,7 @@ pub(crate) fn write(path: &Path, text: &str) -> Result<(), String> {
         };
     }
     if is_json && serde_json::from_str::<serde_json::Value>(text).is_err() {
-        return Err("JSON として読めません".into());
+        return Err("JSON の構文が不正です".into());
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

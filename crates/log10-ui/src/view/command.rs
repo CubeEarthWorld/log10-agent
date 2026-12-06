@@ -141,7 +141,7 @@ pub(super) fn CommandWindow() -> Element {
                             Some(id) => rsx! { SessionWindow { key: "{id}", id } },
                             None => rsx! {
                                 crate::ui::Card { class: "command-empty-card",
-                                    p { class: "hint", {t("リーダーとの会話はまだありません。")} }
+                                    p { class: "hint", {t("まだ会話がありません")} }
                                     crate::ui::Button {
                                         variant: crate::ui::ButtonVariant::Primary,
                                         disabled: !ctx.up(),
@@ -223,8 +223,8 @@ fn RunRow(run: Run, waiting: Vec<SessionId>) -> Element {
                 span { class: "row-meta", {tf("{} 体 · 待 {} · 走 {} · 済 {} · {} · {}", &[&n, &w, &r, &d, &clock(elapsed), &yen(cost)])} }
             }
             div { class: "row-actions",
-                crate::ui::Button { disabled: true, title: t("Host に一時停止の操作がまだありません"), onclick: move |_| {}, {t("一時停止")} }
-                crate::ui::Button { disabled: true, title: t("Host に停止の操作がまだありません"), onclick: move |_| {}, {t("止める")} }
+                crate::ui::Button { disabled: true, title: t("未対応"), onclick: move |_| {}, {t("一時停止")} }
+                crate::ui::Button { disabled: true, title: t("未対応"), onclick: move |_| {}, {t("止める")} }
             }
         }
         if open() {

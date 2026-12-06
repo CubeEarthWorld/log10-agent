@@ -48,29 +48,20 @@ pub const LIST_ROWS: usize = 8;
 /// The operations of the `/` list (ui.md §4). Their names rank with the tools' by the host's
 /// search, so `/` finds both the same way.
 pub const OPS: [(&str, &str); 14] = [
-    ("resume", "セッションを再開する（一覧と検索）"),
-    ("model", "モデルを切り替える"),
-    ("provider", "プロバイダ・接続・APIキーを設定する"),
-    ("mode", "モードを選ぶ（読取・確認・全権）"),
-    (
-        "effort",
-        "推論の強さを切り替える（default/off/low/medium/high）",
-    ),
-    ("agents", "子の一覧。Enter で入る、x で止める"),
+    ("resume", "セッション再開"),
+    ("model", "モデル切替"),
+    ("provider", "プロバイダ設定"),
+    ("mode", "モード切替"),
+    ("effort", "推論の強さ"),
+    ("agents", "子エージェント一覧"),
     ("new", "新しいセッション"),
     ("queue", "送信待ちの操作"),
     ("cancel", "実行を止める"),
-    ("stats", "使った費用・トークン・往復（子を含む）"),
-    (
-        "diff",
-        "このセッションが変えたファイル。/diff <ファイル> で中身",
-    ),
-    (
-        "ext",
-        "拡張の一覧（有効・モデル・設定・承認・削除。/ext add フォルダ）",
-    ),
-    ("help", "操作とキーの一覧"),
-    ("quit", "終了する"),
+    ("stats", "費用・トークン統計"),
+    ("diff", "変更ファイル一覧"),
+    ("ext", "拡張管理（/ext add <場所>）"),
+    ("help", "コマンド・キー一覧"),
+    ("quit", "終了"),
 ];
 
 /// How much of the screen is stale. `Text` (streaming) is coalesced to the frame timer;
@@ -151,17 +142,15 @@ impl Picker {
 
     pub fn title(&self) -> &'static str {
         match self.kind {
-            Pick::Resume => "再開するセッション",
+            Pick::Resume => "セッション再開",
             Pick::Model => "モデル",
-            Pick::Provider => "プロバイダと接続（Enter で選択）",
+            Pick::Provider => "プロバイダ",
             Pick::Mode => "モード",
-            Pick::Effort => "推論の強さ (effort)",
-            Pick::Agents => "子（Enter で入る · x で止める）",
-            Pick::History => "履歴の検索",
-            Pick::Queue => "送信待ち（↑↓ で操作を選び Enter）",
-            Pick::Ext => {
-                "拡張（Enter 有効・無効 · Alt+m モデル · Alt+s 設定 · Alt+a 承認 · Alt+d 削除）"
-            }
+            Pick::Effort => "推論の強さ",
+            Pick::Agents => "子（Enter 開く · x 停止）",
+            Pick::History => "履歴",
+            Pick::Queue => "送信待ち",
+            Pick::Ext => "拡張（Enter 切替 · Alt+m/s/a/d モデル/設定/承認/削除）",
         }
     }
 }
@@ -716,11 +705,11 @@ impl App {
     /// Whether the restart was sent (else a hint says why not).
     fn restart(&mut self, stance: Option<Stance>, model: Option<String>) -> bool {
         let Some(s) = self.session.clone() else {
-            self.say_hint("セッションがまだない");
+            self.say_hint("セッション未開始");
             return false;
         };
         if self.running {
-            self.say_hint("実行中は切り替えられない（Ctrl+C で止める）");
+            self.say_hint("実行中は切替不可（Ctrl+C で停止）");
             return false;
         }
         let model = model.unwrap_or_else(|| self.model.clone());
@@ -770,7 +759,7 @@ impl App {
         if let Err(e) = draft_save(home, &self.editor.text())
             && !std::mem::replace(&mut self.warned, true)
         {
-            self.note(&format!("下書きを保存できない: {e}"));
+            self.note(&format!("下書き保存失敗: {e}"));
         }
     }
 
@@ -860,7 +849,7 @@ impl App {
             Event::PartialReset { session } => {
                 if self.is_mine(&session) {
                     if self.done > 0 {
-                        self.note("(the answer broke off; it starts again)");
+                        self.note("（応答途切れ・再取得）");
                     }
                     self.partial.clear();
                     self.done = 0;
@@ -1025,7 +1014,7 @@ impl App {
                     self.commit_calls(now);
                 }
             }
-            Entry::Fold { .. } => self.note("（ここまでを要約した）"),
+            Entry::Fold { .. } => self.note("（ここまで要約）"),
             Entry::Admin(a) => match *a {
                 Admin::Config {
                     mode,
@@ -1047,7 +1036,7 @@ impl App {
                 }
                 Admin::Goal { text } => self.goal = text.map(|g| sanitize(&g)),
                 Admin::Spawn { name, .. } => {
-                    self.note(&format!("子 {name} を始めた"));
+                    self.note(&format!("子 {name} 開始"));
                 }
                 _ => {}
             },
@@ -1213,7 +1202,7 @@ impl App {
                     _ => return,
                 };
                 if self.running {
-                    return self.say_hint("実行中（Ctrl+C で止める）");
+                    return self.say_hint("実行中（Ctrl+C で停止）");
                 }
                 self.running = true;
                 self.turn_started.get_or_insert(now);
@@ -1254,7 +1243,7 @@ impl App {
         }
         if self.running {
             self.asked.pop();
-            return self.say_hint("実行中（Ctrl+C で止める）");
+            return self.say_hint("実行中（Ctrl+C で停止）");
         }
         let msg = log10_proto::answers(&questions, &std::mem::take(&mut self.asked));
         self.running = true;
@@ -1454,8 +1443,8 @@ impl App {
     fn open(&mut self, kind: Pick, items: Vec<(String, String)>) {
         if items.is_empty() {
             return self.say_hint(match kind {
-                Pick::Resume => "再開できるセッションがない",
-                Pick::Agents => "子はいない",
+                Pick::Resume => "再開可能なセッションなし",
+                Pick::Agents => "子なし",
                 _ => "一覧が空",
             });
         }
@@ -1504,8 +1493,7 @@ impl App {
                 };
                 let Ok(index) = index.parse() else { return };
                 if action == "e" && (!self.editor.is_empty() || !self.attached.is_empty()) {
-                    return self
-                        .say_hint("編集中の下書きがあるため、先に送信または消去してください");
+                    return self.say_hint("編集中：先に送信または消去");
                 }
                 let Some(item) = self.queue.remove(index) else {
                     return;
@@ -1530,8 +1518,7 @@ impl App {
 
     fn set_mode(&mut self, name: &str) {
         let Some(s) = Stance::parse(name) else {
-            return self
-                .say_hint("モードは 読取（read）・確認（confirm）・自動（auto）・全権（full）");
+            return self.say_hint("モード: read / confirm / auto / full");
         };
         if s == Stance::Full {
             self.confirm_full = true;
@@ -1581,7 +1568,7 @@ impl App {
             }
         }
         push_id(
-            "プロバイダ設定を開く (/provider)".into(),
+            "プロバイダ設定 (/provider)".into(),
             "__open_provider__".into(),
         );
         self.open(Pick::Model, ids);
@@ -1589,14 +1576,14 @@ impl App {
 
     fn open_provider_picker(&mut self) {
         let Some(home) = &self.home else {
-            return self.say_hint("home が未設定のためプロバイダ設定を開けません");
+            return self.say_hint("home 未設定");
         };
         let rows = log10_host::config::load_table(home).unwrap_or_default();
         let mut items = Vec::new();
         for b in BUILTINS {
             let (id, label) = (&b.name, b.label);
             let status = match rows.get(*id) {
-                Some(r) if r.enabled && r.key == SECRET => "有効 · キー設定済み(••••)",
+                Some(r) if r.enabled && r.key == SECRET => "有効 · キー済",
                 Some(r) if r.enabled => "有効",
                 Some(_) => "オフ",
                 None => "未設定",
@@ -1624,7 +1611,7 @@ impl App {
         let is_local = builtin(id).is_some_and(|b| b.env.is_empty());
         if !has_key && !is_local {
             self.editor.set(&format!("/provider {id} key "));
-            self.say_hint("API キーを貼り付けて Enter を押してください");
+            self.say_hint("APIキーを貼り付けて Enter");
         } else {
             self.provider_cmd(&format!("{id} on"));
             self.note(&format!(
@@ -1635,7 +1622,7 @@ impl App {
 
     fn provider_cmd(&mut self, arg: &str) {
         let Some(home) = self.home.clone() else {
-            return self.say_hint("home が未設定です");
+            return self.say_hint("home 未設定");
         };
         let mut parts = arg.split_whitespace();
         let Some(name) = parts.next() else {
@@ -1678,7 +1665,7 @@ impl App {
             "key" => {
                 let k = value.trim();
                 if k.is_empty() {
-                    return self.say_hint("使い方: /provider <名前> key <APIキー>");
+                    return self.say_hint("/provider <名前> key <APIキー>");
                 }
                 row.key = SECRET.into();
                 row.enabled = true;
@@ -1716,42 +1703,38 @@ impl App {
                         key: KeyText(k.to_owned()),
                     }),
                     Err(e) => {
-                        return self.say_hint(&format!(
-                            "先に `/provider {name} url <接続先URL>` を設定してください（{e}）"
-                        ));
+                        return self
+                            .say_hint(&format!("先に /provider {name} url <URL> を設定（{e}）"));
                     }
                 }
             }
             "url" => {
                 let u = value.trim();
                 if u.is_empty() {
-                    return self.say_hint("使い方: /provider <名前> url <接続先URL>");
+                    return self.say_hint("/provider <名前> url <URL>");
                 }
                 row.base_url = u.to_owned();
                 row.enabled = true;
-                self.note(&format!(
-                    "プロバイダ `{name}` の URL を `{u}` に設定しました。"
-                ));
+                self.note(&format!("{name}: URL を {u} に設定"));
             }
             "format" => {
                 if !matches!(value.as_str(), "anthropic" | "chat" | "responses") {
-                    return self.say_hint("形式は anthropic / chat / responses のいずれかです");
+                    return self.say_hint("形式: anthropic / chat / responses");
                 }
                 row.adapter = adapter_of(&value).unwrap_or("openai").into();
-                self.note(&format!("プロバイダ `{name}` の形式を更新しました。"));
+                self.note(&format!("{name}: 形式を更新"));
             }
             "on" => {
                 row.enabled = true;
-                self.note(&format!("プロバイダ `{name}` を有効にしました。"));
+                self.note(&format!("{name}: 有効"));
             }
             "off" => {
                 row.enabled = false;
-                self.note(&format!("プロバイダ `{name}` をオフにしました。"));
+                self.note(&format!("{name}: オフ"));
             }
             _ => {
-                return self.say_hint(
-                    "使い方: /provider <名前> [key <キー>|url <URL>|format <形式>|on|off]",
-                );
+                return self
+                    .say_hint("/provider <名前> [key <キー>|url <URL>|format <形式>|on|off]");
             }
         }
         if let Err(e) = log10_host::config::save_table(&home, &rows) {
@@ -1764,8 +1747,8 @@ impl App {
         let off = self.table.info(model).can_disable_thinking;
         let cur = self.effort.as_deref().unwrap_or("default");
         let items = [
-            ("default", "既定 (プロバイダ既定)"),
-            ("off", "off (考えない)"),
+            ("default", "既定"),
+            ("off", "off"),
             ("low", "low"),
             ("medium", "medium"),
             ("high", "high"),
@@ -1788,20 +1771,18 @@ impl App {
     fn set_effort(&mut self, arg: &str) {
         let level = arg.trim();
         if !matches!(level, "default" | "off" | "low" | "medium" | "high") {
-            return self.say_hint("effort は default / off / low / medium / high のいずれかです");
+            return self.say_hint("effort: default / off / low / medium / high");
         }
         let Some(session) = self.session.clone() else {
-            return self.say_hint("セッションがまだない");
+            return self.say_hint("セッション未開始");
         };
         if self.running {
-            return self.say_hint("実行中は切り替えられない（Ctrl+C で止める）");
+            return self.say_hint("実行中は切替不可（Ctrl+C で停止）");
         }
         let parts = vec![Part::Text(format!("/effort {level}"))];
         self.send(Command::Submit { session, parts }, Req::Other);
         self.effort = (level != "default").then(|| level.to_owned());
-        self.note(&format!(
-            "推論の強さ (effort) を `{level}` に設定しました。"
-        ));
+        self.note(&format!("effort: {level}"));
     }
 
     /// A paste this large is attached as a text file instead of typed in.
@@ -1810,7 +1791,7 @@ impl App {
     /// Bytes read for an `@path` (the loop reads them) or a large paste, kept for the next send.
     pub fn attach(&mut self, name: String, data: Vec<u8>) {
         if data.len() > log10_host::transport::PUT_MAX {
-            return self.say_hint(&format!("{name} は大きすぎて添付できない"));
+            return self.say_hint(&format!("{name}: サイズ超過で添付不可"));
         }
         let media = media_of(&name);
         self.attached.retain(|a| a.0 != name);
@@ -1863,7 +1844,7 @@ impl App {
     pub fn interrupt(&mut self) {
         if self.running && !self.cancelling {
             self.cancel();
-            self.say_hint("止めている · もう一度 Ctrl+C で終了");
+            self.say_hint("停止中 · もう一度 Ctrl+C で終了");
             self.quit_armed = true;
         } else if self.quit_armed {
             self.quit = Some(if self.running { 130 } else { 0 });
@@ -1900,7 +1881,7 @@ impl App {
             self.active_session = None;
             self.turn_started = None;
             self.flush_partial();
-            self.fail("Host がこの回を止めないため、画面を解放した（/queue で送信待ちを送れる）");
+            self.fail("Host 応答なし：画面を解放（/queue で送信可）");
             self.dirty.mark(Dirty::Full);
         }
     }
@@ -2007,7 +1988,7 @@ impl App {
             KeyCode::Char('e') if ctrl && !alt => e.end(),
             KeyCode::Char('o') if ctrl && !alt => match self.last_result.clone() {
                 Some((title, blob)) => self.effects.push(Effect::Pager { title, blob }),
-                None => self.say_hint("開ける結果がまだない"),
+                None => self.say_hint("結果なし"),
             },
             KeyCode::Char('g') if ctrl && !alt => self.effects.push(Effect::Editor),
             KeyCode::Char('r') if ctrl && !alt => {
@@ -2180,9 +2161,9 @@ impl App {
             "effort" => self.set_effort(arg),
             "mode" if arg.is_empty() => {
                 let items = [
-                    ("読取 — 読むだけ", "read-only"),
-                    ("確認 — 書き込みと実行の前に聞く", "normal"),
-                    ("全権 — 聞かずに書き込み・実行する", "full"),
+                    ("読取 — 読取専用", "read-only"),
+                    ("確認 — 書込・実行前に確認", "normal"),
+                    ("全権 — 確認なしで実行", "full"),
                 ];
                 let items = items
                     .iter()
@@ -2216,7 +2197,7 @@ impl App {
                 }
                 self.open(Pick::Agents, items);
             }
-            "new" if self.running => self.say_hint("実行中（Ctrl+C で止める）"),
+            "new" if self.running => self.say_hint("実行中（Ctrl+C で停止）"),
             "new" => self.new_session(),
             "queue" => {
                 let items = self
@@ -2242,7 +2223,7 @@ impl App {
             }
             "cancel" => self.cancel(),
             "stats" | "diff" if !self.part_on(name) => {
-                self.say_hint(&format!("{name} は無効（/ext で有効にできる）"));
+                self.say_hint(&format!("{name} は無効（/ext で有効化）"));
             }
             "diff" => self.diff(arg),
             "stats" => match self.stats.clone() {
@@ -2251,17 +2232,17 @@ impl App {
                         self.note(&line);
                     }
                 }
-                None => self.say_hint("統計がまだ届いていない"),
+                None => self.say_hint("統計未取得"),
             },
             "help" => {
                 for (n, d) in OPS {
                     self.note(&format!("/{n:<8} {d}"));
                 }
                 self.note(
-                    "Enter 送信待ち · Ctrl+Enter / Ctrl+S 割り込み · /queue 送信待ちを操作 · Shift+Enter/Ctrl+J 改行 · ↑ 履歴 · Ctrl+R 履歴の検索 · \
-                     Ctrl+G 外部エディタ · Tab 権限切替 · Ctrl+O 直前の結果 · Ctrl+C 止める/終了",
+                    "Enter 送信 · Ctrl+Enter/Ctrl+S 割込 · Shift+Enter/Ctrl+J 改行 · ↑/Ctrl+R 履歴 · \
+                     Ctrl+G エディタ · Tab 権限切替 · Ctrl+O 結果 · Ctrl+C 停止/終了",
                 );
-                self.note("札: ←→ で選び Enter · 入力欄が空なら y 許可 / n 拒否 · v 全文");
+                self.note("札: ←→ Enter · y 許可 / n 拒否（空欄時）· v 全文");
             }
             "quit" => self.quit = Some(0),
             _ => {}
@@ -2270,13 +2251,13 @@ impl App {
 
     fn submit_text(&mut self, text: String, now: Instant) {
         let Some(session) = self.session.clone() else {
-            return self.say_hint("セッションがまだない");
+            return self.say_hint("セッション未開始");
         };
         // Saved before the host accepts; the file goes only after the host says yes.
         if let Some(home) = self.home.as_deref()
             && let Err(e) = draft_save(home, &self.editor.text())
         {
-            return self.say_hint(&format!("送れない（下書きを保存できない: {e}）"));
+            return self.say_hint(&format!("送信不可（下書き保存失敗: {e}）"));
         }
         self.editor.take();
         let files = std::mem::take(&mut self.attached);
@@ -2377,7 +2358,7 @@ impl App {
     /// `/diff`: the files this session changed; `/diff PATH`: that file's changes.
     fn diff(&mut self, arg: &str) {
         if self.changed.is_empty() {
-            return self.say_hint("このセッションはまだファイルを変えていない");
+            return self.say_hint("変更ファイルなし");
         }
         let n = |s: &str| s.lines().count();
         if arg.is_empty() {
@@ -2394,7 +2375,7 @@ impl App {
             for (p, a, r) in files {
                 self.note(&format!("{} +{a} −{r}", sanitize(&p)));
             }
-            return self.note("（/diff <ファイル> で中身）");
+            return self.note("（/diff <ファイル> で詳細）");
         }
         let mine: Vec<Changed> = self
             .changed
@@ -2403,17 +2384,13 @@ impl App {
             .cloned()
             .collect();
         if mine.is_empty() {
-            return self.say_hint(&format!("{arg} は変わっていない"));
+            return self.say_hint(&format!("{arg}: 変更なし"));
         }
         for c in mine {
             self.note(&format!(
                 "── {}{}",
                 sanitize(&c.path),
-                if c.whole {
-                    "（全体を書いた）"
-                } else {
-                    ""
-                }
+                if c.whole { "（新規/全体）" } else { "" }
             ));
             for l in c.old.lines() {
                 self.note(&format!("- {}", sanitize(l)));
@@ -2444,11 +2421,11 @@ fn on_runtime<T>(fut: impl std::future::Future<Output = Result<T, String>>) -> R
 /// for `y` from the person at this terminal.
 impl App {
     fn ext_units(&mut self) -> Result<(PathBuf, Vec<log10_host::ext::Manifest>), String> {
-        let home = self.home.clone().ok_or("home が未設定です")?;
+        let home = self.home.clone().ok_or("home 未設定")?;
         if self.ext_builtins.is_none() {
             let h = home.clone();
             let b = blocking(move || on_runtime(crate::builtin_units(&h)))
-                .ok_or("拡張の一覧を作れませんでした")??;
+                .ok_or("拡張一覧の取得失敗")??;
             self.ext_builtins = Some(b);
         }
         Ok((home, self.ext_builtins.clone().unwrap_or_default()))
@@ -2471,11 +2448,11 @@ impl App {
                 let state = if r.pending.is_some() {
                     "承認待ち"
                 } else if r.tampered {
-                    "書き換えられた"
+                    "改ざん"
                 } else if r.active {
                     "有効"
                 } else if r.enabled {
-                    "止まっている"
+                    "停止中"
                 } else {
                     "無効"
                 };
@@ -2484,12 +2461,12 @@ impl App {
                 } else if r.builtin {
                     "組み込み"
                 } else {
-                    "入れた"
+                    "追加"
                 };
                 let model = if r.model {
                     ""
                 } else {
-                    " · モデルに見せない"
+                    " · モデル非公開"
                 };
                 (
                     format!("{} [{kind}] {state}{model} — {}", r.id, r.description),
@@ -2523,14 +2500,9 @@ impl App {
                 if need && !person {
                     ask(
                         if on {
-                            format!(
-                                "{id} を有効にする？ 動くもの（{}）を持ち込む。y で確定",
-                                r.brings.join("、")
-                            )
+                            format!("{id} を有効化？（{} を含む）y 確定", r.brings.join("、"))
                         } else {
-                            format!(
-                                "{id} を無効にする？ この拡張が締めていた確認が外れる。y で確定"
-                            )
+                            format!("{id} を無効化？（確認制約が外れる）y 確定")
                         },
                         op,
                     )
@@ -2539,7 +2511,7 @@ impl App {
                     ext::set_enabled(&home, &b, who, &id, on)
                         .map(|()| {
                             format!(
-                                "{id}: {}（新しいセッションから）",
+                                "{id}: {}（次セッションから）",
                                 if on { "有効" } else { "無効" }
                             )
                         })
@@ -2547,12 +2519,12 @@ impl App {
                 }
             }
             ExtOp::Model { id, on } => ext::set_model(&home, &b, &id, on)
-                .map(|()| format!("{id}: モデルに{}", if on { "見せる" } else { "見せない" }))
+                .map(|()| format!("{id}: モデル{}", if on { "公開" } else { "非公開" }))
                 .map_err(|e| Box::new((e, ExtOp::List))),
             ExtOp::Approve { id, hash } if !person => {
                 let Some(r) = row(&id) else { return };
                 match crate::ext_cmd::card(&home, &r, &hash) {
-                    Ok(c) => ask(format!("{} — y で承認", c.replace('\n', " · ")), op),
+                    Ok(c) => ask(format!("{} — y 承認", c.replace('\n', " · ")), op),
                     Err(e) => Err(Box::new((e, ExtOp::List))),
                 }
             }
@@ -2563,7 +2535,7 @@ impl App {
                 &hash,
                 &log10_ext::units::home_checker(&home),
             )
-            .map(|()| format!("{id} を承認した（新しいセッションから）"))
+            .map(|()| format!("{id}: 承認（次セッションから）"))
             .map_err(|e| Box::new((e, ExtOp::List))),
             ExtOp::Remove { id } => {
                 let (h, bb, i) = (home.clone(), b.clone(), id.clone());
@@ -2573,8 +2545,8 @@ impl App {
                         ext::remove_unit(&h, &bb, &i, &s).await
                     })
                 })
-                .unwrap_or_else(|| Err("止まりました".into()))
-                .map(|()| format!("{id} を消した"))
+                .unwrap_or_else(|| Err("中断".into()))
+                .map(|()| format!("{id}: 削除"))
                 .map_err(|e| Box::new((e, ExtOp::List)))
             }
             ExtOp::Set { id, key, value } => {
@@ -2597,8 +2569,8 @@ impl App {
                         crate::ext_cmd::set(&h, &cx, &i, &k, &text).await
                     })
                 })
-                .unwrap_or_else(|| Err("止まりました".into()))
-                .map(|()| format!("{id} の {key} を設定した"))
+                .unwrap_or_else(|| Err("中断".into()))
+                .map(|()| format!("{id}.{key} を設定"))
                 .map_err(|e| Box::new((e, ExtOp::List)))
             }
             // Adding is `/ext add <source>`; updating, `log10 ext update`.
@@ -2642,7 +2614,7 @@ impl App {
             'm' => self.ext_do(ExtOp::Model { id, on: !r.model }, false),
             'a' => match r.pending {
                 Some(hash) => self.ext_do(ExtOp::Approve { id, hash }, false),
-                None => self.say_hint("承認を待つバージョンはない。追加は /ext add <フォルダ>"),
+                None => self.say_hint("承認待ちなし（追加: /ext add <場所>）"),
             },
             'd' => self.ext_do(ExtOp::Remove { id }, false),
             's' => {
@@ -2653,7 +2625,7 @@ impl App {
                     .map(|s| format!("{}（{}）", s.key, s.kind))
                     .collect();
                 if keys.is_empty() {
-                    return self.say_hint(&format!("{id} に設定の項目はない"));
+                    return self.say_hint(&format!("{id}: 設定項目なし"));
                 }
                 self.editor.set(&format!("/ext set {id} "));
                 self.say_hint(&format!("項目: {}", keys.join("、")));
@@ -2670,7 +2642,7 @@ impl App {
             None => self.open_ext_picker(),
             Some("set") => {
                 let (Some(id), Some(key)) = (it.next(), it.next()) else {
-                    return self.say_hint("使い方: /ext set <id> <項目> <値>");
+                    return self.say_hint("/ext set <id> <項目> <値>");
                 };
                 let value: String = it.collect::<Vec<_>>().join(" ");
                 self.ext_do(
@@ -2696,19 +2668,17 @@ impl App {
                                 .map(|a| (a.id, a.hash))
                         })
                     })
-                    .unwrap_or_else(|| Err("止まりました".into()))
+                    .unwrap_or_else(|| Err("中断".into()))
                 });
                 match added {
                     Ok((id, _)) => {
                         self.open_ext_picker();
-                        self.say_hint(&format!("{id} を入れた。承認するまで何も読まない（Alt+a）"));
+                        self.say_hint(&format!("{id} を追加（Alt+a で承認まで無効）"));
                     }
                     Err(e) => self.say_hint(&e),
                 }
             }
-            Some(_) => {
-                self.say_hint("使い方: /ext · /ext set <id> <項目> <値> · /ext add <フォルダ>")
-            }
+            Some(_) => self.say_hint("/ext | /ext set <id> <項目> <値> | /ext add <場所>"),
         }
     }
 }

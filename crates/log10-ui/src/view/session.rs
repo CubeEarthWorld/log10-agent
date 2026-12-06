@@ -339,7 +339,7 @@ fn Changes(session: String, seq: u64, files: Vec<FileChange>) -> Element {
                 onclick: move |_| ctx.open_viewer(Viewer::Diff { session: session.clone(), seq }),
                 {tf("変更 {} ファイル（+{} −{}）", &[&files.len(), &added, &removed])}
                 if autorun {
-                    span { class: "meta", {t(" · 自動で動くファイルを含む")} }
+                    span { class: "meta", {t(" · 自動実行ファイルを含む")} }
                 }
             }
         }
@@ -565,7 +565,7 @@ fn Failure(card: CardView, session: SessionId, what: String) -> Element {
             div { class: "approval-actions",
                 button { class: "approval-allow", onclick: move |_| ctx.open_session(&open_id), {t("開く")} }
                 // shortcut: restore-and-continue needs a Host command; enable it then.
-                button { class: "btn", disabled: true, title: t("Host に戻す操作がまだありません"), {t("戻して続ける")} }
+                button { class: "btn", disabled: true, title: t("未対応"), {t("戻して続ける")} }
                 button {
                     class: "btn",
                     onclick: move |_| {
@@ -611,7 +611,7 @@ fn Approval(card: CardView) -> Element {
     rsx! {
         div { class: "approval-card", role: "group", aria_label: t("承認"),
             if external {
-                p { class: "meta", {t("外部の内容を読んだ後です")} }
+                p { class: "meta", {t("外部コンテンツ読込後")} }
             }
             p { class: "approval-sentence g-ask",
                 "{card.scope.tool} → {card.scope.target.0}"
@@ -628,7 +628,7 @@ fn Approval(card: CardView) -> Element {
                             let all = all.clone();
                             move |_| answer_all(Choice::Allow, all.clone())
                         },
-                        {tf("全部に 1回だけ許可（{}）", &[&total])}
+                        {tf("すべて1回許可（{}）", &[&total])}
                     }
                     button {
                         class: "approval-deny",
@@ -640,7 +640,7 @@ fn Approval(card: CardView) -> Element {
                         {t("全部拒否")}
                     }
                     button { class: "btn", "data-kind": "quiet", aria_expanded: open(), onclick: move |_| open.toggle(),
-                        {tf("中身 {} 件", &[&card.instances.len()])}
+                        {tf("詳細（{}）", &[&card.instances.len()])}
                     }
                 }
             }
@@ -681,7 +681,7 @@ fn Instance(inst: InstanceView, nonce: Option<String>) -> Element {
             for d in inst.details.iter().skip(1) {
                 pre { class: "approval-body", "{d}" }
             }
-            p { class: "approval-destination meta", {tf("外に出るもの: {}", &[&inst.touch.target.0])} }
+            p { class: "approval-destination meta", {tf("対象: {}", &[&inst.touch.target.0])} }
             if inst.more > 0 {
                 p { class: "hint", {tf("ほか {} 件", &[&inst.more])} }
             }
@@ -703,7 +703,7 @@ fn Instance(inst: InstanceView, nonce: Option<String>) -> Element {
                             }
                         },
                         if s == Scope::Always && armed() {
-                            {t("もう一度押すと常に許可")}
+                            {t("もう一度押して常に許可")}
                         } else if i > 0 && inst.count > 1 {
                             {tf("{}（{}）", &[&scope_label(s), &inst.count])}
                         } else {
@@ -889,13 +889,12 @@ fn Composer(
                 "aria-live": "polite",
                 span { class: "spinner", aria_hidden: "true" }
                 span { class: "status-text",
-                    {if stopping { t("停止中…（もう一度「止める」で画面を解放）") } else { t("応答中") }}
+                    {if stopping { t("停止中…（もう一度押すと強制終了）") } else { t("応答中") }}
                 }
             }
         }
         div {
             class: "composer",
-            title: t("ここに落とすと添付"),
             // Dropped files are attached (ui.md §2); the page itself never opens them.
             ondragover: move |e| e.prevent_default(),
             ondrop: move |e| {
@@ -950,7 +949,7 @@ fn Composer(
                 textarea {
                     rows: 3,
                     aria_label: t("メッセージ"),
-                    placeholder: t("メッセージ（/ で道具）"),
+                    placeholder: t("メッセージを入力…（/ でコマンド）"),
                     value: "{t_}",
                     oninput: move |e| {
                         set.call(e.value());
@@ -1036,7 +1035,7 @@ fn Composer(
                         button {
                             key: "{i}-{name}",
                             class: "chip",
-                            title: t("クリックで添付を外す"),
+                            title: t("添付を外す"),
                             onclick: move |_| { attached.write().remove(i); },
                             "{name} ×"
                         }
@@ -1274,7 +1273,7 @@ fn PermPickerPopover(
                             full_armed.set(true);
                         }
                     },
-                    if full_armed() { {t("もう一度押すとフルアクセスになる")} } else { {t("フルアクセス")} }
+                    if full_armed() { {t("もう一度押して確定")} } else { {t("フルアクセス")} }
                 }
             }
         }
@@ -1373,7 +1372,7 @@ fn ModelPickerBody(
             input {
                 class: "field-input",
                 aria_label: t("モデルの絞り込み・名前入力"),
-                placeholder: t("モデルを絞り込む、または手動追加して Enter"),
+                placeholder: t("モデル検索 / ID 入力で追加"),
                 value: "{model_text}",
                 oninput: move |e| model_text.set(e.value()),
                 onkeydown: move |e: KeyboardEvent| {
@@ -1417,10 +1416,10 @@ fn ModelPickerBody(
         if is_loading {
             p { class: "meta", {t("モデル一覧を取得中…")} }
         } else if available.is_empty() {
-            p { class: "meta", {t("有効なプロバイダの取得済みモデルがありません")} }
+            p { class: "meta", {t("利用可能なモデルがありません")} }
         }
         if !recent.is_empty() {
-            p { class: "meta", {t("最近使ったモデル（最大 10 件）")} }
+            p { class: "meta", {t("最近使ったモデル")} }
             div { class: "tool-list", role: "listbox",
                 for (idx, m) in recent.into_iter().enumerate() {
                     {
@@ -1621,11 +1620,9 @@ pub(super) fn NewSessionComposer() -> Element {
                     crate::ui::Icon { name: crate::ui::IconName::Sparkles }
                 }
                 h1 { class: "welcome-title", {t("何をお手伝いしましょうか？")} }
-                p { class: "welcome-sub", {t("コードの調査・編集・コマンド実行まで、プロジェクトを選んでそのまま話しかけられます。")} }
             }
             div {
                 class: "composer",
-                title: t("ここに落とすと添付"),
                 ondragover: move |e| e.prevent_default(),
                 ondrop: move |e| {
                     e.prevent_default();
@@ -1662,7 +1659,7 @@ pub(super) fn NewSessionComposer() -> Element {
                             button {
                                 key: "{i}-{name}",
                                 class: "chip",
-                                title: t("クリックで添付を外す"),
+                                title: t("添付を外す"),
                                 onclick: move |_| { attached.write().remove(i); },
                                 "{name} ×"
                             }

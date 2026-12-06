@@ -34,9 +34,9 @@ fn cut(mut l: Line, right: &str) -> Line {
 
 fn class_name(c: Class) -> &'static str {
     match c {
-        Class::Read => "読み取り",
+        Class::Read => "読取",
         Class::Change => "変更",
-        Class::Commit => "確定する変更",
+        Class::Commit => "確定変更",
     }
 }
 
@@ -70,9 +70,9 @@ fn card(app: &App, out: &mut Vec<Line>) {
             );
         }
         let how = if q.multi {
-            "番号を , で区切って複数選べる · 打って答えてもよい"
+            "番号(複数 , 区切り) / 自由入力"
         } else {
-            "←→ と Enter、番号、または打って Enter で答える"
+            "←→ Enter / 番号 / 自由入力"
         };
         out.push(cut(row, how));
         return;
@@ -117,7 +117,7 @@ fn card(app: &App, out: &mut Vec<Line>) {
             .map(|b| b.1.clone())
             .unwrap_or_default();
         out.push(text_line(
-            &format!("  「{label}」で答える。もう一度 Enter で確定 · ←→ で戻る"),
+            &format!("  「{label}」 Enter 確定 · ←→ 戻る"),
             ink(Ink::Orange),
         ));
         return;
@@ -132,9 +132,9 @@ fn card(app: &App, out: &mut Vec<Line>) {
         row.add(" ", Sty::default());
     }
     let keys = if app.editor.is_empty() {
-        "←→ で選び Enter · y 許可 n 拒否 · v 全文"
+        "←→ Enter · y 許可 · n 拒否 · v 全文"
     } else {
-        "入力欄を空にすると答えられる"
+        "空欄にして回答"
     };
     out.push(cut(row, keys));
 }
@@ -298,7 +298,7 @@ fn status(app: &App, now: Instant) -> Line {
     if let Some(s) = app.turn_started {
         let secs = now.saturating_duration_since(s).as_secs();
         let word = if app.cancelling {
-            "止めている"
+            "停止中"
         } else {
             "実行中"
         };
@@ -362,11 +362,11 @@ pub fn live(app: &App, w: usize, h: usize, now: Instant) -> Live {
     card(app, &mut lines);
     if app.confirm_full {
         lines.push(text_line(
-            "全権に入る？（聞かずに書き込み・実行する） Enter で確定 · ほかのキーで戻る",
+            "全権にする？（確認なしで実行） Enter 確定 · 他キー 取消",
             ink(Ink::Red),
         ));
     } else if let Some((q, _)) = &app.ext_ask {
-        lines.push(text_line(&format!("{q} · ほかのキーで戻る"), ink(Ink::Red)));
+        lines.push(text_line(&format!("{q} · 他キー 取消"), ink(Ink::Red)));
     } else if let Some(hn) = &app.hint {
         lines.push(text_line(hn, ink(Ink::Dim)));
     }

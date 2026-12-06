@@ -57,21 +57,21 @@ pub(super) fn ViewerWindow(id: String) -> Element {
         Some(Viewer::Result { session, call }) => rsx! { ResultView { session, call } },
         Some(Viewer::Browser { url }) => rsx! {
             div { class: "viewer-head", span { class: "viewer-title", "{url}" } }
-            p { class: "hint", {t("ブラウザの画面は X1 で入ります。")} }
+            p { class: "hint", {t("ブラウザ表示は未実装です。")} }
         },
         Some(Viewer::Desktop) => {
-            rsx! { p { class: "hint", {t("デスクトップの画面は X3 で入ります。")} } }
+            rsx! { p { class: "hint", {t("デスクトップ表示は未実装です。")} } }
         }
         Some(Viewer::Stats { session }) => rsx! { super::stats_panel::StatsTab { session } },
         Some(Viewer::Artifact { session, path }) => rsx! { ArtifactView { session, path } },
-        None => rsx! { p { class: "hint", {t("この窓の中身は、もうありません。")} } },
+        None => rsx! { p { class: "hint", {t("表示できる内容がありません。")} } },
     }
 }
 
 /// Sessions not open in a window have no subscribed log here.
 fn not_open(ctx: Ctx, session: String) -> Element {
     rsx! {
-        p { class: "hint", {t("このセッションを開くと表示されます。")} }
+        p { class: "hint", {t("セッションを開くと表示されます。")} }
         crate::ui::Button { onclick: move |_| ctx.open_session(&SessionId(session.clone())), {t("セッションを開く")} }
     }
 }
@@ -106,7 +106,7 @@ fn FileView(workspace: String, path: String) -> Element {
                     },
                     Some(text) => numbered_text(text),
                     None => rsx! {
-                        p { class: "hint", {t("読み込み中、またはファイルがありません。")} }
+                        p { class: "hint", {t("読み込み中…")} }
                     },
                 }
             }
@@ -199,18 +199,18 @@ fn DiffView(session: String, seq: u64) -> Element {
                     div { class: "actions",
                         h3 { class: "group-title tnum", "data-tone": f.autorun.then_some("bad"), "{f.path}  +{f.added} −{f.removed}" }
                         if f.autorun {
-                            crate::ui::Badge { tone: crate::ui::BadgeTone::Warn, {t("自動で動くファイル")} }
+                            crate::ui::Badge { tone: crate::ui::BadgeTone::Warn, {t("自動実行")} }
                         }
                         crate::ui::Button {
                             onclick: {
                                 let v = Viewer::File { workspace: ws.clone(), path: f.path.clone() };
                                 move |_| ctx.open_viewer(v.clone())
                             },
-                            {t("ファイルを開く")}
+                            {t("開く")}
                         }
                         // shortcut: the Host has no command to restore one file yet (gitguard, C7);
                         // enable this when it does.
-                        crate::ui::Button { disabled: true, title: t("Host に戻す操作がまだありません"), onclick: move |_| {}, {t("戻す")} }
+                        crate::ui::Button { disabled: true, title: t("未対応"), onclick: move |_| {}, {t("戻す")} }
                     }
                     for (i , (old , new)) in f.hunks.iter().enumerate() {
                         pre { key: "{i}", class: "viewer-page",
@@ -240,7 +240,7 @@ fn ResultView(session: String, call: String) -> Element {
         return not_open(ctx, session);
     };
     let Some(c) = c else {
-        return rsx! { p { class: "hint", {t("この呼び出しは見つかりません。")} } };
+        return rsx! { p { class: "hint", {t("呼び出しが見つかりません。")} } };
     };
     rsx! {
         div { class: "viewer-head",
@@ -251,7 +251,7 @@ fn ResultView(session: String, call: String) -> Element {
             pre { class: "viewer-page selectable", "{pretty_args(&c.args)}" }
             // shortcut: result bodies are blobs and the protocol has no command to fetch one yet;
             // show the body when it does.
-            p { class: "hint", {t("結果の本文は、Host から取る操作ができてから出ます。")} }
+            p { class: "hint", {t("出力本文の表示は未対応です。")} }
         }
     }
 }

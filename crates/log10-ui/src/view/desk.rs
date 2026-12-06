@@ -684,7 +684,7 @@ pub(super) fn WorkspaceChooser(
                 crate::ui::Input {
                     value: typed(),
                     aria_label: t("フォルダのパス"),
-                    placeholder: t("フォルダのパスを入れて Enter"),
+                    placeholder: t("パスを入力して Enter"),
                     oninput: move |e: FormEvent| typed.set(e.value()),
                     onkeydown: move |e: KeyboardEvent| {
                         if e.key() == Key::Escape {
@@ -737,7 +737,7 @@ pub(super) fn WorkspaceChooser(
                                 done.call(());
                             }
                         },
-                        {t("このフォルダを選択")}
+                        {t("ここを選択")}
                     }
                     if let Some(parent) = l.parent {
                         button {
@@ -785,7 +785,7 @@ pub(super) fn WorkspaceChooser(
                     ctx.select_workspace(String::new(), switch_session);
                     done.call(());
                 },
-                {t("場なし")}
+                {t("プロジェクトなし")}
             }
         }
     }
