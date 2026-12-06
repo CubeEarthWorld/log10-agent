@@ -9,8 +9,6 @@
 
 An agent harness in Rust: a pure kernel decides what a model may do, a host runs the model and tools, and OS cells confine the tools. The log is append-only and hash-chained; permissions are single-use grants; safety invariants are verified in Why3 (`spec/why3/model`).
 
-Specs: [design.md](spec/design.md) · [ui.md](spec/ui.md) · [workplan.md](spec/workplan.md)
-
 ## Crates
 
 | crate | role |
